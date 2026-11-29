@@ -5,6 +5,16 @@ import {
   AuthorityEngine
 } from '../core/authority-engine.js';
 import { buildWorkspaceDocumentary, WorkspaceDocumentary } from '../core/documentary.js';
+import {
+  initWhitepaperConfig,
+  syncLivingWhitepaper,
+  verifyLivingWhitepaper,
+  WhitepaperInitOptions,
+  WhitepaperInitResult,
+  WhitepaperSyncOptions,
+  WhitepaperSyncResult,
+  WhitepaperVerifyResult
+} from '../core/whitepaper.js';
 import { ConsultationQuery, LessonEngine, LessonMatch } from '../core/lesson-engine.js';
 import { ReplayEngine, ReplayOptions } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
@@ -473,5 +483,80 @@ export class NumberOneAgent {
   public reconcileOfflineChanges(): StreamEvent[] {
     const watcher = new WorkspaceFsWatcher(this.store);
     return watcher.reconcileOfflineChanges(this.getState());
+  }
+
+  public initWhitepaper(options: WhitepaperInitOptions = {}): WhitepaperInitResult {
+    return initWhitepaperConfig(this.workspaceRoot, options);
+  }
+
+  public syncWhitepaper(
+    options: WhitepaperSyncOptions & { recordEvent?: boolean; harness?: string } = {}
+  ): WhitepaperSyncResult {
+    const state = this.getState();
+    const events = this.store.isInitialized() ? this.store.query() : [];
+    const res = syncLivingWhitepaper(this.workspaceRoot, state, events, options);
+
+    if (this.store.isInitialized() && !options.dryRun && (res.changed || options.recordEvent === true)) {
+      const affected = [res.whitepaperPath];
+      if (res.ledgerManifestPath) affected.push(res.ledgerManifestPath);
+      this.store.append({
+        type: 'whitepaper.synced',
+        actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+        harness: options.harness ?? 'cli',
+        summary: `Synced living whitepaper ${res.whitepaperPath} (${res.blocksEvaluated.length} block(s), ${res.sealedFileCount} sealed file(s))`,
+        affectedPaths: affected,
+        tags: ['whitepaper', 'ledger', 'evidence'],
+        payload: {
+          whitepaperPath: res.whitepaperPath,
+          whitepaperSha256: res.whitepaperSha256,
+          blocksEvaluated: res.blocksEvaluated,
+          blocksChanged: res.blocksChanged,
+          ledgerManifestPath: res.ledgerManifestPath,
+          ledgerRootSha256: res.ledgerRootSha256,
+          sealedFileCount: res.sealedFileCount,
+          failedClaimsCount: res.failedClaims.length
+        }
+      });
+    }
+
+    return res;
+  }
+
+  public verifyWhitepaper(
+    options: { configPath?: string; recordAuditEvent?: boolean; harness?: string } = {}
+  ): WhitepaperVerifyResult {
+    const state = this.getState();
+    const events = this.store.isInitialized() ? this.store.query() : [];
+    const res = verifyLivingWhitepaper(this.workspaceRoot, state, events, {
+      configPath: options.configPath
+    });
+
+    if (this.store.isInitialized() && options.recordAuditEvent === true) {
+      const affected = [res.whitepaperPath];
+      if (res.ledgerManifestPath) affected.push(res.ledgerManifestPath);
+      this.store.append({
+        type: 'whitepaper.verified',
+        actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+        harness: options.harness ?? 'cli',
+        summary: res.valid
+          ? `Verified living whitepaper ${res.whitepaperPath}: 0 drift (${res.sealedFileCount} sealed file(s))`
+          : `Living whitepaper drift detected in ${res.whitepaperPath}: ${res.errors.length} error(s)`,
+        affectedPaths: affected,
+        tags: ['whitepaper', 'verify', res.valid ? 'pass' : 'drift'],
+        payload: {
+          valid: res.valid,
+          whitepaperPath: res.whitepaperPath,
+          whitepaperSha256: res.whitepaperSha256,
+          driftedBlocks: res.driftedBlocks,
+          ledgerDrift: res.ledgerDrift,
+          expectedLedgerRootSha256: res.expectedLedgerRootSha256,
+          actualLedgerRootSha256: res.actualLedgerRootSha256,
+          tamperedFiles: res.tamperedFiles,
+          failedClaimsCount: res.failedClaims.length
+        }
+      });
+    }
+
+    return res;
   }
 }

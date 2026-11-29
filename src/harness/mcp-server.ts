@@ -218,6 +218,46 @@ const MCP_TOOLS = [
         verifyRemotes: { type: 'boolean' }
       }
     }
+  },
+  {
+    name: 'init_whitepaper',
+    description:
+      'Initializes .numberone/whitepaper.json living-whitepaper configuration by discovering markdown whitepapers and JSON proof receipts confined to the workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        configPath: { type: 'string' },
+        whitepaperPath: { type: 'string' },
+        ledgerManifestPath: { type: 'string' },
+        markerPrefix: { type: 'string' },
+        overwrite: { type: 'boolean' }
+      }
+    }
+  },
+  {
+    name: 'sync_whitepaper',
+    description:
+      'Deterministically synchronizes all living-whitepaper evidence blocks from executed JSON receipts and Number One SoR state, and reseals the SHA-256 proof ledger manifest.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        configPath: { type: 'string' },
+        dryRun: { type: 'boolean' },
+        recordEvent: { type: 'boolean' }
+      }
+    }
+  },
+  {
+    name: 'verify_whitepaper',
+    description:
+      'Verifies zero single-character drift between living whitepaper blocks, executed JSON proof receipts, Number One SoR state, and the sealed SHA-256 ledger manifest.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        configPath: { type: 'string' },
+        recordAuditEvent: { type: 'boolean' }
+      }
+    }
   }
 ];
 
@@ -244,6 +284,12 @@ const MCP_RESOURCES = [
     uri: 'numberone://lessons',
     name: 'Institutional Memory Lessons',
     description: 'Captured lessons learned and dead-ends avoided',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'numberone://whitepaper-status',
+    name: 'Living Whitepaper Drift & Ledger Status',
+    description: 'Live zero-drift verification report for the workspace living whitepaper and sealed proof ledger',
     mimeType: 'application/json'
   }
 ];
@@ -381,6 +427,10 @@ export class NumberOneMcpServer {
     if (uri === 'numberone://lessons') {
       const state = this.agent.getState();
       return { uri, mimeType: 'application/json', text: JSON.stringify(Object.values(state.lessons), null, 2) };
+    }
+    if (uri === 'numberone://whitepaper-status') {
+      const status = this.agent.verifyWhitepaper();
+      return { uri, mimeType: 'application/json', text: JSON.stringify(status, null, 2) };
     }
     throw new Error(`Unknown resource URI: ${uri}`);
   }
@@ -528,6 +578,30 @@ export class NumberOneMcpServer {
 
       case 'verify_integrity':
         return await this.agent.verifyIntegrity(args.verifyRemotes !== false);
+
+      case 'init_whitepaper':
+        return this.agent.initWhitepaper({
+          configPath: typeof args.configPath === 'string' ? args.configPath : undefined,
+          whitepaperPath: typeof args.whitepaperPath === 'string' ? args.whitepaperPath : undefined,
+          ledgerManifestPath: typeof args.ledgerManifestPath === 'string' ? args.ledgerManifestPath : undefined,
+          markerPrefix: typeof args.markerPrefix === 'string' ? args.markerPrefix : undefined,
+          overwrite: args.overwrite === true
+        });
+
+      case 'sync_whitepaper':
+        return this.agent.syncWhitepaper({
+          configPath: typeof args.configPath === 'string' ? args.configPath : undefined,
+          dryRun: args.dryRun === true,
+          recordEvent: args.recordEvent === true,
+          harness: 'mcp'
+        });
+
+      case 'verify_whitepaper':
+        return this.agent.verifyWhitepaper({
+          configPath: typeof args.configPath === 'string' ? args.configPath : undefined,
+          recordAuditEvent: args.recordAuditEvent === true,
+          harness: 'mcp'
+        });
 
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

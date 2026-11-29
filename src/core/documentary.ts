@@ -67,7 +67,8 @@ export function buildWorkspaceDocumentary(
       ev.type === 'exec.failed' ||
       ev.type === 'crew.consensus' ||
       ev.type === 'officer.knowledge.updated' ||
-      ev.type === 'git.commit'
+      ev.type === 'git.commit' ||
+      ev.type === 'whitepaper.synced'
     ) {
       current!.highlights.push(`[#${ev.seq} ${ev.type}] ${ev.summary}`);
     }

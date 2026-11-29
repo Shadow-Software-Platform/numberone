@@ -39,7 +39,9 @@ const BOOLEAN_FLAGS = new Set([
   'allow-exec',
   'help',
   'version',
-  'force'
+  'force',
+  'overwrite',
+  'record'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
@@ -282,6 +284,8 @@ CORE WORKSPACE & STREAM COMMANDS:
                          Run a command while recording crashes/logs & auto-capturing fix lessons
   replay [--until-seq N] Deterministically rebuild workspace state from atomic stream events
   documentary [--out F]  Generate chronological Workspace Documentary markdown
+  whitepaper <init|sync|verify> [--config F] [--doc F] [--ledger F] [--dry-run]
+                         Synchronize & cryptographically verify living whitepaper blocks & proof ledger
   verify [--local-only]  Verify cryptographic hash chain, fallback blobs, and remote mirrors
 
 INSTITUTIONAL MEMORY & AUTHORITY COMMANDS:
@@ -829,6 +833,77 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         printOutput(asJson ? doc : doc.markdown, asJson);
       }
       return 0;
+    }
+
+    case 'whitepaper': {
+      const sub = positionals[0] ?? 'verify';
+      const configPath = flagStr(flags, 'config');
+      if (sub === 'init') {
+        const res = agent.initWhitepaper({
+          configPath,
+          whitepaperPath: flagStr(flags, 'doc'),
+          ledgerManifestPath: flagStr(flags, 'ledger'),
+          markerPrefix: flagStr(flags, 'prefix'),
+          overwrite: flagBool(flags, 'overwrite')
+        });
+        if (asJson) {
+          printOutput(res, true);
+        } else {
+          console.log(
+            `${res.created ? 'Initialized' : 'Loaded existing'} living whitepaper config: ${res.configPath}`
+          );
+          console.log(`  Whitepaper: ${res.whitepaperPath}`);
+          console.log(`  Discovered proof receipts: ${res.discoveredReceipts.length}`);
+        }
+        return 0;
+      }
+      if (sub === 'sync') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const res = agent.syncWhitepaper({
+          configPath,
+          dryRun: flagBool(flags, 'dry-run'),
+          recordEvent: flagBool(flags, 'record'),
+          harness: flagStr(flags, 'harness') ?? 'cli'
+        });
+        if (asJson) {
+          printOutput(res, true);
+        } else {
+          const rootShort = res.ledgerRootSha256 ? res.ledgerRootSha256.slice(0, 16) : 'none';
+          console.log(
+            `Whitepaper synced (${res.whitepaperPath}): ${res.blocksEvaluated.length} block(s), ${res.blocksChanged.length} changed | ${res.sealedFileCount} sealed file(s) | root_sha256=${rootShort}`
+          );
+          if (res.failedClaims.length > 0) {
+            for (const fc of res.failedClaims) {
+              console.error(`  FAILED CLAIM [${fc.id}]: got "${fc.actual}", expected "${fc.expected}"`);
+            }
+          }
+        }
+        return res.synced ? 0 : 2;
+      }
+      if (sub === 'verify') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const res = agent.verifyWhitepaper({
+          configPath,
+          recordAuditEvent: flagBool(flags, 'record'),
+          harness: flagStr(flags, 'harness') ?? 'cli'
+        });
+        if (asJson) {
+          printOutput(res, true);
+        } else if (res.valid) {
+          const rootShort = res.expectedLedgerRootSha256 ? res.expectedLedgerRootSha256.slice(0, 16) : 'none';
+          console.log(
+            `VERIFIED OK: 0 whitepaper drift (${res.whitepaperPath}) | ${res.sealedFileCount} sealed file(s) match | root_sha256=${rootShort}`
+          );
+        } else {
+          console.error(`DRIFT DETECTED in ${res.whitepaperPath}:`);
+          for (const e of res.errors) {
+            console.error(`  - ${e}`);
+          }
+        }
+        return res.valid ? 0 : 2;
+      }
+      printError('Usage: n1 whitepaper <init|sync|verify> [--config F] [--doc F] [--ledger F] [--dry-run] [--json]', asJson);
+      return 1;
     }
 
     case 'party': {

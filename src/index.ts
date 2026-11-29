@@ -7,6 +7,7 @@ export * from './core/replay-engine.js';
 export * from './core/lesson-engine.js';
 export * from './core/authority-engine.js';
 export * from './core/documentary.js';
+export * from './core/whitepaper.js';
 
 // Distributed Persistence Layer (.numberone + Directory/Worktree + GitHub + Jira)
 export * from './persistence/types.js';

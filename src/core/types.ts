@@ -58,7 +58,10 @@ export const EVENT_TYPES = [
   // Distributed persistence
   'sync.pushed',
   'sync.pulled',
-  'sync.reconciled'
+  'sync.reconciled',
+  // Living whitepaper evidence synchronization & cryptographic ledger sealing
+  'whitepaper.synced',
+  'whitepaper.verified'
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];

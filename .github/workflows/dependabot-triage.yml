@@ -60,4 +60,5 @@ jobs:
             --maintainer-changes "$DEP_MAINTAINER_CHANGES" \
             --verify-remote-tags \
             --sync-labels \
+            --rebase-conflicts \
             --post-comment

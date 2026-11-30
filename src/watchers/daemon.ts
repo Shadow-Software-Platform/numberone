@@ -223,12 +223,10 @@ export class WatcherDaemonManager {
         return { stopped: false, pid: null, reason: 'No daemon PID file found.' };
       }
       if (!verifyPidMatchesWatcher(record.pid, this.workspaceRoot, record.procStartTicks)) {
-        if (fs.existsSync(this.pidFile)) {
-          try {
-            fs.unlinkSync(this.pidFile);
-          } catch {
-            // ignore
-          }
+        try {
+          fs.unlinkSync(this.pidFile);
+        } catch {
+          // ignore
         }
         const alive = isProcessAlive(record.pid);
         return {
@@ -259,7 +257,7 @@ export class WatcherDaemonManager {
       );
       if (!stillRunning) {
         try {
-          if (fs.existsSync(this.pidFile)) fs.unlinkSync(this.pidFile);
+          fs.unlinkSync(this.pidFile);
         } catch {
           // ignore
         }

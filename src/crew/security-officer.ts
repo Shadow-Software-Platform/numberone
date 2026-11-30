@@ -55,6 +55,10 @@ const SQLI_INTERP_RX = new RegExp(
 const CORS_WILDCARD_RX = new RegExp(
   'Access-Control-Allow-Origin[\'":\\s=]+[\'"]\\*[\'"]|origin\\s*:\\s*[\'"]\\*[\'"]'
 );
+const POLY_REDOS_RX = new RegExp('\\.replace\\s*\\(\\s*/' + '(?:\\\\/|\\\\s|\\\\.)' + '\\+\\$/');
+const HTTP_ERROR_EXPOSURE_RX = new RegExp(
+  '\\bres\\.(?:end|send|json)\\s*\\([^\\n;]*\\b(?:err|error)\\.' + '(?:stack|message)\\b'
+);
 
 const CODE_SECURITY_PATTERNS: CodeSecurityPattern[] = [
   {
@@ -137,6 +141,23 @@ const CODE_SECURITY_PATTERNS: CodeSecurityPattern[] = [
     regex: SQLI_INTERP_RX,
     recommendation: 'Use parameterized queries / prepared statements (CWE-89).',
     blocksRelease: true
+  },
+  {
+    id: 'sec-polynomial-redos',
+    severity: 'high',
+    category: 'code',
+    title: 'Polynomial trailing-quantifier regex on input (CodeQL js/polynomial-redos)',
+    regex: POLY_REDOS_RX,
+    recommendation: 'Replace trailing-quantifier regexes with an O(n) char-scanning loop (CWE-1333).',
+    blocksRelease: true
+  },
+  {
+    id: 'sec-http-error-exposure',
+    severity: 'medium',
+    category: 'code',
+    title: 'Raw exception message or stack exposed in HTTP response (CodeQL js/stack-trace-exposure)',
+    regex: HTTP_ERROR_EXPOSURE_RX,
+    recommendation: 'Return a generic static JSON error message to HTTP callers and log errors internally (CWE-209).'
   },
   {
     id: 'sec-cors-wildcard',
@@ -329,7 +350,9 @@ export class SecurityOfficer extends BaseBridgeOfficer {
         const targetText =
           pat.category === 'secrets'
             ? rawContent
-            : pat.id === 'sec-eval-sink'
+            : pat.id === 'sec-eval-sink' ||
+                pat.id === 'sec-polynomial-redos' ||
+                pat.id === 'sec-http-error-exposure'
               ? callOnly
               : codeOnly;
         if (pat.regex.test(targetText)) {

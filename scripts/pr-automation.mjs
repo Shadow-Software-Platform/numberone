@@ -37,6 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  auditDockerfileContent,
   auditWorkflowContent,
   EXACT_SEMVER_TAG_RX,
   resolveRemoteTagCommitSha,
@@ -51,6 +52,7 @@ const DEPENDABOT_LOGINS = new Set(['dependabot[bot]', 'app/dependabot', 'dependa
 const TRUSTED_COMMITTER_LOGINS = new Set(['dependabot[bot]', 'app/dependabot', 'dependabot', 'web-flow']);
 const ALLOWED_GHA_FILE_RX = /^\.github\/(?:workflows\/[^/]+\.ya?ml|actions\/.+|dependabot\.ya?ml)$/;
 const ALLOWED_NPM_FILES = new Set(['package.json', 'package-lock.json']);
+const ALLOWED_DOCKER_FILES = new Set(['Dockerfile']);
 
 function defaultGhExec(args) {
   return execFileSync('gh', args, {
@@ -91,8 +93,8 @@ export function normalizeSemverUpdateType(rawUpdateType, title = '', headRefName
   const fromBody = parseUpdateTypeFromDependabotBody(body);
   if (fromBody) return fromBody;
 
-  // Fallback 2: parse `from X.Y.Z to A.B.C` from Dependabot PR title
-  const bumpMatch = /\bfrom\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?\s+to\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/i.exec(
+  // Fallback 2: parse `from X.Y.Z to A.B.C` from Dependabot PR title (including docker tags like `22.22-alpine3.24`)
+  const bumpMatch = /\bfrom\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-[A-Za-z0-9._-]+)?\s+to\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-[A-Za-z0-9._-]+)?/i.exec(
     title
   );
   if (bumpMatch) {
@@ -105,6 +107,8 @@ export function normalizeSemverUpdateType(rawUpdateType, title = '', headRefName
     if (newMaj !== oldMaj) return 'major';
     if (newMin !== oldMin) return 'minor';
     if (newPat !== oldPat) return 'patch';
+    // Same numeric tag (e.g. digest refresh on identical base tag) -> patch
+    return 'patch';
   }
 
   // Fallback 3: grouped minor-and-patch PR title or Dependabot branch name (e.g. dependabot/npm_and_yarn/minor-and-patch-*)
@@ -117,18 +121,21 @@ export function normalizeSemverUpdateType(rawUpdateType, title = '', headRefName
 }
 
 /**
- * Infer package ecosystem ('github-actions' | 'npm' | 'unknown') from metadata, branch, or files.
+ * Infer package ecosystem ('github-actions' | 'npm' | 'docker' | 'unknown') from metadata, branch, or files.
  */
 export function inferEcosystem(rawEcosystem, headRefName = '', files = []) {
   const eco = String(rawEcosystem ?? '').trim().toLowerCase();
   if (eco === 'github-actions' || eco === 'github_actions') return 'github-actions';
   if (eco === 'npm' || eco === 'npm_and_yarn') return 'npm';
+  if (eco === 'docker') return 'docker';
 
   if (/^dependabot\/github_actions\//i.test(headRefName)) return 'github-actions';
   if (/^dependabot\/npm_and_yarn\//i.test(headRefName)) return 'npm';
+  if (/^dependabot\/docker\//i.test(headRefName)) return 'docker';
 
   if (files.length > 0 && files.every((f) => ALLOWED_GHA_FILE_RX.test(f))) return 'github-actions';
   if (files.length > 0 && files.every((f) => ALLOWED_NPM_FILES.has(f))) return 'npm';
+  if (files.length > 0 && files.every((f) => ALLOWED_DOCKER_FILES.has(f))) return 'docker';
   return 'unknown';
 }
 
@@ -249,6 +256,7 @@ export function evaluateRequiredChecks(checks = [], requiredNames = REQUIRED_CHE
  */
 export function evaluateDependabotPr(input, options = {}) {
   const allowNpmDevMajor = Boolean(options.allowNpmDevMajor);
+  const allowDockerMajor = Boolean(options.allowDockerMajor);
   const pkgJson = options.pkgJson ?? null;
   const authorLogin = String(input.authorLogin ?? '').toLowerCase();
   const files = Array.isArray(input.files) ? input.files : [];
@@ -298,16 +306,28 @@ export function evaluateDependabotPr(input, options = {}) {
     if (disallowed.length > 0) {
       securityBlockers.push(`npm PR touches unexpected file(s): ${disallowed.join(', ')}.`);
     }
+  } else if (ecosystem === 'docker') {
+    const disallowed = files.filter((f) => !ALLOWED_DOCKER_FILES.has(f));
+    if (disallowed.length > 0) {
+      securityBlockers.push(`docker PR touches unexpected file(s): ${disallowed.join(', ')}.`);
+    }
   } else {
     policyHoldReasons.push(`Unsupported or unrecognized dependency ecosystem "${ecosystem}".`);
   }
 
-  // 4. Workflow content integrity & remote tag provenance (if provided)
+  // 4. Workflow & Dockerfile content integrity + remote tag provenance (if provided)
   const workflowIntegrityErrors = [];
   const remoteTagChecks = [];
   if (Array.isArray(input.workflowAudits)) {
     for (const wa of input.workflowAudits) {
       for (const e of wa.errors ?? []) {
+        workflowIntegrityErrors.push(`${e.file}${e.line ? `:${e.line}` : ''} [${e.code}] ${e.message}`);
+      }
+    }
+  }
+  if (Array.isArray(input.dockerfileAudits)) {
+    for (const da of input.dockerfileAudits) {
+      for (const e of da.errors ?? []) {
         workflowIntegrityErrors.push(`${e.file}${e.line ? `:${e.line}` : ''} [${e.code}] ${e.message}`);
       }
     }
@@ -358,6 +378,18 @@ export function evaluateDependabotPr(input, options = {}) {
     } else if (updateType !== 'patch' && updateType !== 'minor') {
       policyHoldReasons.push(
         `Could not confirm npm update is semver-patch or semver-minor (parsed="${updateType}"); holding for manual review.`
+      );
+    }
+  } else if (ecosystem === 'docker') {
+    if (updateType === 'major') {
+      if (!allowDockerMajor) {
+        policyHoldReasons.push(
+          'Major Docker base image update requires manual review by default (pass --allow-docker-major to include).'
+        );
+      }
+    } else if (updateType !== 'patch' && updateType !== 'minor') {
+      policyHoldReasons.push(
+        `Could not confirm Docker update is semver-patch or semver-minor (parsed="${updateType}"); holding for manual review.`
       );
     }
   }
@@ -738,6 +770,61 @@ function loadLocalPackageJson() {
   }
 }
 
+/**
+ * Audit `Dockerfile` at the PR's head SHA via the GitHub Contents API (zero checkout of untrusted PR code).
+ */
+export function auditPrDockerfile(repo, prData, ghExec = defaultGhExec) {
+  const deletedSet = new Set(Array.isArray(prData.deletedFiles) ? prData.deletedFiles : []);
+  const hasDockerfile = (prData.files ?? []).includes('Dockerfile') && !deletedSet.has('Dockerfile');
+  if (!hasDockerfile) return [];
+
+  const contentB64 = ghExec([
+    'api',
+    `repos/${repo}/contents/Dockerfile?ref=${prData.headRefOid}`,
+    '--jq',
+    '.content'
+  ]);
+  const content = Buffer.from(contentB64.replace(/\s+/g, ''), 'base64').toString('utf8');
+  return [auditDockerfileContent('Dockerfile', content)];
+}
+
+function hasRecentDependabotRebaseComment(comments = []) {
+  const recent = comments.slice(-5);
+  return recent.some(
+    (c) => typeof c.body === 'string' && c.body.trim().toLowerCase() === '@dependabot rebase'
+  );
+}
+
+function rerunTransientFailedRuns(repo, headOid, ghExec = defaultGhExec) {
+  const rerunIds = [];
+  try {
+    const raw = ghExec([
+      'api',
+      `repos/${repo}/actions/runs?head_sha=${headOid}&per_page=20`,
+      '--jq',
+      '.workflow_runs[] | select(.conclusion == "timed_out" or .conclusion == "startup_failure") | .id'
+    ]);
+    for (const line of raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      if (/^\d+$/.test(line)) {
+        ghExec(['run', 'rerun', line, '-R', repo, '--failed']);
+        rerunIds.push(Number(line));
+      }
+    }
+  } catch {
+    // non-fatal when token lacks actions:write
+  }
+  return rerunIds;
+}
+
+function tryEnableNativeAutoMerge(repo, prNumber, ghExec = defaultGhExec) {
+  try {
+    ghExec(['pr', 'merge', String(prNumber), '-R', repo, '--auto', '--squash', '--delete-branch']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function handleTriagePr(args) {
   const repo = args.repo ?? DEFAULT_REPO;
   const prNumber = Number(args.pr);
@@ -747,6 +834,7 @@ function handleTriagePr(args) {
 
   const prData = fetchPrDetailsGraphQL(repo, prNumber);
   const { workflowAudits, remoteTagChecks } = auditPrWorkflowFiles(repo, prData, Boolean(args.verifyRemoteTags));
+  const dockerfileAudits = auditPrDockerfile(repo, prData);
   const pkgJson = loadLocalPackageJson();
 
   const depNames = args.dependencyNames
@@ -765,13 +853,28 @@ function handleTriagePr(args) {
       dependencyNames: depNames,
       maintainerChanges: args.maintainerChanges === 'true',
       workflowAudits,
+      dockerfileAudits,
       remoteTagChecks
     },
-    { pkgJson, allowNpmDevMajor: Boolean(args.allowNpmDevMajor) }
+    {
+      pkgJson,
+      allowNpmDevMajor: Boolean(args.allowNpmDevMajor),
+      allowDockerMajor: Boolean(args.allowDockerMajor)
+    }
   );
 
   if (args.syncLabels) {
     syncPolicyLabels(repo, prNumber, result.recommendedLabel);
+  }
+  if (args.rebaseConflicts && result.status === 'CONFLICT' && !hasRecentDependabotRebaseComment(prData.comments)) {
+    try {
+      defaultGhExec(['pr', 'comment', String(prNumber), '-R', repo, '--body', '@dependabot rebase']);
+    } catch {
+      // non-fatal
+    }
+  }
+  if (args.enableAutoMerge && result.policyEligible && result.securityBlockers.length === 0) {
+    tryEnableNativeAutoMerge(repo, prNumber);
   }
   if (args.postComment) {
     const comment = formatTriageComment(result);
@@ -840,9 +943,14 @@ function handleSweep(args) {
       prData = fetchPrDetailsGraphQL(repo, prNumber);
     }
     const { workflowAudits, remoteTagChecks } = auditPrWorkflowFiles(repo, prData, Boolean(args.verifyRemoteTags));
+    const dockerfileAudits = auditPrDockerfile(repo, prData);
     const evaluation = evaluateDependabotPr(
-      { ...prData, workflowAudits, remoteTagChecks },
-      { pkgJson, allowNpmDevMajor: Boolean(args.allowNpmDevMajor) }
+      { ...prData, workflowAudits, dockerfileAudits, remoteTagChecks },
+      {
+        pkgJson,
+        allowNpmDevMajor: Boolean(args.allowNpmDevMajor),
+        allowDockerMajor: Boolean(args.allowDockerMajor)
+      }
     );
 
     const record = { ...evaluation, actionTaken: 'none' };
@@ -858,9 +966,22 @@ function handleSweep(args) {
       record.actionTaken = 'approved-and-squash-merged';
       mergedCount++;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
-    } else if (apply && evaluation.status === 'CONFLICT' && args.rebaseConflicts) {
+    } else if (
+      apply &&
+      evaluation.status === 'CONFLICT' &&
+      (args.rebaseConflicts || args.autoRemediate) &&
+      !hasRecentDependabotRebaseComment(prData.comments)
+    ) {
       defaultGhExec(['pr', 'comment', String(prNumber), '-R', repo, '--body', '@dependabot rebase']);
       record.actionTaken = 'requested-dependabot-rebase';
+    } else if (apply && evaluation.status === 'BLOCKED_CHECKS' && args.autoRemediate) {
+      const rerunIds = rerunTransientFailedRuns(repo, prData.headRefOid);
+      if (rerunIds.length > 0) {
+        record.actionTaken = `rerun-transient-runs:${rerunIds.join(',')}`;
+      } else if (args.enableAutoMerge && evaluation.policyEligible && evaluation.checkStatus.failed.length === 0) {
+        const enabled = tryEnableNativeAutoMerge(repo, prNumber);
+        if (enabled) record.actionTaken = 'enabled-auto-merge';
+      }
     } else if (!apply && evaluation.status === 'READY_TO_MERGE') {
       record.actionTaken = 'dry-run-would-approve-and-merge';
     }
@@ -906,8 +1027,11 @@ function parseArgs(argv) {
     else if (a === '--dry-run') parsed.apply = false;
     else if (a === '--apply') parsed.apply = true;
     else if (a === '--local-test') parsed.localTest = true;
-    else if (a === '--rebase-conflicts') parsed.rebaseConflicts = true;
+    else if (a === '--rebase-conflicts' || a === '--auto-rebase-conflicts') parsed.rebaseConflicts = true;
+    else if (a === '--auto-remediate') parsed.autoRemediate = true;
+    else if (a === '--enable-auto-merge') parsed.enableAutoMerge = true;
     else if (a === '--allow-npm-dev-major') parsed.allowNpmDevMajor = true;
+    else if (a === '--allow-docker-major') parsed.allowDockerMajor = true;
     else if (a === '--json') parsed.json = true;
     else if (a === '-h' || a === '--help') parsed.help = true;
     else if (!a.startsWith('-') && !parsed.positional) parsed.positional = a;
@@ -924,9 +1048,9 @@ if (isMain) {
       console.log(
         [
           'Usage:',
-          '  node scripts/pr-automation.mjs sweep [--repo owner/repo] [--dry-run|--apply] [--pr <N>] [--verify-remote-tags] [--local-test] [--rebase-conflicts] [--allow-npm-dev-major] [--json]',
-          '  node scripts/pr-automation.mjs triage-pr --repo owner/repo --pr <N> [--ecosystem <e>] [--update-type <t>] [--dependency-type <d>] [--dependency-names <n>] [--verify-remote-tags] [--post-comment] [--sync-labels] [--json]',
-          '  node scripts/pr-automation.mjs evaluate-json <path-to-json> [--allow-npm-dev-major]'
+          '  node scripts/pr-automation.mjs sweep [--repo owner/repo] [--dry-run|--apply] [--pr <N>] [--verify-remote-tags] [--local-test] [--rebase-conflicts] [--auto-remediate] [--enable-auto-merge] [--allow-npm-dev-major] [--allow-docker-major] [--json]',
+          '  node scripts/pr-automation.mjs triage-pr --repo owner/repo --pr <N> [--ecosystem <e>] [--update-type <t>] [--dependency-type <d>] [--dependency-names <n>] [--verify-remote-tags] [--post-comment] [--sync-labels] [--rebase-conflicts] [--enable-auto-merge] [--json]',
+          '  node scripts/pr-automation.mjs evaluate-json <path-to-json> [--allow-npm-dev-major] [--allow-docker-major]'
         ].join('\n')
       );
       process.exit(0);
@@ -937,7 +1061,8 @@ if (isMain) {
       const payload = JSON.parse(fs.readFileSync(args.positional, 'utf8'));
       const out = evaluateDependabotPr(payload.pr ?? payload, {
         pkgJson: payload.pkgJson ?? null,
-        allowNpmDevMajor: Boolean(args.allowNpmDevMajor || payload.allowNpmDevMajor)
+        allowNpmDevMajor: Boolean(args.allowNpmDevMajor || payload.allowNpmDevMajor),
+        allowDockerMajor: Boolean(args.allowDockerMajor || payload.allowDockerMajor)
       });
       console.log(JSON.stringify(out, null, 2));
       process.exit(out.securityBlockers.length > 0 ? 1 : 0);
@@ -949,7 +1074,8 @@ if (isMain) {
       throw new Error(`Unknown command: ${args.command}`);
     }
   } catch (err) {
-    console.error(`[pr-automation] Error: ${err.message}`);
+    const safeMsg = String(err instanceof Error ? err.message : err).replace(/[\r\n\u2028\u2029]/g, ' ');
+    process.stderr.write(`[pr-automation] Error: ${safeMsg}\n`);
     process.exit(2);
   }
 }

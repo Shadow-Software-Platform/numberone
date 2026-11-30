@@ -96,7 +96,7 @@ npm install -g @shadow-software-platform/numberone --registry https://npm.intern
 
 ## 3. Hardened Container Deployment (Docker & Rootless Podman)
 
-Number One ships with a hardened multi-stage [`Dockerfile`](../Dockerfile) pinned to immutable SHA-256 base image digests (`node:22.22-alpine3.24`), utilizing `tini` as PID 1 reaper, keeping `/app` root-owned and read-only, including OCI provenance labels, and running as non-root UID/GID `1000:1000` (`USER node`).
+Number One ships with a hardened multi-stage [`Dockerfile`](../Dockerfile) pinned to immutable SHA-256 base image digests (`node:26.13-alpine3.24`), utilizing `tini` as PID 1 reaper, keeping `/app` root-owned and read-only, including OCI provenance labels, and running as non-root UID/GID `1000:1000` (`USER node`).
 
 ### Air-Gapped Image Export & Load
 

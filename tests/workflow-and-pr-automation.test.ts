@@ -557,6 +557,213 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(codes).toContain('unsafe-pull-request-target-checkout');
     expect(codes).toContain('invalid-action-path');
   });
+
+  it('catches relative release tarball path, unpinned Dockerfile FROM, and missing Dependabot label/ecosystem parity', () => {
+    const ws = createTempDir('n1-wf-release-docker-');
+    writeFile(
+      ws,
+      '.github/workflows/release.yml',
+      [
+        'name: Release',
+        'on:',
+        '  push:',
+        '    tags: ["v*.*.*"]',
+        'permissions:',
+        '  contents: read',
+        'jobs:',
+        '  publish:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0',
+        '        with:',
+        '          registry-url: https://registry.npmjs.org',
+        '      - run: |',
+        '          TGZ_PATH="$(find release-artifacts -maxdepth 1 -name *.tgz | head -n 1)"'
+      ].join('\n') + '\n'
+    );
+    writeFile(
+      ws,
+      '.github/dependabot.yml',
+      [
+        'version: 2',
+        'updates:',
+        '  - package-ecosystem: github-actions',
+        '    directory: /',
+        '    labels:',
+        '      - dependencies',
+        '  - package-ecosystem: docker',
+        '    directory: /',
+        '    labels:',
+        '      - missing-docker-label'
+      ].join('\n') + '\n'
+    );
+    writeFile(ws, 'scripts/configure-github.sh', 'LABELS=(\n  "dependencies|0366d6|Deps"\n)\n');
+    writeFile(ws, 'scripts/pr-automation.mjs', "const ecos = ['github-actions', 'npm'];\n");
+    writeFile(ws, 'Dockerfile', 'FROM node:22-alpine\nCOPY . /app\n');
+
+    const res = runNodeScript(VERIFY_SCRIPT, ['--root', ws, '--json']);
+    expect(res.status).toBe(1);
+    const report = JSON.parse(res.stdout);
+    const codes = report.errors.map((e: { code: string }) => e.code);
+    expect(codes).toContain('release-relative-tarball-path');
+    expect(codes).toContain('release-setup-node-registry-url');
+    expect(codes).toContain('release-missing-oidc-permission');
+    expect(codes).toContain('release-missing-cache-disable');
+    expect(codes).toContain('missing-dependabot-label-provisioning');
+    expect(codes).toContain('unsupported-dependabot-ecosystem');
+    expect(codes).toContain('unpinned-docker-from');
+    expect(codes).toContain('docker-root-user');
+  });
+
+  it('triages docker Dependabot PRs accurately (auto-eligible for digest-pinned patch/minor, held on major, blocked on unpinned/root)', () => {
+    const dockerPatch = evalPolicyPayload({
+      pr: {
+        number: 70,
+        title: 'build(deps): bump node from 26.13.0-alpine3.24 to 26.13.1-alpine3.24',
+        authorLogin: 'dependabot[bot]',
+        headRefName: 'dependabot/docker/node-26.13.1-alpine3.24',
+        files: ['Dockerfile'],
+        commits: VALID_COMMITS,
+        checks: VALID_CHECKS,
+        mergeable: 'MERGEABLE',
+        packageEcosystem: 'docker',
+        dockerfileAudits: [{ file: 'Dockerfile', fromCount: 2, errors: [], warnings: [] }]
+      }
+    });
+    expect(dockerPatch.status).toBe(0);
+    expect(dockerPatch.result.ecosystem).toBe('docker');
+    expect(dockerPatch.result.updateType).toBe('patch');
+    expect(dockerPatch.result.status).toBe('READY_TO_MERGE');
+
+    const dockerMajorHeld = evalPolicyPayload({
+      pr: {
+        number: 71,
+        title: 'build(deps): bump node from 22.22-alpine3.24 to 26.13-alpine3.24',
+        authorLogin: 'dependabot[bot]',
+        headRefName: 'dependabot/docker/node-26.13-alpine3.24',
+        files: ['Dockerfile'],
+        commits: VALID_COMMITS,
+        checks: VALID_CHECKS,
+        mergeable: 'MERGEABLE',
+        packageEcosystem: 'docker'
+      }
+    });
+    expect(dockerMajorHeld.status).toBe(0);
+    expect(dockerMajorHeld.result.ecosystem).toBe('docker');
+    expect(dockerMajorHeld.result.updateType).toBe('major');
+    expect(dockerMajorHeld.result.status).toBe('HELD_POLICY');
+
+    const dockerMajorOptIn = evalPolicyPayload(
+      {
+        pr: {
+          number: 71,
+          title: 'build(deps): bump node from 22.22-alpine3.24 to 26.13-alpine3.24',
+          authorLogin: 'dependabot[bot]',
+          headRefName: 'dependabot/docker/node-26.13-alpine3.24',
+          files: ['Dockerfile'],
+          commits: VALID_COMMITS,
+          checks: VALID_CHECKS,
+          mergeable: 'MERGEABLE',
+          packageEcosystem: 'docker'
+        }
+      },
+      ['--allow-docker-major']
+    );
+    expect(dockerMajorOptIn.result.status).toBe('READY_TO_MERGE');
+
+    const dockerUnpinned = evalPolicyPayload({
+      pr: {
+        number: 72,
+        title: 'build(deps): bump node from 26.13.0-alpine3.24 to 26.13.1-alpine3.24',
+        authorLogin: 'dependabot[bot]',
+        headRefName: 'dependabot/docker/node-26.13.1-alpine3.24',
+        files: ['Dockerfile'],
+        commits: VALID_COMMITS,
+        checks: VALID_CHECKS,
+        mergeable: 'MERGEABLE',
+        packageEcosystem: 'docker',
+        dockerfileAudits: [
+          {
+            file: 'Dockerfile',
+            fromCount: 1,
+            errors: [{ file: 'Dockerfile', line: 1, code: 'unpinned-docker-from', message: 'not pinned' }],
+            warnings: []
+          }
+        ]
+      }
+    });
+    expect(dockerUnpinned.status).toBe(1);
+    expect(dockerUnpinned.result.status).toBe('BLOCKED_INTEGRITY');
+  });
+
+  it('passes scripts/preflight.mjs on the live repo and catches + auto-remediates drift and CodeQL-parity patterns', () => {
+    const preflightScript = path.resolve(REPO_ROOT, 'scripts/preflight.mjs');
+    const live = runNodeScript(preflightScript, ['--root', REPO_ROOT, '--json']);
+    expect(live.status).toBe(0);
+    const liveReport = JSON.parse(live.stdout);
+    expect(liveReport.valid).toBe(true);
+    expect(liveReport.errors).toEqual([]);
+
+    // Verify preflight catches CodeQL-parity polynomial regex, HTTP error exposure, lockfile drift, and auto-fixes drift
+    const ws = createTempDir('n1-preflight-');
+    writeFile(ws, 'package.json', JSON.stringify({ name: '@test/pkg', version: '2.0.0' }, null, 2) + '\n');
+    writeFile(
+      ws,
+      'package-lock.json',
+      JSON.stringify({ name: '@test/pkg', version: '1.9.0', packages: { '': { version: '1.9.0' } } }, null, 2) + '\n'
+    );
+    writeFile(ws, 'CHANGELOG.md', '# Changelog\n\n## [2.0.0] - 2026-11-30\n');
+    writeFile(
+      ws,
+      'Dockerfile',
+      'FROM node:26.13-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5\nUSER node\n'
+    );
+    writeFile(ws, 'docs/ONPREM.md', 'Uses `node:22.22-alpine3.24` base image.\n');
+    writeFile(
+      ws,
+      'src/bad.ts',
+      [
+        "import fs from 'node:fs';",
+        "export function strip(s: string) { return s.replace(/\\/+$/, ''); }",
+        'export function fail(res: { end: (s: string) => void }, err: Error) { res.end(err.message); }',
+        'export function racy(p: string) { if (fs.existsSync(p)) { fs.writeFileSync(p, "x"); } }'
+      ].join('\n') + '\n'
+    );
+
+    const badRun = runNodeScript(preflightScript, ['--root', ws, '--json']);
+    expect(badRun.status).toBe(1);
+    const badReport = JSON.parse(badRun.stdout);
+    const badCodes = badReport.errors.map((e: { code: string }) => e.code);
+    expect(badCodes).toContain('lockfile-version-mismatch');
+    expect(badCodes).toContain('codeql-polynomial-redos');
+    expect(badCodes).toContain('codeql-http-error-exposure');
+    expect(badCodes).toContain('codeql-toctou-fs-race');
+    expect(badReport.warnings.map((w: { code: string }) => w.code)).toContain('docker-doc-tag-drift');
+
+    // SecurityOfficer must ALSO catch polynomial ReDoS and HTTP error exposure on src/bad.ts!
+    const secAudit = new SecurityOfficer().assess(ws, createInitialProjection(ws));
+    expect(secAudit.findings.some((f) => f.id.includes('sec-polynomial-redos'))).toBe(true);
+    expect(secAudit.findings.some((f) => f.id.includes('sec-http-error-exposure'))).toBe(true);
+
+    // Run --fix after removing src/bad.ts and confirm auto-remediation heals lockfile & ONPREM.md cleanly
+    fs.unlinkSync(path.join(ws, 'src/bad.ts'));
+    const fixRun = runNodeScript(preflightScript, ['--root', ws, '--fix', '--json']);
+    expect(fixRun.status).toBe(0);
+    const fixReport = JSON.parse(fixRun.stdout);
+    expect(fixReport.valid).toBe(true);
+    expect(fixReport.remediated.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package-lock.json'), 'utf8')).version).toBe('2.0.0');
+    expect(fs.readFileSync(path.join(ws, 'docs/ONPREM.md'), 'utf8')).toContain('`node:26.13-alpine3.24`');
+  });
+
+  it('verifies release.yml contains OIDC preflight diagnostics and verbose OIDC publish logging', () => {
+    const wf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8');
+    expect(wf).toContain('check_oidc:');
+    expect(wf).toContain('preflight-oidc:');
+    expect(wf).toContain('oidc/token/exchange/package/');
+    expect(wf).toContain('::add-mask::');
+    expect(wf).toContain('--loglevel verbose');
+  });
 });
 
 

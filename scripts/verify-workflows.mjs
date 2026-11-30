@@ -209,12 +209,144 @@ export function auditWorkflowContent(relPath, content) {
     }
   }
 
+  // 5. Release workflow supply-chain & OIDC invariants
+  if (path.posix.basename(relPath).toLowerCase() === 'release.yml') {
+    if (/\bfind\s+release-artifacts\b/.test(content)) {
+      errors.push({
+        file: relPath,
+        code: 'release-relative-tarball-path',
+        message:
+          'Release workflow passes a relative tarball path (`find release-artifacts ...`) to npm publish, which npm misinterprets as a GitHub repo spec. Use `find "$(pwd)/release-artifacts" ...`.'
+      });
+    }
+    if (/\bregistry-url\s*:/.test(content)) {
+      errors.push({
+        file: relPath,
+        code: 'release-setup-node-registry-url',
+        message:
+          'Release workflow sets `registry-url:` on setup-node, which writes an empty `_authToken` in `.npmrc` and blocks npm OIDC Trusted Publishing.'
+      });
+    }
+    if (!/\bid-token\s*:\s*write\b/.test(content)) {
+      errors.push({
+        file: relPath,
+        code: 'release-missing-oidc-permission',
+        message: 'Release workflow is missing `id-token: write` required for npm OIDC Trusted Publishing.'
+      });
+    }
+    if (!/\bpackage-manager-cache\s*:\s*false\b/.test(content)) {
+      errors.push({
+        file: relPath,
+        code: 'release-missing-cache-disable',
+        message: 'Release workflow must disable `package-manager-cache: false` in publish builds.'
+      });
+    }
+  }
+
   return { file: relPath, uses, errors, warnings };
 }
 
 /**
+ * Audit a Dockerfile for immutable `@sha256:` base image digest pinning and non-root final USER.
+ */
+export function auditDockerfileContent(relPath, content) {
+  const errors = [];
+  const warnings = [];
+  const lines = content.split(/\r?\n/);
+  const digestRx = /@sha256:[0-9a-f]{64}\b/i;
+
+  let lastFromIdx = -1;
+  let fromCount = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const fromMatch = /^FROM\s+(?:--platform=\S+\s+)?(\S+)/i.exec(trimmed);
+    if (fromMatch) {
+      fromCount++;
+      lastFromIdx = i;
+      const imageRef = fromMatch[1];
+      if (imageRef.toLowerCase() !== 'scratch' && !digestRx.test(imageRef)) {
+        errors.push({
+          file: relPath,
+          line: i + 1,
+          code: 'unpinned-docker-from',
+          message: `Docker stage \`FROM ${imageRef}\` is not pinned to an immutable \`@sha256:<64-hex>\` digest.`
+        });
+      }
+    }
+  }
+
+  if (fromCount > 0) {
+    let lastUser = null;
+    for (let i = lastFromIdx + 1; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const userMatch = /^USER\s+(\S+)/i.exec(trimmed);
+      if (userMatch?.[1]) {
+        lastUser = userMatch[1].trim();
+      }
+    }
+    const userPart = lastUser ? lastUser.split(':')[0].toLowerCase() : '';
+    if (!lastUser || userPart === 'root' || userPart === '0') {
+      errors.push({
+        file: relPath,
+        code: 'docker-root-user',
+        message: `Final stage of \`${relPath}\` runs as root (${lastUser ?? 'no USER directive'}). Add a non-root \`USER\` instruction.`
+      });
+    }
+  }
+
+  return { file: relPath, fromCount, errors, warnings };
+}
+
+/**
+ * Parse package-ecosystems and labels declared in `.github/dependabot.yml`.
+ */
+export function parseDependabotMetadata(content) {
+  const ecosystems = new Set();
+  const labels = new Set();
+  const lines = content.split(/\r?\n/);
+  let inLabels = false;
+  let labelsIndent = -1;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    const ecoMatch = /^-?\s*package-ecosystem\s*:\s*['"]?([A-Za-z0-9_.-]+)['"]?/.exec(trimmed);
+    if (ecoMatch?.[1]) {
+      ecosystems.add(ecoMatch[1].toLowerCase());
+      inLabels = false;
+      continue;
+    }
+
+    if (/^labels\s*:\s*$/.test(trimmed)) {
+      inLabels = true;
+      labelsIndent = indent;
+      continue;
+    }
+
+    if (inLabels) {
+      if (indent > labelsIndent && trimmed.startsWith('-')) {
+        const lbl = trimmed.slice(1).trim().replace(/^['"]|['"]$/g, '');
+        if (lbl) labels.add(lbl);
+      } else {
+        inLabels = false;
+      }
+    }
+  }
+
+  return {
+    ecosystems: Array.from(ecosystems),
+    labels: Array.from(labels)
+  };
+}
+
+/**
  * Audit `.github/dependabot.yml` and ensure multi-subaction suites like
- * `github/codeql-action/*` are grouped together.
+ * `github/codeql-action/*` are grouped together, labels are provisioned in
+ * `scripts/configure-github.sh`, and ecosystems are supported by `scripts/pr-automation.mjs`.
  */
 export function auditDependabotConfig(rootDir, allUses) {
   const relPath = '.github/dependabot.yml';
@@ -256,6 +388,38 @@ export function auditDependabotConfig(rootDir, allUses) {
         message:
           'Workflows use multiple `github/codeql-action/*` steps, so `.github/dependabot.yml` must define a `groups:` pattern matching `github/codeql-action*` to prevent step version skew.'
       });
+    }
+  }
+
+  const depMeta = parseDependabotMetadata(content);
+
+  // Cross-check Dependabot labels against scripts/configure-github.sh (when present)
+  const configureScriptPath = path.join(rootDir, 'scripts', 'configure-github.sh');
+  if (fs.existsSync(configureScriptPath) && depMeta.labels.length > 0) {
+    const configureContent = fs.readFileSync(configureScriptPath, 'utf8');
+    for (const label of depMeta.labels) {
+      if (!configureContent.includes(`"${label}|`)) {
+        errors.push({
+          file: relPath,
+          code: 'missing-dependabot-label-provisioning',
+          message: `Dependabot label \`${label}\` in \`.github/dependabot.yml\` is not provisioned in \`scripts/configure-github.sh\`.`
+        });
+      }
+    }
+  }
+
+  // Cross-check Dependabot ecosystems against scripts/pr-automation.mjs (when present)
+  const prAutoPath = path.join(rootDir, 'scripts', 'pr-automation.mjs');
+  if (fs.existsSync(prAutoPath) && depMeta.ecosystems.length > 0) {
+    const prAutoContent = fs.readFileSync(prAutoPath, 'utf8');
+    for (const eco of depMeta.ecosystems) {
+      if (!prAutoContent.includes(`'${eco}'`)) {
+        errors.push({
+          file: relPath,
+          code: 'unsupported-dependabot-ecosystem',
+          message: `Dependabot ecosystem \`${eco}\` in \`.github/dependabot.yml\` is not handled in \`scripts/pr-automation.mjs\`.`
+        });
+      }
     }
   }
 
@@ -353,6 +517,14 @@ export function verifyRepositoryWorkflows(options = {}) {
     const depAudit = auditDependabotConfig(rootDir, allRepoUses);
     errors.push(...depAudit.errors);
     warnings.push(...depAudit.warnings);
+  }
+
+  // Verify Dockerfile digest pinning & non-root USER when present
+  const dockerfileAbs = path.join(rootDir, 'Dockerfile');
+  if (fs.existsSync(dockerfileAbs) && (!filterFiles || filterFiles.has('Dockerfile'))) {
+    const dockerAudit = auditDockerfileContent('Dockerfile', fs.readFileSync(dockerfileAbs, 'utf8'));
+    errors.push(...dockerAudit.errors);
+    warnings.push(...dockerAudit.warnings);
   }
 
   // Verify GitHub Pages bundle files exist

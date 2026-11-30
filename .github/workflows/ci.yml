@@ -34,8 +34,11 @@ jobs:
         run: npm test
       - name: Dependency Security Audit
         run: npm audit --audit-level=high
-      - name: Workflow & Supply-Chain Integrity Check
-        run: npm run verify:workflows
+      - name: Workflow, Preflight & Supply-Chain Integrity Check
+        run: |
+          set -euo pipefail
+          npm run verify:workflows
+          npm run preflight
       - name: Tarball Install Smoke Test
         run: |
           set -euo pipefail
@@ -49,7 +52,7 @@ jobs:
           test "$("$SMOKE_DIR/node_modules/.bin/n1" --version)" = "$PKG_VERSION"
           test "$("$SMOKE_DIR/node_modules/.bin/numberone" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1" --help >/dev/null
-          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); for (const k of ['NumberOneAgent', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }")
+          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); for (const k of ['NumberOneAgent', 'StreamBridge', 'BridgeClient', 'ReleaseUpdateMonitor', 'checkForNumberOneUpdates', 'announceNumberOneRelease', 'applyNumberOneUpdate', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }")
       - name: Hardened Container Build & Runtime Smoke Test
         run: |
           set -euo pipefail

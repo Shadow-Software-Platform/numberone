@@ -223,12 +223,10 @@ export class BridgeDaemonManager {
         return { stopped: false, pid: null, reason: 'No bridge daemon PID file found.' };
       }
       if (!verifyPidMatchesBridge(record.pid, this.workspaceRoot, record.procStartTicks)) {
-        if (fs.existsSync(this.pidFile)) {
-          try {
-            fs.unlinkSync(this.pidFile);
-          } catch {
-            // ignore
-          }
+        try {
+          fs.unlinkSync(this.pidFile);
+        } catch {
+          // ignore
         }
         const alive = isProcessAlive(record.pid);
         return {
@@ -261,7 +259,7 @@ export class BridgeDaemonManager {
       );
       if (!stillRunning) {
         try {
-          if (fs.existsSync(this.pidFile)) fs.unlinkSync(this.pidFile);
+          fs.unlinkSync(this.pidFile);
         } catch {
           // ignore
         }

@@ -54,11 +54,19 @@ export interface ArbitrationResult {
 
 function normalizeScopePath(p: string): string {
   const posix = p.replace(/\\/g, '/');
-  const norm = path.posix
-    .normalize(posix)
-    .replace(/^(?:\.\/)+/, '')
-    .replace(/^\/+/, '')
-    .replace(/\/+$/, '');
+  let norm = path.posix.normalize(posix);
+  while (norm.startsWith('./')) {
+    norm = norm.slice(2);
+  }
+  let start = 0;
+  while (start < norm.length && norm.charCodeAt(start) === 47 /* '/' */) {
+    start += 1;
+  }
+  let end = norm.length;
+  while (end > start && norm.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  norm = norm.slice(start, end);
   return norm === '.' ? '' : norm;
 }
 

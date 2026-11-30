@@ -9,6 +9,7 @@ import { NumberOneMcpServer } from './harness/mcp-server.js';
 import { NumberOneAgent } from './harness/number-one.js';
 import { installHarnessShims } from './harness/shims.js';
 import { atomicWriteFileSync, readTextFileSafe } from './utils/fs-helpers.js';
+import { resolveScopedEnvVar } from './utils/http.js';
 import { redactObjectDeep, redactSecrets } from './utils/redactor.js';
 import { generateShellHook } from './watchers/command-runner.js';
 import { isGitRepository, recordGitHookEvent, SupportedGitHook } from './watchers/git-hooks.js';
@@ -79,7 +80,7 @@ function getPackageVersion(): string {
   } catch {
     // ignore
   }
-  return '1.0.0';
+  return '1.1.0';
 }
 
 function assertSafeFlagKey(key: string): void {
@@ -440,20 +441,22 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         github: {
           enabled: Boolean(config?.persistence.github?.enabled),
           tokenPresent: Boolean(
-            config?.persistence.github?.tokenEnvVar
-              ? process.env[config.persistence.github.tokenEnvVar]
-              : process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+            resolveScopedEnvVar(
+              config?.persistence.github?.tokenEnvVar,
+              ['GITHUB_', 'GH_'],
+              ['GITHUB_TOKEN', 'GH_TOKEN']
+            )
           )
         },
         jira: {
           enabled: Boolean(config?.persistence.jira?.enabled),
           credentialsPresent: Boolean(
-            (config?.persistence.jira?.emailEnvVar
-              ? process.env[config.persistence.jira.emailEnvVar]
-              : process.env.JIRA_EMAIL) &&
-              (config?.persistence.jira?.apiTokenEnvVar
-                ? process.env[config.persistence.jira.apiTokenEnvVar]
-                : process.env.JIRA_API_TOKEN)
+            resolveScopedEnvVar(config?.persistence.jira?.emailEnvVar, ['JIRA_'], ['JIRA_EMAIL']) &&
+              resolveScopedEnvVar(
+                config?.persistence.jira?.apiTokenEnvVar,
+                ['JIRA_'],
+                ['JIRA_API_TOKEN']
+              )
           )
         }
       };
@@ -1066,12 +1069,14 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
     }
 
     case 'record-shell-failure': {
+      if (!agent.store.isInitialized()) return 0;
       const cmdRaw = process.env.N1_SHELL_CMD ?? flagStr(flags, 'command') ?? '';
       const exitCodeRaw = process.env.N1_SHELL_EXIT ?? flagStr(flags, 'exit-code') ?? '1';
       const shellName = process.env.N1_SHELL_NAME ?? 'shell';
       if (!cmdRaw) return 0;
       const cmd = redactSecrets(cmdRaw);
-      const exitCode = Number.parseInt(exitCodeRaw, 10);
+      const parsedExit = Number.parseInt(exitCodeRaw, 10);
+      const exitCode = Number.isFinite(parsedExit) ? parsedExit : 1;
       const ev = agent.recordEvent({
         type: exitCode >= 128 ? 'exec.crashed' : 'exec.failed',
         actor: { kind: 'human', id: process.env.USER ?? 'operator' },
@@ -1080,7 +1085,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         tags: ['exec', 'shell-hook', exitCode >= 128 ? 'crash' : 'failure'],
         payload: {
           command: cmd,
-          exitCode: Number.isFinite(exitCode) ? exitCode : 1
+          exitCode
         }
       });
       if (asJson) printOutput(ev, true);
@@ -1088,8 +1093,13 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
     }
 
     case 'shell-hook': {
-      const shell = positionals[0] === 'zsh' ? 'zsh' : 'bash';
-      process.stdout.write(generateShellHook(shell) + '\n');
+      const requestedShell = positionals[0] ?? 'bash';
+      if (requestedShell !== 'bash' && requestedShell !== 'zsh') {
+        throw new CliInputError(
+          `Unsupported shell "${requestedShell}" for shell-hook. Allowed: bash, zsh`
+        );
+      }
+      process.stdout.write(generateShellHook(requestedShell) + '\n');
       return 0;
     }
 
@@ -1133,7 +1143,10 @@ if (isInvokedAsCli()) {
       if (code !== 0) process.exitCode = code;
     })
     .catch((err) => {
-      const wantsJson = process.argv.includes('--json') || process.argv.includes('--json=true');
+      const rawArgs = process.argv.slice(2);
+      const ddIdx = rawArgs.indexOf('--');
+      const preDashArgs = ddIdx === -1 ? rawArgs : rawArgs.slice(0, ddIdx);
+      const wantsJson = preDashArgs.includes('--json') || preDashArgs.includes('--json=true');
       printError(err instanceof Error ? err.message : String(err), wantsJson);
       process.exitCode = 1;
     });

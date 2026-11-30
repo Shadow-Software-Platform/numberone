@@ -49,7 +49,7 @@ jobs:
           test "$("$SMOKE_DIR/node_modules/.bin/n1" --version)" = "$PKG_VERSION"
           test "$("$SMOKE_DIR/node_modules/.bin/numberone" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1" --help >/dev/null
-          PKG_ENTRY="$SMOKE_DIR/node_modules/$PKG_NAME/dist/index.js" node -e "import(process.env.PKG_ENTRY).then(m => { if (!m.NumberOneAgent) process.exit(1); })"
+          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); for (const k of ['NumberOneAgent', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }")
       - name: Hardened Container Build & Runtime Smoke Test
         run: |
           set -euo pipefail

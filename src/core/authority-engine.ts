@@ -53,19 +53,28 @@ export interface ArbitrationResult {
 
 function normalizeScopePath(p: string): string {
   const posix = p.replace(/\\/g, '/');
-  const norm = path.posix.normalize(posix).replace(/^\.\//, '').replace(/^\/+/, '');
+  const norm = path.posix
+    .normalize(posix)
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
   return norm === '.' ? '' : norm;
+}
+
+function isWildcardScopePath(scopePath: string): boolean {
+  const s = normalizeScopePath(scopePath);
+  return s === '' || s === '*' || s === '**';
 }
 
 function pathMatchesScope(targetPath: string, scopePath: string): boolean {
   const t = normalizeScopePath(targetPath);
   const s = normalizeScopePath(scopePath);
-  if (s === '*' || s === '') return true;
+  if (s === '*' || s === '**' || s === '') return true;
   if (t === s) return true;
   if (s.includes('*') || s.includes('?')) {
     return matchGlobLinear(t, s);
   }
-  if (t.startsWith(s.endsWith('/') ? s : s + '/')) return true;
+  if (t.startsWith(s + '/')) return true;
   return false;
 }
 
@@ -114,6 +123,16 @@ export function extractAffirmativeClauses(text: string): string[] {
   }
 
   return affirmative;
+}
+
+function matchesRawPattern(text: string, pattern: string): boolean {
+  if (!pattern || !text) return false;
+  const bounded = text.length > MAX_REGEX_INPUT_LENGTH ? text.slice(0, MAX_REGEX_INPUT_LENGTH) : text;
+  const safeRx = compileSafeRegex(pattern, 'i');
+  if (safeRx) {
+    return safeRx.test(bounded);
+  }
+  return bounded.toLowerCase().includes(pattern.toLowerCase());
 }
 
 function matchesPatternInAffirmativeText(fullText: string, pattern: string): boolean {
@@ -174,27 +193,40 @@ function extractSignificantTokens(phrase: string): string[] {
   });
 }
 
+function clauseMatchesApproach(clause: string, normalizedFailed: string, targetTokens: string[]): boolean {
+  const lower = clause.toLowerCase();
+  if (normalizedFailed.length >= 6 && lower.includes(normalizedFailed)) {
+    return true;
+  }
+  const clauseTokens = new Set(extractSignificantTokens(clause));
+  const matched = targetTokens.filter((t) => clauseTokens.has(t)).length;
+  const required =
+    targetTokens.length <= 2 ? targetTokens.length : Math.max(3, Math.ceil(targetTokens.length * 0.75));
+  return matched >= required;
+}
+
 /**
- * Checks whether any affirmative clause of the proposal proposes repeating a
- * historically failed approach.
+ * Checks whether any affirmative clause of the proposal (or raw executable command)
+ * proposes repeating a historically failed approach.
  */
-function affirmativelyRepeatsApproach(proposalText: string, failedApproach: string): boolean {
+function affirmativelyRepeatsApproach(
+  proposalText: string,
+  failedApproach: string,
+  rawCommand = ''
+): boolean {
   const cleanedFailed = stripTrailingFailedNote(failedApproach).trim();
   const targetTokens = extractSignificantTokens(cleanedFailed);
   if (targetTokens.length === 0) return false;
 
-  const affirmativeClauses = extractAffirmativeClauses(proposalText);
   const normalizedFailed = cleanedFailed.toLowerCase();
 
+  if (rawCommand.trim().length > 0 && clauseMatchesApproach(rawCommand, normalizedFailed, targetTokens)) {
+    return true;
+  }
+
+  const affirmativeClauses = extractAffirmativeClauses(proposalText);
   for (const clause of affirmativeClauses) {
-    const lower = clause.toLowerCase();
-    if (normalizedFailed.length >= 6 && lower.includes(normalizedFailed)) {
-      return true;
-    }
-    const clauseTokens = new Set(extractSignificantTokens(clause));
-    const matched = targetTokens.filter((t) => clauseTokens.has(t)).length;
-    const required = targetTokens.length <= 2 ? targetTokens.length : Math.max(3, Math.ceil(targetTokens.length * 0.75));
-    if (matched >= required) {
+    if (clauseMatchesApproach(clause, normalizedFailed, targetTokens)) {
       return true;
     }
   }
@@ -233,14 +265,14 @@ export class AuthorityEngine {
   ): ArbitrationResult {
     const conflicts: AuthorityConflict[] = [];
     const targetPaths = proposal.targetPaths ?? [];
-    const approachAndCommand = [
-      proposal.command ?? '',
+    const rawCommand = (proposal.command ?? '').trim();
+    const proseApproach = [
       proposal.proposedApproach ?? '',
       ...(proposal.sessionAssumptions ?? [])
     ]
       .filter(Boolean)
       .join('\n');
-    const fullProposalText = [proposal.action, proposal.intent, approachAndCommand]
+    const proseProposalText = [proposal.action, proposal.intent, proseApproach]
       .filter(Boolean)
       .join('\n');
 
@@ -253,22 +285,27 @@ export class AuthorityEngine {
 
       const hasPathScope = directive.scopePaths.length > 0;
       const hasTagScope = directive.scopeTags.length > 0;
+      const hasWildcardPathScope =
+        hasPathScope && directive.scopePaths.some((sp) => isWildcardScopePath(sp));
 
       const pathMatch =
-        hasPathScope &&
-        targetPaths.some((tp) => directive.scopePaths.some((sp) => pathMatchesScope(tp, sp)));
+        hasWildcardPathScope ||
+        (hasPathScope &&
+          targetPaths.some((tp) => directive.scopePaths.some((sp) => pathMatchesScope(tp, sp))));
       const tagMatch =
         hasTagScope &&
         directive.scopeTags.some((st) => proposalTags.has(st.toLowerCase()));
 
-      // Global ONLY when both scopePaths and scopeTags are empty
+      // Global when both scopePaths and scopeTags are empty, or when scopePaths contains a wildcard (*, **, .)
       const inScope = (!hasPathScope && !hasTagScope) || pathMatch || tagMatch;
 
       if (inScope) {
         applicableDirectives.push(directive);
 
         for (const forbidden of directive.forbiddenPatterns) {
-          if (matchesPatternInAffirmativeText(fullProposalText, forbidden)) {
+          const hitProse = matchesPatternInAffirmativeText(proseProposalText, forbidden);
+          const hitCommand = rawCommand.length > 0 && matchesRawPattern(rawCommand, forbidden);
+          if (hitProse || hitCommand) {
             conflicts.push({
               level: directive.issuedBy === 'numberone' ? 'L2_NUMBER_ONE_DIRECTIVE' : 'L3_OFFICER_GATE',
               sourceType: 'directive',
@@ -283,7 +320,9 @@ export class AuthorityEngine {
 
         if ((proposal.proposedApproach || proposal.command) && directive.requiredPatterns.length > 0) {
           for (const required of directive.requiredPatterns) {
-            if (!matchesPatternInAffirmativeText(fullProposalText, required)) {
+            const hitProse = matchesPatternInAffirmativeText(proseProposalText, required);
+            const hitCommand = rawCommand.length > 0 && matchesRawPattern(rawCommand, required);
+            if (!hitProse && !hitCommand) {
               conflicts.push({
                 level: directive.issuedBy === 'numberone' ? 'L2_NUMBER_ONE_DIRECTIVE' : 'L3_OFFICER_GATE',
                 sourceType: 'directive',
@@ -310,13 +349,13 @@ export class AuthorityEngine {
     for (const match of relevantLessons) {
       const lesson = match.lesson;
       for (const failed of lesson.failedApproaches) {
-        if (affirmativelyRepeatsApproach(fullProposalText, failed)) {
+        if (affirmativelyRepeatsApproach(proseProposalText, failed, rawCommand)) {
           conflicts.push({
-            level: 'L1_SOR_INVARIANT',
+            level: lesson.verified ? 'L1_SOR_INVARIANT' : 'L3_OFFICER_GATE',
             sourceType: 'lesson',
             sourceId: lesson.id,
             eventId: lesson.eventId,
-            severity: lesson.severity === 'critical' ? 'blocking' : 'mandatory',
+            severity: lesson.verified && lesson.severity === 'critical' ? 'blocking' : 'mandatory',
             message: `Proposed approach repeats failed approach recorded in lesson "${lesson.title}": "${failed}".`,
             authoritativeGuidance: `Apply verified resolution: ${lesson.resolution || lesson.preventionRule}`
           });
@@ -332,7 +371,7 @@ export class AuthorityEngine {
       tags: proposal.tags
     });
     for (const attempt of relevantFailedAttempts) {
-      if (affirmativelyRepeatsApproach(fullProposalText, attempt.approach)) {
+      if (affirmativelyRepeatsApproach(proseProposalText, attempt.approach, rawCommand)) {
         conflicts.push({
           level: 'L1_SOR_INVARIANT',
           sourceType: 'failed_attempt',

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { StreamStore } from '../core/stream-store.js';
 import { StreamEvent } from '../core/types.js';
@@ -91,6 +92,17 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
   if (isSensitiveSecretFile(absPath)) {
     throw new Error(`Refusing to ingest sensitive secret/credential file as transcript: ${absPath}`);
   }
+  try {
+    const realPath = fs.realpathSync(absPath);
+    if (isSensitiveSecretFile(realPath)) {
+      throw new Error(`Refusing to ingest sensitive secret/credential file as transcript: ${absPath}`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Refusing to ingest')) {
+      throw err;
+    }
+    // Missing or unreadable path will be rejected by readTextFileSafe below
+  }
   const maxBytes = options.maxFileBytes ?? 25 * 1024 * 1024;
   // FD-based safe read (O_NOFOLLOW | O_NONBLOCK): blocks symlinks, FIFOs, and oversized files atomically
   const raw = readTextFileSafe(absPath, maxBytes);
@@ -169,11 +181,11 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
           failedAttemptCount++;
         }
 
-        // 3. Detect explicit lessons learned
+        // 3. Detect explicit lessons learned (unverified L4 extraction from session transcript)
         if (LESSON_HINTS.test(contentText)) {
           const ev = store.append({
             type: 'lesson.captured',
-            actor: { kind: 'numberone', id: 'transcript-ingestor', name: 'Number One Ingestor' },
+            actor: { kind: 'ai-agent', id: harness, name: `${harness} transcript` },
             harness,
             sessionId,
             timestamp,
@@ -285,7 +297,7 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
     if (/^(lesson|lesson learned):/i.test(block) || LESSON_HINTS.test(block)) {
       const ev = store.append({
         type: 'lesson.captured',
-        actor: { kind: 'numberone', id: 'transcript-ingestor' },
+        actor: { kind: 'ai-agent', id: harness, name: `${harness} transcript` },
         harness,
         sessionId,
         summary: `Lesson: ${block.slice(0, 120)}`,
@@ -346,7 +358,10 @@ function detectHarnessFromPath(filePath: string): string {
   return 'transcript';
 }
 
-function extractContentField(obj: Record<string, unknown>): string {
+const MAX_CONTENT_EXTRACTION_DEPTH = 16;
+
+function extractContentField(obj: Record<string, unknown>, depth = 0): string {
+  if (depth >= MAX_CONTENT_EXTRACTION_DEPTH) return '';
   if (typeof obj.content === 'string') return obj.content.trim();
   if (Array.isArray(obj.content)) {
     return obj.content
@@ -362,8 +377,8 @@ function extractContentField(obj: Record<string, unknown>): string {
       .trim();
   }
   if (typeof obj.message === 'string') return obj.message.trim();
-  if (obj.message && typeof obj.message === 'object') {
-    return extractContentField(obj.message as Record<string, unknown>);
+  if (obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message)) {
+    return extractContentField(obj.message as Record<string, unknown>, depth + 1);
   }
   return '';
 }

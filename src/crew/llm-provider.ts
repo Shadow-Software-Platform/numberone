@@ -1,5 +1,6 @@
 import { NumberOneConfig } from '../core/types.js';
 import {
+  isTrustedHostForAmbientToken,
   readResponseJsonBounded,
   resilientFetch,
   resolveScopedEnvVar
@@ -46,7 +47,8 @@ export function sanitizeModelIdentifier(raw: unknown, fallback: string): string 
 /**
  * Harness-agnostic pluggable LLM provider.
  * Uses resilientFetch with strict timeouts, redirect:error, SSRF guards, provider-scoped
- * env-var resolution, header-only auth, bounded JSON body reading, and egress secret redaction.
+ * env-var resolution, host-bound ambient credentials, header-only auth, bounded JSON body
+ * reading, and egress secret redaction.
  */
 export class PluggableLlmProvider implements LlmProvider {
   private readonly provider: NonNullable<NumberOneConfig['llm']>['provider'];
@@ -72,8 +74,36 @@ export class PluggableLlmProvider implements LlmProvider {
     return this.provider;
   }
 
+  private getEffectiveBaseUrl(): string | null {
+    if (this.provider === 'openai-compatible') {
+      return (this.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '');
+    }
+    if (this.provider === 'anthropic') {
+      return (this.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
+    }
+    if (this.provider === 'gemini') {
+      return (this.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+    }
+    return null;
+  }
+
+  private isTrustedTargetUrl(baseUrl: string): boolean {
+    if (this.provider === 'openai-compatible') {
+      return isTrustedHostForAmbientToken(baseUrl, [(h) => h === 'api.openai.com']);
+    }
+    if (this.provider === 'anthropic') {
+      return isTrustedHostForAmbientToken(baseUrl, [(h) => h === 'api.anthropic.com']);
+    }
+    if (this.provider === 'gemini') {
+      return isTrustedHostForAmbientToken(baseUrl, [(h) => h === 'generativelanguage.googleapis.com']);
+    }
+    return false;
+  }
+
   private resolveApiKey(): string | null {
     if (this.provider === 'none') return null;
+    const base = this.getEffectiveBaseUrl();
+    if (!base || !this.isTrustedTargetUrl(base)) return null;
     if (this.provider === 'openai-compatible') {
       return resolveScopedEnvVar(this.apiKeyEnvVar, ['OPENAI_', 'LLM_'], ['OPENAI_API_KEY']);
     }
@@ -81,11 +111,7 @@ export class PluggableLlmProvider implements LlmProvider {
       return resolveScopedEnvVar(this.apiKeyEnvVar, ['ANTHROPIC_', 'LLM_'], ['ANTHROPIC_API_KEY']);
     }
     if (this.provider === 'gemini') {
-      return resolveScopedEnvVar(
-        this.apiKeyEnvVar,
-        ['GEMINI_', 'GOOGLE_', 'LLM_'],
-        ['GEMINI_API_KEY']
-      );
+      return resolveScopedEnvVar(this.apiKeyEnvVar, ['GEMINI_', 'LLM_'], ['GEMINI_API_KEY']);
     }
     return null;
   }
@@ -96,7 +122,8 @@ export class PluggableLlmProvider implements LlmProvider {
 
   public async complete(messages: LlmMessage[], maxTokens = 600): Promise<string | null> {
     const apiKey = this.resolveApiKey();
-    if (!apiKey || this.provider === 'none') return null;
+    const base = this.getEffectiveBaseUrl();
+    if (!apiKey || !base || this.provider === 'none') return null;
 
     const redactedMessages = messages.map((m) => ({
       role: m.role,
@@ -105,7 +132,6 @@ export class PluggableLlmProvider implements LlmProvider {
 
     try {
       if (this.provider === 'openai-compatible') {
-        const base = (this.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '');
         const model = this.model ?? 'gpt-4o-mini';
         const res = await resilientFetch(`${base}/chat/completions`, {
           method: 'POST',
@@ -122,7 +148,10 @@ export class PluggableLlmProvider implements LlmProvider {
             temperature: 0.2
           })
         });
-        if (!res.ok) return null;
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
         const json = await readResponseJsonBounded<{
           choices?: Array<{ message?: { content?: string } }>;
         }>(res, 2_000_000);
@@ -137,7 +166,6 @@ export class PluggableLlmProvider implements LlmProvider {
         const userMsgs = redactedMessages
           .filter((m) => m.role !== 'system')
           .map((m) => ({ role: m.role, content: m.content }));
-        const base = (this.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
         const model = this.model ?? 'claude-3-5-sonnet-latest';
         const res = await resilientFetch(`${base}/v1/messages`, {
           method: 'POST',
@@ -155,7 +183,10 @@ export class PluggableLlmProvider implements LlmProvider {
             messages: userMsgs
           })
         });
-        if (!res.ok) return null;
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
         const json = await readResponseJsonBounded<{
           content?: Array<{ type: string; text?: string }>;
         }>(res, 2_000_000);
@@ -164,7 +195,6 @@ export class PluggableLlmProvider implements LlmProvider {
 
       if (this.provider === 'gemini') {
         const model = this.model ?? 'gemini-2.5-flash';
-        const base = (this.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
         const combined = redactedMessages.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join('\n\n');
         // Pass API key via x-goog-api-key header (never in URL query string!)
         const res = await resilientFetch(`${base}/models/${encodeURIComponent(model)}:generateContent`, {
@@ -180,7 +210,10 @@ export class PluggableLlmProvider implements LlmProvider {
             generationConfig: { maxOutputTokens: maxTokens, temperature: 0.2 }
           })
         });
-        if (!res.ok) return null;
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
         const json = await readResponseJsonBounded<{
           candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
         }>(res, 2_000_000);

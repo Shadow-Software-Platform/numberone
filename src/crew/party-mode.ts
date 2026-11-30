@@ -390,6 +390,8 @@ export class PartyModeOrchestrator {
 
     if (assembledOfficers.length === 0) {
       assembledOfficers = [...enabledInConfig];
+    } else {
+      assembledOfficers = Array.from(new Set(assembledOfficers));
     }
 
     const state: WorkspaceProjection = this.replay.getCurrentState();
@@ -509,8 +511,9 @@ export class PartyModeOrchestrator {
     }
 
     // Round 2A: Deterministic Evidence-Backed Peer Challenges & Rebuttals
-    const challengeResolutions =
-      assembledOfficers.length > 1 ? resolvePeerChallenges(assessments) : [];
+    const challengeResolutions = assessments.some((a) => a.challengesToPeers.length > 0)
+      ? resolvePeerChallenges(assessments)
+      : [];
 
     for (const res of challengeResolutions) {
       const sourceOfficer = this.roster[res.fromOfficer];
@@ -685,25 +688,45 @@ export class PartyModeOrchestrator {
     });
 
     // Authoritative Directive Lifecycle: issue fresh gate on HOLD (superseding stale gate for same topic),
-    // and auto-supersede stale Crew Remediation Gate directives on APPROVE!
+    // and auto-supersede stale Crew Remediation Gate directives on APPROVE only when every officer
+    // who issued the veto is present in the assembled crew (prevents partial-officer specialist bypass).
     const gateTitle = `Crew Remediation Gate: ${options.topic}`;
-    const priorActiveGates: DirectiveRecord[] = Object.values(state.directives).filter(
-      (d) =>
-        d.active &&
-        d.issuedBy === 'numberone' &&
-        d.title.startsWith('Crew Remediation Gate:') &&
-        (d.title === gateTitle ||
-          (consensusReached &&
-            (d.scopePaths.length === 0 ||
-              d.scopePaths.every(
-                (sp) =>
-                  !assessments.some((a) =>
-                    a.findings.some(
-                      (f) => f.blocksRelease && f.affectedPaths.includes(sp)
-                    )
-                  )
-              ))))
+    const assembledSet = new Set<OfficerRole>(assembledOfficers);
+    const allOfficers: OfficerRole[] = ['engineering', 'security', 'bridge'];
+    const extractRequiredVetoOfficers = (directive: DirectiveRecord): OfficerRole[] => {
+      const explicit = directive.scopeTags
+        .filter((t) => t.startsWith('veto:'))
+        .map((t) => t.slice(5))
+        .filter((r): r is OfficerRole => r === 'engineering' || r === 'security' || r === 'bridge');
+      return explicit.length > 0 ? Array.from(new Set(explicit)) : allOfficers;
+    };
+    const blockingPathsSet = new Set(
+      assessments.flatMap((a) =>
+        a.findings
+          .filter((f) => f.blocksRelease)
+          .flatMap((f) => f.affectedPaths.map(normalizePath))
+      )
     );
+    const priorActiveGates: DirectiveRecord[] = Object.values(state.directives).filter((d) => {
+      if (!d.active || d.issuedBy !== 'numberone' || !d.title.startsWith('Crew Remediation Gate:')) {
+        return false;
+      }
+      if (!consensusReached) {
+        return d.title === gateTitle;
+      }
+      const requiredOfficers = extractRequiredVetoOfficers(d);
+      const allVetoOfficersAssembled = requiredOfficers.every((role) => assembledSet.has(role));
+      if (!allVetoOfficersAssembled) {
+        return false;
+      }
+      if (d.title === gateTitle) {
+        return true;
+      }
+      return (
+        d.scopePaths.length === 0 ||
+        d.scopePaths.every((sp) => !blockingPathsSet.has(normalizePath(sp)))
+      );
+    });
 
     let issuedDirectiveId: string | undefined;
     const supersededDirectiveIds: string[] = [];
@@ -713,9 +736,10 @@ export class PartyModeOrchestrator {
       issuedDirectiveId = directiveId;
       const blockingFindings = assessments.flatMap((a) => a.findings.filter((f) => f.blocksRelease));
       const blockingPaths = Array.from(
-        new Set(blockingFindings.flatMap((f) => f.affectedPaths))
+        new Set(blockingFindings.flatMap((f) => f.affectedPaths.map(normalizePath)))
       );
       const blockingCategories = Array.from(new Set(blockingFindings.map((f) => f.category)));
+      const vetoOfficerTags = Array.from(new Set(vetoes.map((v) => `veto:${v.officer}`)));
       const sameTopicPrior = priorActiveGates.filter((d) => d.title === gateTitle);
 
       this.store.append({
@@ -727,14 +751,16 @@ export class PartyModeOrchestrator {
         correlationId: partySessionId,
         summary: `Blocking remediation gate: ${options.topic}`,
         affectedPaths: blockingPaths,
-        tags: ['directive', 'party-mode', 'blocking', ...blockingCategories],
+        tags: ['directive', 'party-mode', 'blocking', ...vetoOfficerTags, ...blockingCategories],
         payload: {
           directiveId,
           title: gateTitle,
           directive: numberOneRuling,
           rationale: vetoes.map((v) => `${v.officer}: ${v.reason}`).join('; '),
           scopePaths: blockingPaths,
-          scopeTags: Array.from(new Set(['release', 'deploy', ...blockingCategories])),
+          scopeTags: Array.from(
+            new Set(['release', 'deploy', ...vetoOfficerTags, ...blockingCategories])
+          ),
           forbiddenPatterns: deriveContextualForbiddenPatterns(blockingFindings),
           requiredPatterns: [],
           severity: 'blocking',

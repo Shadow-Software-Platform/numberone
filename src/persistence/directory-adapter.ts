@@ -105,18 +105,23 @@ export class DirectoryPersistenceAdapter implements PersistenceAdapter {
     ensureDir(this.targetDir, 0o700);
     ensureDir(this.issuesDir, 0o700);
     const taxonomyPath = path.join(this.targetDir, 'taxonomy.json');
-    if (!fs.existsSync(taxonomyPath)) {
-      atomicWriteJsonSync(
-        taxonomyPath,
-        {
-          projectKey: this.projectKey,
-          components: ['Engineering Officer', 'Security Officer', 'Bridge Officer', 'Number One SoR'],
-          activeSprint: `${this.projectKey}-Sprint-1`,
-          createdAt: new Date().toISOString()
-        },
-        0o600
-      );
+    if (!isWritablePathConfinedToRoot(this.targetDir, taxonomyPath)) {
+      throw new Error(`Taxonomy path escapes directory store root: ${taxonomyPath}`);
     }
+    await withFileLockAsync(this.lockPath, async () => {
+      if (!fs.existsSync(taxonomyPath)) {
+        atomicWriteJsonSync(
+          taxonomyPath,
+          {
+            projectKey: this.projectKey,
+            components: ['Engineering Officer', 'Security Officer', 'Bridge Officer', 'Number One SoR'],
+            activeSprint: `${this.projectKey}-Sprint-1`,
+            createdAt: new Date().toISOString()
+          },
+          0o600
+        );
+      }
+    });
   }
 
   private nextIssueNumber(): number {
@@ -185,8 +190,11 @@ export class DirectoryPersistenceAdapter implements PersistenceAdapter {
       ) {
         const issueKey = existingRef.externalKey.split('#')[0]!;
         const issuePath = this.resolveSafeIssuePath(issueKey);
-        const issue = readJsonSafe<DirectoryScrumIssue>(issuePath);
+        const issue = readJsonSafe<DirectoryScrumIssue>(issuePath, 5 * 1024 * 1024, this.issuesDir);
         if (issue) {
+          if (!Array.isArray(issue.comments)) {
+            issue.comments = [];
+          }
           const commentId = `c-${issue.comments.length + 1}`;
           issue.comments.push({
             id: commentId,
@@ -318,25 +326,33 @@ export class DirectoryPersistenceAdapter implements PersistenceAdapter {
     const sinceMs = sinceTimestamp ? Date.parse(sinceTimestamp) : NaN;
     const pulled: PulledExternalEvent[] = [];
     for (const file of files) {
-      const issue = readJsonSafe<DirectoryScrumIssue>(path.join(this.issuesDir, file));
-      if (!issue) continue;
+      const issue = readJsonSafe<DirectoryScrumIssue>(
+        path.join(this.issuesDir, file),
+        5 * 1024 * 1024,
+        this.issuesDir
+      );
+      if (!issue || typeof issue !== 'object') continue;
+      const updatedAt = typeof issue.updatedAt === 'string' ? issue.updatedAt : new Date().toISOString();
       if (sinceTimestamp) {
-        const updMs = Date.parse(issue.updatedAt);
+        const updMs = Date.parse(updatedAt);
         if (Number.isFinite(sinceMs) && Number.isFinite(updMs)) {
           if (updMs < sinceMs) continue;
-        } else if (issue.updatedAt < sinceTimestamp) {
+        } else if (updatedAt < sinceTimestamp) {
           continue;
         }
       }
+      const labels = Array.isArray(issue.labels)
+        ? issue.labels.filter((l): l is string => typeof l === 'string')
+        : [];
       pulled.push({
-        externalId: issue.id,
-        externalKey: issue.key,
+        externalId: String(issue.id ?? file),
+        externalKey: String(issue.key ?? file),
         backend: 'directory',
         type: issue.status === 'done' ? 'issue.resolved' : 'issue.opened',
-        summary: issue.summary,
-        actorName: issue.reporter,
-        timestamp: issue.updatedAt,
-        tags: issue.labels,
+        summary: String(issue.summary ?? ''),
+        actorName: String(issue.reporter ?? 'directory-user'),
+        timestamp: updatedAt,
+        tags: labels,
         payload: {
           issueId: `dir-${issue.key}`,
           externalKey: issue.key,
@@ -362,8 +378,8 @@ export class DirectoryPersistenceAdapter implements PersistenceAdapter {
     if (!isWritablePathConfinedToRoot(this.issuesDir, issuePath)) {
       return { ok: false, reason: `Issue path escapes directory store: "${issueKey}"` };
     }
-    const issue = readJsonSafe<DirectoryScrumIssue>(issuePath);
-    if (!issue) {
+    const issue = readJsonSafe<DirectoryScrumIssue>(issuePath, 5 * 1024 * 1024, this.issuesDir);
+    if (!issue || typeof issue !== 'object') {
       return { ok: false, reason: `Missing directory Scrum issue file ${issuePath}` };
     }
     if (ref.entityType === 'issue') {
@@ -377,7 +393,8 @@ export class DirectoryPersistenceAdapter implements PersistenceAdapter {
     }
     if (ref.entityType === 'comment') {
       const commentId = (ref.externalKey ?? '').split('#')[1];
-      const found = issue.comments.find((c) => c.id === commentId);
+      const comments = Array.isArray(issue.comments) ? issue.comments : [];
+      const found = comments.find((c) => c && c.id === commentId);
       if (!found || found.eventHash !== event.hash) {
         return {
           ok: false,

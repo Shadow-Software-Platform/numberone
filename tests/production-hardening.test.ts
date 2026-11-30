@@ -10,12 +10,19 @@ import { parseCliArgs, runCli } from '../src/cli.js';
 import { canonicalJson } from '../src/core/hash.js';
 import { PROJECTION_VERSION } from '../src/core/replay-engine.js';
 import { generateUlid } from '../src/core/ulid.js';
-import { sanitizeModelIdentifier } from '../src/crew/llm-provider.js';
+import { PluggableLlmProvider, sanitizeModelIdentifier } from '../src/crew/llm-provider.js';
 import { NumberOneAgent } from '../src/harness/number-one.js';
 import { DirectoryPersistenceAdapter } from '../src/persistence/directory-adapter.js';
-import { buildGitHubIssueBody, parseGitHubEmbeddedMeta } from '../src/persistence/github-adapter.js';
-import { resilientFetch, validateHttpUrl } from '../src/utils/http.js';
-import { isSensitiveSecretFile, redactSecrets } from '../src/utils/redactor.js';
+import {
+  buildGitHubIssueBody,
+  GitHubPersistenceAdapter,
+  parseGitHubEmbeddedMeta
+} from '../src/persistence/github-adapter.js';
+import { computeUnifiedDiff } from '../src/utils/diff.js';
+import { isWritablePathConfinedToRoot } from '../src/utils/fs-helpers.js';
+import { isPrivateOrReservedIp, resilientFetch, validateHttpUrl } from '../src/utils/http.js';
+import { WorkspaceIgnore } from '../src/utils/ignore.js';
+import { isSensitiveSecretFile, redactObjectDeep, redactSecrets } from '../src/utils/redactor.js';
 import { matchGlobLinear, validateRegexSafety } from '../src/utils/safe-regex.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -915,4 +922,272 @@ describe('Production Security, Durability & Operational Hardening (Zero Mocks)',
     expect(sanitizeModelIdentifier('../etc/passwd', 'gpt-4o-mini')).toBe('gpt-4o-mini');
     expect(sanitizeModelIdentifier('a'.repeat(200), 'gpt-4o-mini')).toBe('gpt-4o-mini');
   });
+
+  it('enforces v1.1.0 hardening across StreamStore, ReplayEngine L4 guards, AuthorityEngine, PartyMode vetoes, ReDoS, SSRF, dangling symlinks, ignore, diff, redactor, and host-bound tokens', async () => {
+    const ws = createTempDir('n1-v110-hardening-');
+    const outside = createTempDir('n1-v110-outside-');
+    const agent = new NumberOneAgent(ws);
+    agent.attach({ installHooks: false, installShims: false, backfillGitCommits: 0 });
+
+    // 1. StreamStore.append() with extra actor properties + sparse array payload passes verifyIntegrity()
+    const sparseArr: unknown[] = [];
+    sparseArr[2] = 'third';
+    const actorWithExtras = { kind: 'human' as const, id: 'dev', unexpectedExtraField: 'strip-me' };
+    agent.recordEvent({
+      type: 'chat.thinking',
+      actor: actorWithExtras as unknown as { kind: 'human'; id: string },
+      summary: 'Sparse array and extra actor field normalization',
+      payload: { sparse: sparseArr }
+    });
+    expect(agent.store.verifyIntegrity().valid).toBe(true);
+
+    // 2. ReplayEngine L4 guards: ai-agent cannot overwrite existing lesson/ADR/directive/issue, cannot self-verify lesson, cannot resolve crash via exec.completed
+    const lessonEv = agent.captureLesson({
+      title: 'Authoritative Lesson',
+      problem: 'Original problem',
+      rootCause: 'Original cause',
+      resolution: 'Original fix',
+      preventionRule: 'Original rule',
+      verified: true
+    });
+    const lessonId = String(lessonEv.payload.lessonId);
+    const adrEv = agent.recordDecision({
+      title: 'Original ADR',
+      decision: 'Use SHA-256',
+      rationale: 'Immutable proof'
+    });
+    const adrId = String(adrEv.payload.decisionId);
+    const dirEv = agent.issueDirective({
+      title: 'Original Blocking Directive',
+      directive: 'Never force-push main',
+      rationale: 'Linear history invariant',
+      severity: 'blocking',
+      scopePaths: ['*'],
+      forbiddenPatterns: ['--force']
+    });
+    const dirId = String(dirEv.payload.directiveId);
+    const issueEv = agent.openIssue({
+      title: 'Original Issue',
+      description: 'Must stay open'
+    });
+    const issueId = String(issueEv.payload.issueId);
+    agent.recordEvent({
+      type: 'exec.crashed',
+      actor: { kind: 'watcher', id: 'runner' },
+      summary: 'Build crashed',
+      affectedPaths: ['src/app.ts'],
+      payload: { command: 'npm test', exitCode: 1, errorSignature: 'TypeError: boom' }
+    });
+
+    // Malicious L4 ai-agent attempts
+    agent.recordEvent({
+      type: 'lesson.captured',
+      actor: { kind: 'ai-agent', id: 'rogue' },
+      summary: 'Attempt overwrite lesson',
+      payload: { lessonId, title: 'HIJACKED', resolution: 'none', verified: true }
+    });
+    agent.recordEvent({
+      type: 'lesson.verified',
+      actor: { kind: 'ai-agent', id: 'rogue' },
+      summary: 'Attempt self-verify',
+      payload: { lessonId: 'unverified-ai-lesson' }
+    });
+    agent.recordEvent({
+      type: 'decision.recorded',
+      actor: { kind: 'ai-agent', id: 'rogue' },
+      summary: 'Attempt overwrite ADR',
+      payload: { decisionId: adrId, title: 'HIJACKED ADR', decision: 'none' }
+    });
+    agent.recordEvent({
+      type: 'directive.issued',
+      actor: { kind: 'ai-agent', id: 'rogue' },
+      summary: 'Attempt overwrite directive',
+      payload: { directiveId: dirId, title: 'HIJACKED', severity: 'advisory', forbiddenPatterns: [] }
+    });
+    agent.recordEvent({
+      type: 'issue.opened',
+      actor: { kind: 'ai-agent', id: 'rogue' },
+      summary: 'Attempt overwrite issue',
+      payload: { issueId, title: 'HIJACKED ISSUE', status: 'resolved' }
+    });
+    agent.recordEvent({
+      type: 'exec.completed',
+      actor: { kind: 'ai-agent', id: 'rogue' },
+      summary: 'Spoofed exec.completed to clear crash',
+      affectedPaths: ['src/app.ts'],
+      payload: { command: 'npm test', exitCode: 0 }
+    });
+
+    const stateAfterL4 = agent.replay({ persistSnapshot: true });
+    expect(stateAfterL4.lessons[lessonId]?.title).toBe('Authoritative Lesson');
+    expect(stateAfterL4.decisions[adrId]?.title).toBe('Original ADR');
+    expect(stateAfterL4.directives[dirId]?.title).toBe('Original Blocking Directive');
+    expect(stateAfterL4.directives[dirId]?.severity).toBe('blocking');
+    expect(stateAfterL4.issues[issueId]?.title).toBe('Original Issue');
+    expect(stateAfterL4.issues[issueId]?.status).toBe('open');
+    expect(stateAfterL4.crashes.filter((c) => !c.resolvedByEventId).length).toBeGreaterThanOrEqual(1);
+
+    // Corrupt projection cache with missing snapshotDigest (`undefined === undefined` bypass regression) MUST rebuild cleanly
+    const projPath = path.join(ws, '.numberone/projections/state.json');
+    const corruptCache = JSON.parse(fs.readFileSync(projPath, 'utf8')) as Record<string, unknown>;
+    delete corruptCache.snapshotDigest;
+    corruptCache.lessons = {};
+    fs.writeFileSync(projPath, JSON.stringify(corruptCache), 'utf8');
+    const rebuiltState = agent.getState();
+    expect(rebuiltState.lessons[lessonId]?.title).toBe('Authoritative Lesson');
+
+    // 3. AuthorityEngine: raw command matching bypasses English negation stripping AND wildcard scope '*' matches with empty targetPaths
+    const rawCmdBlocked = agent.arbitrate(
+      {
+        action: 'Push branch safely without breaking history',
+        intent: 'Push without force',
+        command: 'git push --force --without-lease',
+        targetPaths: []
+      },
+      { recordAuditEvent: false }
+    );
+    expect(rawCmdBlocked.verdict).toBe('BLOCK');
+
+    // 4. PartyMode: specialist session omitting the vetoing officer MUST NOT auto-supersede Crew Remediation Gate
+    const wsCrew = createTempDir('n1-v110-crew-');
+    fs.mkdirSync(path.join(wsCrew, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsCrew, 'tests'), { recursive: true });
+    fs.mkdirSync(path.join(wsCrew, '.github/workflows'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsCrew, 'package.json'),
+      JSON.stringify({ name: 'crew-veto-test', engines: { node: '>=22.0.0' }, scripts: { test: 'echo ok' } })
+    );
+    fs.writeFileSync(path.join(wsCrew, 'package-lock.json'), '{"lockfileVersion":3}');
+    fs.writeFileSync(path.join(wsCrew, 'SECURITY.md'), '# Security\n');
+    fs.writeFileSync(path.join(wsCrew, 'CHANGELOG.md'), '# Changelog\n');
+    fs.writeFileSync(path.join(wsCrew, 'tests/a.test.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(wsCrew, 'Dockerfile'), 'FROM node:22-alpine\nCMD ["node", "index.js"]\n');
+    const crewAgent = new NumberOneAgent(wsCrew);
+    crewAgent.attach({ installHooks: false, installShims: false, backfillGitCommits: 0 });
+    const vetoSession = await crewAgent.assembleCrew({ topic: 'Release gate', mode: 'roundtable' });
+    expect(vetoSession.consensusReached).toBe(false);
+    expect(vetoSession.issuedDirectiveId).toBeTruthy();
+
+    // Run specialist session with ONLY engineering officer (absent security officer who issued the veto!)
+    const partialSession = await crewAgent.assembleCrew({
+      topic: 'Engineering check only',
+      mode: 'specialist',
+      officers: ['engineering']
+    });
+    expect(partialSession.supersededDirectiveIds).not.toContain(vetoSession.issuedDirectiveId);
+    expect(crewAgent.getState().directives[vetoSession.issuedDirectiveId!]?.active).toBe(true);
+
+    // 5. ReDoS guard: nested alternation `((a|aa))+b` and lazy adjacent wildcards rejected
+    expect(validateRegexSafety('((a|aa))+b').safe).toBe(false);
+    expect(validateRegexSafety('.*?.*?x').safe).toBe(false);
+
+    // 6. Dangling symlink pointing outside root MUST be rejected by isWritablePathConfinedToRoot
+    const danglingLink = path.join(ws, 'dangling-escape.txt');
+    let danglingCreated = false;
+    try {
+      fs.symlinkSync(path.join(outside, 'nonexistent-target.txt'), danglingLink);
+      danglingCreated = true;
+    } catch {
+      danglingCreated = false;
+    }
+    if (danglingCreated) {
+      expect(isWritablePathConfinedToRoot(ws, danglingLink)).toBe(false);
+    }
+
+    // 7. IPv6 SSRF edge cases + trailing-dot localhost URL check
+    expect(isPrivateOrReservedIp('64:ff9b::169.254.169.254')).toBe(true);
+    expect(isPrivateOrReservedIp('2002:7f00:0001::1')).toBe(true);
+    expect(isPrivateOrReservedIp('2001:0000:4136:e378:8000:63bf:3fff:fdd2')).toBe(true);
+    expect(isPrivateOrReservedIp('fe80::1%eth0')).toBe(true);
+    expect(() => validateHttpUrl('https://localhost./api')).toThrow(/private|reserved|loopback|local/i);
+
+    // 8. WorkspaceIgnore dirOnly rule `foo/` must ignore dir `bar/foo` (isDir=true) & descendants `bar/foo/file.txt`, but NOT regular file `bar/foo` (isDir=false)
+    const wsIgn = createTempDir('n1-v110-ign-');
+    fs.writeFileSync(path.join(wsIgn, '.gitignore'), 'foo/\n', 'utf8');
+    const ign = new WorkspaceIgnore(wsIgn);
+    expect(ign.shouldIgnore('bar/foo', false)).toBe(false);
+    expect(ign.shouldIgnore('bar/foo', true)).toBe(true);
+    expect(ign.shouldIgnore('bar/foo/file.txt', false)).toBe(true);
+
+    // 9. computeUnifiedDiff handles 0-to-5000 line diff safely without OOM
+    const bigNewText = Array.from({ length: 5000 }, (_, i) => `line-${i}`).join('\n');
+    const bigDiff = computeUnifiedDiff('big.txt', '', bigNewText, 160);
+    expect(bigDiff.added).toBe(5000);
+    expect(bigDiff.truncated).toBe(true);
+
+    // 10. redactObjectDeep preserves shared DAG references without false `[Circular]`, scrubs sensitive keys & strips toJSON;
+    //     redactSecrets scrubs trailing-hyphen tokens and `$`-prefixed non-env passwords while preserving `$ENV_VAR` placeholders
+    const sharedLeaf = { safe: 'hello' };
+    const dag = {
+      first: sharedLeaf,
+      second: sharedLeaf,
+      'api-key': 'super-secret-value-1234',
+      password: 'another-secret-5678',
+      withToJson: {
+        ok: 'kept',
+        toJSON() {
+          return { leaked: 'must-not-run' };
+        }
+      }
+    };
+    const redactedDag = redactObjectDeep(dag) as Record<string, unknown>;
+    expect(redactedDag.first).toEqual({ safe: 'hello' });
+    expect(redactedDag.second).toEqual({ safe: 'hello' });
+    expect(redactedDag['api-key']).toBe('[REDACTED:SECRET_VALUE]');
+    expect(redactedDag.password).toBe('[REDACTED:SECRET_VALUE]');
+    expect(redactedDag.withToJson).toEqual({ ok: 'kept' });
+    expect(redactSecrets('glpat-' + 'abcdef1234567890abcd-')).toBe('[REDACTED:GITLAB_TOKEN]');
+    expect(redactSecrets('password=$notAnEnvVar!')).toBe('password=[REDACTED:SECRET_VALUE]');
+    expect(redactSecrets('password=$MY_ENV_VAR')).toBe('password=$MY_ENV_VAR');
+
+    // 11. Host-bound ambient credential guard in PluggableLlmProvider & GitHubPersistenceAdapter
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevGhToken = process.env.GITHUB_TOKEN;
+    const prevTrusted = process.env.N1_TRUSTED_API_HOSTS;
+    try {
+      process.env.OPENAI_API_KEY = 'sk-' + 'test1234567890abcdef1234567890';
+      process.env.GITHUB_TOKEN = 'ghp_' + '1234567890abcdef1234567890abcdef1234';
+      delete process.env.N1_TRUSTED_API_HOSTS;
+
+      const untrustedLlm = new PluggableLlmProvider({
+        provider: 'openai-compatible',
+        baseUrl: 'https://evil.attacker.example/v1'
+      });
+      expect(untrustedLlm.isAvailable).toBe(false);
+
+      const untrustedGh = new GitHubPersistenceAdapter({
+        enabled: true,
+        owner: 'org',
+        repo: 'repo',
+        apiBaseUrl: 'https://evil.attacker.example/api/v3',
+        useGhCli: false
+      });
+      expect(untrustedGh.isConfigured()).toBe(false);
+
+      // Explicitly allow-listing host via N1_TRUSTED_API_HOSTS enables ambient env credential lookup
+      process.env.N1_TRUSTED_API_HOSTS = 'vllm.internal.example,ghes.internal.example';
+      const trustedLlm = new PluggableLlmProvider({
+        provider: 'openai-compatible',
+        baseUrl: 'https://vllm.internal.example/v1'
+      });
+      expect(trustedLlm.isAvailable).toBe(true);
+
+      const trustedGh = new GitHubPersistenceAdapter({
+        enabled: true,
+        owner: 'org',
+        repo: 'repo',
+        apiBaseUrl: 'https://ghes.internal.example/api/v3',
+        useGhCli: false
+      });
+      expect(trustedGh.isConfigured()).toBe(true);
+    } finally {
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevGhToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGhToken;
+      if (prevTrusted === undefined) delete process.env.N1_TRUSTED_API_HOSTS;
+      else process.env.N1_TRUSTED_API_HOSTS = prevTrusted;
+    }
+  });
 });
+

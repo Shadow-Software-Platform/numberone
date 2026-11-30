@@ -4,7 +4,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamStore } from '../core/stream-store.js';
 import { StreamEvent } from '../core/types.js';
-import { atomicWriteFileSync, isWritablePathConfinedToRoot } from '../utils/fs-helpers.js';
+import {
+  atomicWriteFileSync,
+  isWritablePathConfinedToRoot,
+  readTextFileSafe
+} from '../utils/fs-helpers.js';
 
 const HOOK_MARKER = '# NUMBERONE-MANAGED-HOOK';
 const SUPPORTED_HOOKS = ['post-commit', 'post-checkout', 'post-merge', 'pre-push'] as const;
@@ -29,6 +33,8 @@ function runGit(workspaceRoot: string, args: string[]): string | null {
     return execFileSync('git', args, {
       cwd: workspaceRoot,
       encoding: 'utf8',
+      timeout: 15_000,
+      maxBuffer: 16 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore']
     }).trim();
   } catch {
@@ -58,8 +64,8 @@ function resolveLocalCliInvocation(): string | null {
 /**
  * Installs non-destructive Git hooks that forward commit, checkout, merge, and push
  * events to Number One while preserving any pre-existing user hooks.
- * Uses `git rev-parse --git-path hooks` (worktree & core.hooksPath safe),
- * refuses symlink hook targets, and uses strict POSIX single-quoting with `--workspace` before `-- "$@"`.
+ * Uses `git rev-parse --git-path hooks` (worktree safe), refuses external core.hooksPath
+ * escapes and symlink hook targets, and uses strict POSIX single-quoting with `--workspace` before `-- "$@"`.
  */
 export function installGitHooks(workspaceRoot: string, cliCommand = 'numberone'): {
   installed: string[];
@@ -75,16 +81,38 @@ export function installGitHooks(workspaceRoot: string, cliCommand = 'numberone')
   if (!hooksPathRel) {
     return { installed: [], skippedReason: 'Workspace is not a git repository' };
   }
-  const hooksDir = path.resolve(workspaceRoot, hooksPathRel);
   const resolvedRoot = path.resolve(workspaceRoot);
+  const hooksDir = path.resolve(resolvedRoot, hooksPathRel);
+  const gitCommonDirRel = runGit(workspaceRoot, ['rev-parse', '--git-common-dir']);
+  const resolvedGitCommonDir = gitCommonDirRel ? path.resolve(resolvedRoot, gitCommonDirRel) : null;
+
   const hooksInsideWorkspace =
     hooksDir === resolvedRoot || hooksDir.startsWith(`${resolvedRoot}${path.sep}`);
+  const hooksInsideGitCommonDir = Boolean(
+    resolvedGitCommonDir &&
+      (hooksDir === resolvedGitCommonDir || hooksDir.startsWith(`${resolvedGitCommonDir}${path.sep}`))
+  );
 
-  if (hooksInsideWorkspace && !isWritablePathConfinedToRoot(resolvedRoot, hooksDir)) {
+  let confinementRoot: string;
+  if (hooksInsideWorkspace) {
+    confinementRoot = resolvedRoot;
+  } else if (hooksInsideGitCommonDir && resolvedGitCommonDir) {
+    confinementRoot = resolvedGitCommonDir;
+  } else {
+    throw new Error(
+      `Refusing to write git hooks outside workspace or git common directory: ${hooksDir}`
+    );
+  }
+
+  if (!isWritablePathConfinedToRoot(confinementRoot, hooksDir)) {
     throw new Error(`Refusing to write git hooks through symlinked path: ${hooksDir}`);
   }
-  if (fs.existsSync(hooksDir) && fs.lstatSync(hooksDir).isSymbolicLink()) {
-    throw new Error(`Refusing to write into symlinked hooks directory: ${hooksDir}`);
+  try {
+    if (fs.lstatSync(hooksDir).isSymbolicLink()) {
+      throw new Error(`Refusing to write into symlinked hooks directory: ${hooksDir}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
   }
 
   fs.mkdirSync(hooksDir, { recursive: true });
@@ -96,13 +124,16 @@ export function installGitHooks(workspaceRoot: string, cliCommand = 'numberone')
   const installed: string[] = [];
   for (const hook of SUPPORTED_HOOKS) {
     const hookPath = path.join(hooksDir, hook);
-    if (hooksInsideWorkspace && !isWritablePathConfinedToRoot(resolvedRoot, hookPath)) {
-      throw new Error(`Refusing to write git hook outside workspace confinement: ${hookPath}`);
+    if (!isWritablePathConfinedToRoot(confinementRoot, hookPath)) {
+      throw new Error(`Refusing to write git hook outside confinement root: ${hookPath}`);
     }
+    let hookExists = false;
     try {
-      if (fs.lstatSync(hookPath).isSymbolicLink()) {
-        throw new Error(`Refusing to overwrite symlinked git hook: ${hookPath}`);
+      const st = fs.lstatSync(hookPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refusing to overwrite symlinked or non-regular git hook: ${hookPath}`);
       }
+      hookExists = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
@@ -123,8 +154,11 @@ export function installGitHooks(workspaceRoot: string, cliCommand = 'numberone')
 
     const snippet = ['', HOOK_MARKER, ...runnerLines, ''].join('\n');
 
-    if (fs.existsSync(hookPath)) {
-      const existing = fs.readFileSync(hookPath, 'utf8');
+    if (hookExists) {
+      const existing = readTextFileSafe(hookPath, 512_000, confinementRoot);
+      if (existing === null) {
+        throw new Error(`Refusing to modify oversized or unreadable git hook: ${hookPath}`);
+      }
       if (!existing.includes(HOOK_MARKER)) {
         atomicWriteFileSync(hookPath, existing.trimEnd() + '\n' + snippet, 0o755);
       }

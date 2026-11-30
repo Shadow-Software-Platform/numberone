@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { ReplayEngine } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import { KnowledgePractice, OfficerRole, WorkspaceProjection } from '../core/types.js';
-import { buildSanitizedChildEnv } from '../utils/redactor.js';
+import { buildSanitizedChildEnv, isSafeRecordKey, redactSecrets } from '../utils/redactor.js';
 import { validateRegexSafety } from '../utils/safe-regex.js';
 import { evaluatePracticeMatcherOnVirtualFiles } from './base-officer.js';
 import { createDefaultCrewRoster } from './party-mode.js';
@@ -17,7 +17,12 @@ import {
 export const KnowledgeUpdateProposalSchema = z.object({
   officer: z.enum(['engineering', 'security', 'bridge']),
   practice: z.object({
-    id: z.string().min(2).max(120).regex(/^[a-zA-Z0-9._-]+$/),
+    id: z
+      .string()
+      .min(2)
+      .max(120)
+      .regex(/^[a-zA-Z0-9._-]+$/)
+      .refine((s) => isSafeRecordKey(s), 'Practice ID must not use reserved prototype key names'),
     title: z.string().min(3).max(200),
     category: z.string().min(2).max(80),
     description: z.string().min(3).max(1000),
@@ -280,7 +285,7 @@ export class KnowledgeEvolutionEngine {
       } else if (proposal.proof.reproducibleCommand.includes('\0')) {
         reasons.push('Benchmark command contains disallowed null byte.');
       } else {
-        commandExecuted = proposal.proof.reproducibleCommand;
+        commandExecuted = redactSecrets(proposal.proof.reproducibleCommand);
         const proc = spawnSync(proposal.proof.reproducibleCommand, {
           cwd: this.store.workspaceRoot,
           shell: true,
@@ -291,7 +296,7 @@ export class KnowledgeEvolutionEngine {
         });
         if (proc.status !== 0) {
           reasons.push(
-            `Benchmark command exited with status ${proc.status ?? 'null'}: ${(proc.stderr || proc.stdout || '').trim().slice(0, 200)}`
+            `Benchmark command exited with status ${proc.status ?? 'null'}: ${redactSecrets((proc.stderr || proc.stdout || '').trim()).slice(0, 200)}`
           );
         } else {
           try {
@@ -324,7 +329,7 @@ export class KnowledgeEvolutionEngine {
             }
           } catch (err) {
             reasons.push(
-              `Invalid benchmark output from "${proposal.proof.reproducibleCommand}": ${err instanceof Error ? err.message : String(err)}`
+              `Invalid benchmark output from "${commandExecuted}": ${redactSecrets(err instanceof Error ? err.message : String(err))}`
             );
           }
         }
@@ -375,6 +380,7 @@ export class KnowledgeEvolutionEngine {
       }
     }
 
+    const sanitizedReasons = reasons.map((r) => redactSecrets(r));
     const verificationMetrics = {
       truePositivesBefore,
       truePositivesAfter,
@@ -382,13 +388,13 @@ export class KnowledgeEvolutionEngine {
       commandExecuted
     };
 
-    if (reasons.length > 0) {
+    if (sanitizedReasons.length > 0) {
       const rejectEv = this.store.append({
         type: 'officer.knowledge.rejected',
         actor: { kind: 'numberone', id: 'evolution-engine', name: 'Number One Evolution Gate' },
         harness: 'evolution-engine',
         causationId: proposedEv.id,
-        summary: `Rejected knowledge update "${proposal.practice.title}" for ${proposal.officer}: ${reasons[0]}`,
+        summary: `Rejected knowledge update "${proposal.practice.title}" for ${proposal.officer}: ${sanitizedReasons[0]}`,
         tags: ['evolution', 'rejected', proposal.officer],
         payload: {
           officer: proposal.officer,
@@ -396,7 +402,7 @@ export class KnowledgeEvolutionEngine {
           measuredDelta,
           verificationMetrics,
           crossKpiImpact,
-          reasons
+          reasons: sanitizedReasons
         }
       });
 
@@ -405,7 +411,7 @@ export class KnowledgeEvolutionEngine {
         officer: proposal.officer,
         practiceId: proposal.practice.id,
         measuredKpiDelta: measuredDelta,
-        reasons,
+        reasons: sanitizedReasons,
         eventId: rejectEv.id,
         verificationMetrics,
         crossKpiImpact

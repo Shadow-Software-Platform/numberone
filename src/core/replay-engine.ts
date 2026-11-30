@@ -159,13 +159,20 @@ function addUnique(list: string[], item: string, maxLen?: number): void {
   }
 }
 
+const MAX_UNRESOLVED_CRASHES = 500;
+
+function isPrivilegedActor(kind: StreamEvent['actor']['kind']): boolean {
+  return kind === 'numberone' || kind === 'officer' || kind === 'human';
+}
+
 function trimCrashesWindow(crashes: WorkspaceProjection['crashes']): void {
   const resolved = crashes.filter((c) => Boolean(c.resolvedByEventId));
-  if (resolved.length <= MAX_RESOLVED_CRASHES) return;
   const unresolved = crashes.filter((c) => !c.resolvedByEventId);
+  if (resolved.length <= MAX_RESOLVED_CRASHES && unresolved.length <= MAX_UNRESOLVED_CRASHES) return;
   const keptResolved = resolved.slice(-MAX_RESOLVED_CRASHES);
+  const keptUnresolved = unresolved.slice(-MAX_UNRESOLVED_CRASHES);
   crashes.length = 0;
-  crashes.push(...[...unresolved, ...keptResolved].sort((a, b) => a.seq - b.seq));
+  crashes.push(...[...keptUnresolved, ...keptResolved].sort((a, b) => a.seq - b.seq));
 }
 
 const GENERIC_DIRECTIVE_TAGS = new Set(['directive', 'advisory', 'mandatory', 'blocking']);
@@ -337,8 +344,8 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     }
 
     case 'exec.completed': {
-      // Do not allow unprivileged L4 AI sessions to forge exec.completed to clear real crashes
-      if (event.actor.kind === 'ai-agent') break;
+      // Only privileged actors (numberone, officer, human) may resolve crashes via exec.completed
+      if (!isPrivilegedActor(event.actor.kind)) break;
       if (!state.recentExecutions) state.recentExecutions = [];
       state.recentExecutions.push({ seq: event.seq, ok: true });
       if (state.recentExecutions.length > 50) {
@@ -393,6 +400,9 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     case 'lesson.captured': {
       const lessonId = asString(p.lessonId, event.id);
       if (!isSafeRecordKey(lessonId)) break;
+      const privileged = isPrivilegedActor(event.actor.kind);
+      // Unprivileged actors (e.g., L4 AI sessions) cannot overwrite existing lessons or self-verify
+      if (!privileged && hasOwnSafe(state.lessons, lessonId)) break;
       const sev = p.severity;
       const severity: LessonRecord['severity'] =
         sev === 'low' || sev === 'medium' || sev === 'high' || sev === 'critical' ? sev : 'medium';
@@ -411,7 +421,7 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
         affectedPaths: event.affectedPaths,
         tags: event.tags,
         severity,
-        verified: Boolean(p.verified),
+        verified: privileged ? Boolean(p.verified) : false,
         appliedCount: 0,
         sourceEventIds: asStringArray(p.sourceEventIds)
       };
@@ -419,6 +429,7 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     }
 
     case 'lesson.verified': {
+      if (!isPrivilegedActor(event.actor.kind)) break;
       const lessonId = asString(p.lessonId);
       if (hasOwnSafe(state.lessons, lessonId)) {
         state.lessons[lessonId]!.verified = true;
@@ -435,7 +446,7 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     }
 
     case 'lesson.superseded': {
-      if (event.actor.kind === 'ai-agent') break;
+      if (!isPrivilegedActor(event.actor.kind)) break;
       const lessonId = asString(p.lessonId);
       const supersededBy = asString(p.supersededBy, event.id);
       if (hasOwnSafe(state.lessons, lessonId)) {
@@ -445,10 +456,13 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     }
 
     case 'decision.recorded': {
+      const isL4Agent = event.actor.kind === 'ai-agent';
       const decisionId = asString(p.decisionId, event.id);
       if (!isSafeRecordKey(decisionId)) break;
+      // L4 AI sessions cannot overwrite an existing recorded ADR or supersede prior human/SoR ADRs
+      if (isL4Agent && hasOwnSafe(state.decisions, decisionId)) break;
       const supersedes = asString(p.supersedes);
-      if (hasOwnSafe(state.decisions, supersedes)) {
+      if (!isL4Agent && hasOwnSafe(state.decisions, supersedes)) {
         state.decisions[supersedes]!.status = 'superseded';
         state.decisions[supersedes]!.supersededBy = decisionId;
       }
@@ -474,8 +488,9 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     case 'directive.issued': {
       const directiveId = asString(p.directiveId, event.id);
       if (!isSafeRecordKey(directiveId)) break;
-      const isPrivileged =
-        event.actor.kind === 'numberone' || event.actor.kind === 'officer' || event.actor.kind === 'human';
+      const isPrivileged = isPrivilegedActor(event.actor.kind);
+      // L4 AI sessions cannot overwrite an existing directive
+      if (!isPrivileged && hasOwnSafe(state.directives, directiveId)) break;
       const supersedes = asString(p.supersedes);
       if (isPrivileged && hasOwnSafe(state.directives, supersedes)) {
         state.directives[supersedes]!.active = false;
@@ -512,8 +527,8 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     }
 
     case 'directive.superseded': {
-      // L4 AI sessions cannot unilaterally disable Number One directives
-      if (event.actor.kind === 'ai-agent') break;
+      // Only privileged actors may disable Number One / officer directives
+      if (!isPrivilegedActor(event.actor.kind)) break;
       const directiveId = asString(p.directiveId);
       if (hasOwnSafe(state.directives, directiveId)) {
         state.directives[directiveId]!.active = false;
@@ -525,6 +540,8 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     case 'issue.opened': {
       const issueId = asString(p.issueId, event.id);
       if (!isSafeRecordKey(issueId)) break;
+      // L4 AI sessions cannot overwrite an existing issue record
+      if (event.actor.kind === 'ai-agent' && hasOwnSafe(state.issues, issueId)) break;
       const kindRaw = p.kind;
       const kind: IssueRecord['kind'] =
         kindRaw === 'bug' ||
@@ -557,8 +574,11 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
         tags: event.tags,
         openedAt: event.timestamp,
         updatedAt: event.timestamp,
-        relatedEventIds: [event.id, ...asStringArray(p.relatedEventIds)].slice(-MAX_RELATED_EVENT_IDS),
-        externalRefs: { ...event.storageManifest.remotes }
+        relatedEventIds: [
+          ...asStringArray(p.relatedEventIds).slice(-(MAX_RELATED_EVENT_IDS - 1)),
+          event.id
+        ],
+        externalRefs: hydrateNullRecord(event.storageManifest.remotes)
       };
       break;
     }
@@ -575,7 +595,10 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
           statusRaw === 'resolved' ||
           statusRaw === 'reopened'
         ) {
-          existing.status = statusRaw;
+          // L4 AI sessions cannot resolve issues via issue.updated (issue.resolved is privileged)
+          if (!(event.actor.kind === 'ai-agent' && statusRaw === 'resolved')) {
+            existing.status = statusRaw;
+          }
         }
         if (typeof p.title === 'string') existing.title = p.title;
         if (typeof p.description === 'string') existing.description = p.description;
@@ -614,7 +637,7 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
           resolvedAt: event.timestamp,
           resolution: asString(p.resolution, 'Closed externally'),
           relatedEventIds: [event.id],
-          externalRefs: { ...event.storageManifest.remotes }
+          externalRefs: hydrateNullRecord(event.storageManifest.remotes)
         };
       }
       break;
@@ -634,6 +657,7 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     case 'crew.assembled': {
       const partyId = asString(p.partySessionId, event.correlationId ?? event.id);
       if (!isSafeRecordKey(partyId)) break;
+      if (!isPrivilegedActor(event.actor.kind) && hasOwnSafe(state.partySessions, partyId)) break;
       const officers = asStringArray(p.officers).filter(isOfficerRole);
       const modeRaw = p.mode;
       const mode: 'roundtable' | 'specialist' | 'auto-triage' =
@@ -851,30 +875,61 @@ export class ReplayEngine {
     }
 
     const head = this.store.getHead();
-    const rawCached = readJsonSafe<WorkspaceProjection>(this.snapshotPath);
+    const rawCached = readJsonSafe<WorkspaceProjection>(
+      this.snapshotPath,
+      50 * 1024 * 1024,
+      this.store.projectionsDir
+    );
     if (
       rawCached &&
+      typeof rawCached === 'object' &&
+      !Array.isArray(rawCached) &&
       rawCached.projectionVersion === PROJECTION_VERSION &&
       rawCached.workspaceRoot === this.store.workspaceRoot &&
+      Number.isSafeInteger(rawCached.lastSeq) &&
+      rawCached.lastSeq >= 0 &&
       rawCached.lastSeq <= head.lastSeq &&
+      typeof rawCached.lastEventHash === 'string' &&
+      /^[a-f0-9]{64}$/.test(rawCached.lastEventHash) &&
       typeof rawCached.snapshotDigest === 'string' &&
-      rawCached.snapshotDigest === computeProjectionDigest(rawCached) &&
-      (rawCached.lastSeq === 0 ||
-        this.store.getEventById(rawCached.lastEventId ?? '')?.hash === rawCached.lastEventHash)
+      rawCached.officers &&
+      typeof rawCached.officers === 'object' &&
+      Boolean(rawCached.officers.engineering) &&
+      Boolean(rawCached.officers.security) &&
+      Boolean(rawCached.officers.bridge)
     ) {
-      const cached = hydrateCachedProjection(rawCached);
-      if (cached.lastSeq === head.lastSeq) {
-        return cached;
+      try {
+        const digestMatches = rawCached.snapshotDigest === computeProjectionDigest(rawCached);
+        let anchorValid = false;
+        if (digestMatches) {
+          if (rawCached.lastSeq === 0) {
+            anchorValid = rawCached.lastEventHash === GENESIS_HASH && rawCached.lastEventId === null;
+          } else if (typeof rawCached.lastEventId === 'string' && rawCached.lastEventId.length > 0) {
+            const anchorEvent = this.store.getEventById(rawCached.lastEventId);
+            anchorValid =
+              anchorEvent !== null &&
+              anchorEvent.seq === rawCached.lastSeq &&
+              anchorEvent.hash === rawCached.lastEventHash;
+          }
+        }
+        if (anchorValid) {
+          const cached = hydrateCachedProjection(rawCached);
+          if (cached.lastSeq === head.lastSeq) {
+            return cached;
+          }
+          const tail = this.store.query({ sinceSeq: cached.lastSeq + 1, untilSeq: head.lastSeq });
+          for (const ev of tail) {
+            applyEventToProjection(cached, ev);
+          }
+          if (tail.length > 0) {
+            cached.rebuiltAt = tail[tail.length - 1]!.timestamp;
+          }
+          this.persistState(cached);
+          return cached;
+        }
+      } catch {
+        // Fall through to deterministic full replay on corrupt or malformed cache
       }
-      const tail = this.store.query({ sinceSeq: cached.lastSeq + 1, untilSeq: head.lastSeq });
-      for (const ev of tail) {
-        applyEventToProjection(cached, ev);
-      }
-      if (tail.length > 0) {
-        cached.rebuiltAt = tail[tail.length - 1]!.timestamp;
-      }
-      this.persistState(cached);
-      return cached;
     }
 
     return this.replay({ persistSnapshot: true });

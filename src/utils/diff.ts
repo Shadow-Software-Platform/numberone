@@ -15,6 +15,7 @@ export function computeUnifiedDiff(
   after: string,
   maxLines = 160
 ): LineDiffResult {
+  const safeMaxLines = Number.isFinite(maxLines) ? Math.max(0, Math.floor(maxLines)) : 160;
   const a = before === '' ? [] : before.split(/\r?\n/);
   const b = after === '' ? [] : after.split(/\r?\n/);
 
@@ -33,24 +34,36 @@ export function computeUnifiedDiff(
   const midA = a.slice(start, endA + 1);
   const midB = b.slice(start, endB + 1);
 
-  const lines: string[] = [`--- a/${filePath}`, `+++ b/${filePath}`];
-  let added = 0;
-  let removed = 0;
-
   if (midA.length === 0 && midB.length === 0) {
     return { added: 0, removed: 0, unified: '', truncated: false };
   }
 
+  const lines: string[] = [];
+  let totalLines = 0;
+  const pushLine = (line: string): void => {
+    totalLines++;
+    if (lines.length < safeMaxLines) {
+      lines.push(line);
+    }
+  };
+
+  pushLine(`--- a/${filePath}`);
+  pushLine(`+++ b/${filePath}`);
+  let added = 0;
+  let removed = 0;
+
   const ctxStart = Math.max(0, start - 2);
   const ctxEndA = Math.min(a.length, endA + 3);
-  lines.push(`@@ -${ctxStart + 1},${ctxEndA - ctxStart} +${ctxStart + 1},${ctxEndA - ctxStart - midA.length + midB.length} @@`);
+  pushLine(
+    `@@ -${ctxStart + 1},${ctxEndA - ctxStart} +${ctxStart + 1},${ctxEndA - ctxStart - midA.length + midB.length} @@`
+  );
 
   for (let i = ctxStart; i < start; i++) {
-    lines.push(` ${a[i]!}`);
+    pushLine(` ${a[i]!}`);
   }
 
-  // Use LCS for reasonably sized changed regions, fallback to block replacement for huge edits
-  if (midA.length * midB.length <= 250_000) {
+  // Use LCS only when BOTH sides are non-empty and within DP budget (prevents 0*N DP allocation on huge create/delete)
+  if (midA.length > 0 && midB.length > 0 && midA.length * midB.length <= 250_000) {
     const m = midA.length;
     const n = midB.length;
     const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
@@ -69,47 +82,47 @@ export function computeUnifiedDiff(
     let j = 0;
     while (i < m && j < n) {
       if (midA[i] === midB[j]) {
-        lines.push(` ${midA[i]!}`);
+        pushLine(` ${midA[i]!}`);
         i++;
         j++;
       } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-        lines.push(`-${midA[i]!}`);
+        pushLine(`-${midA[i]!}`);
         removed++;
         i++;
       } else {
-        lines.push(`+${midB[j]!}`);
+        pushLine(`+${midB[j]!}`);
         added++;
         j++;
       }
     }
     while (i < m) {
-      lines.push(`-${midA[i]!}`);
+      pushLine(`-${midA[i]!}`);
       removed++;
       i++;
     }
     while (j < n) {
-      lines.push(`+${midB[j]!}`);
+      pushLine(`+${midB[j]!}`);
       added++;
       j++;
     }
   } else {
     for (const l of midA) {
-      lines.push(`-${l}`);
+      pushLine(`-${l}`);
       removed++;
     }
     for (const l of midB) {
-      lines.push(`+${l}`);
+      pushLine(`+${l}`);
       added++;
     }
   }
 
   for (let i = endA + 1; i < ctxEndA; i++) {
-    lines.push(` ${a[i]!}`);
+    pushLine(` ${a[i]!}`);
   }
 
-  const truncated = lines.length > maxLines;
+  const truncated = totalLines > safeMaxLines;
   const outputLines = truncated
-    ? [...lines.slice(0, maxLines), `... (${lines.length - maxLines} more diff lines truncated; full content stored in fallback blob)`]
+    ? [...lines, `... (${totalLines - safeMaxLines} more diff lines truncated; full content stored in fallback blob)`]
     : lines;
 
   return {

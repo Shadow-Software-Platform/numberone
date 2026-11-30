@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { RemoteRecordRef, StreamEvent } from '../core/types.js';
 import {
+  isTrustedHostForAmbientToken,
   readResponseJsonBounded,
   readResponseTextBounded,
   resilientFetch,
@@ -42,6 +43,11 @@ export const GITHUB_LABELS: Array<{ name: string; color: string; description: st
 
 const EMBEDDED_MARKER_PREFIX = 'numberone:event';
 const SAFE_GH_SEGMENT_RX = /^[A-Za-z0-9._-]{1,100}$/;
+const SAFE_NUMERIC_ID_RX = /^\d{1,20}$/;
+
+function isSafeGitHubSegment(value: string): boolean {
+  return SAFE_GH_SEGMENT_RX.test(value) && value !== '.' && value !== '..';
+}
 
 export interface GitHubEmbeddedMeta {
   schemaVersion: 1;
@@ -74,7 +80,8 @@ export function buildGitHubIssueBody(event: StreamEvent, fallbackFields: string[
     fallbackFields: fallbackFields.map((f) => redactSecrets(f))
   };
 
-  const payloadPreview = redactSecrets(JSON.stringify(event.payload, null, 2).slice(0, 6000))
+  const payloadPreview = redactSecrets(JSON.stringify(event.payload, null, 2))
+    .slice(0, 6000)
     .replaceAll('-->', '--\\>')
     .replaceAll('--!>', '--!\\>');
 
@@ -206,6 +213,8 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
   private taxonomyReady = false;
   private availableLabels = new Set<string>();
   private milestoneCache = new Map<string, number>();
+  private ghCliTokenChecked = false;
+  private ghCliTokenCache: string | null = null;
 
   constructor(config: GitHubAdapterConfig) {
     this.config = config;
@@ -213,7 +222,7 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
     this.name = `github:${config.owner}/${config.repo}`;
     if (
       config.enabled &&
-      (!SAFE_GH_SEGMENT_RX.test(config.owner) || !SAFE_GH_SEGMENT_RX.test(config.repo))
+      (!isSafeGitHubSegment(config.owner) || !isSafeGitHubSegment(config.repo))
     ) {
       throw new Error(`Invalid GitHub owner/repo: "${config.owner}/${config.repo}"`);
     }
@@ -224,34 +233,37 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
     return Boolean(this.config.enabled && this.config.owner && this.config.repo && this.resolveToken());
   }
 
-  private isOfficialGitHubApi(): boolean {
-    try {
-      const host = new URL(this.apiBaseUrl).hostname.toLowerCase();
-      return host === 'api.github.com' || host.endsWith('.github.com');
-    } catch {
-      return false;
-    }
+  private isTrustedGitHubHost(): boolean {
+    return isTrustedHostForAmbientToken(this.apiBaseUrl, [
+      (h) => h === 'api.github.com' || h.endsWith('.github.com')
+    ]);
   }
 
   private resolveToken(): string | null {
     if (this.config.token) return this.config.token;
+    // Never forward ambient env tokens or `gh auth token` to arbitrary untrusted hosts (SEC-03)
+    if (!this.isTrustedGitHubHost()) return null;
     const fromEnv = resolveScopedEnvVar(
       this.config.tokenEnvVar,
       ['GITHUB_', 'GH_'],
       ['GITHUB_TOKEN', 'GH_TOKEN']
     );
     if (fromEnv) return fromEnv;
-    // Never forward `gh auth token` to arbitrary non-GitHub hosts (SEC-03)
-    if (this.config.useGhCli !== false && this.isOfficialGitHubApi()) {
-      try {
-        const out = execFileSync('gh', ['auth', 'token'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore']
-        }).trim();
-        if (out) return out;
-      } catch {
-        // gh CLI not logged in
+    if (this.config.useGhCli !== false) {
+      if (!this.ghCliTokenChecked) {
+        this.ghCliTokenChecked = true;
+        try {
+          const out = execFileSync('gh', ['auth', 'token'], {
+            encoding: 'utf8',
+            timeout: 5_000,
+            stdio: ['ignore', 'pipe', 'ignore']
+          }).trim();
+          this.ghCliTokenCache = out || null;
+        } catch {
+          this.ghCliTokenCache = null;
+        }
       }
+      if (this.ghCliTokenCache) return this.ghCliTokenCache;
     }
     return null;
   }
@@ -447,6 +459,9 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
         event.type === 'chat.thinking')
     ) {
       const rawNum = (existingEntityRef.externalKey ?? existingEntityRef.externalId).replace(/^#/, '').split('#')[0]!;
+      if (!SAFE_NUMERIC_ID_RX.test(rawNum)) {
+        throw new Error(`Invalid GitHub issue number in sync ledger: "${rawNum}"`);
+      }
       const issueNumber = encodeURIComponent(rawNum);
       const comment = await this.request<{ id: number; html_url: string }>(
         'POST',
@@ -593,6 +608,9 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
     try {
       const rawKey = (ref.externalKey ?? ref.externalId).replace(/^#/, '').split('#')[0]!;
       if (ref.entityType === 'issue') {
+        if (!SAFE_NUMERIC_ID_RX.test(rawKey)) {
+          return { ok: false, reason: `Invalid GitHub issue number "${rawKey}"` };
+        }
         const issue = await this.request<{ id: number; body: string | null }>(
           'GET',
           `${this.repoBasePath}/issues/${encodeURIComponent(rawKey)}`
@@ -607,6 +625,9 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
         return { ok: true };
       }
       if (ref.entityType === 'issue_comment') {
+        if (!SAFE_NUMERIC_ID_RX.test(ref.externalId)) {
+          return { ok: false, reason: `Invalid GitHub comment ID "${ref.externalId}"` };
+        }
         const comment = await this.request<{ id: number; body: string | null }>(
           'GET',
           `${this.repoBasePath}/issues/comments/${encodeURIComponent(ref.externalId)}`
@@ -621,6 +642,9 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
         return { ok: true };
       }
       if (ref.entityType === 'external_issue') {
+        if (!SAFE_NUMERIC_ID_RX.test(rawKey)) {
+          return { ok: false, reason: `Invalid GitHub issue number "${rawKey}"` };
+        }
         await this.request<{ id: number }>('GET', `${this.repoBasePath}/issues/${encodeURIComponent(rawKey)}`);
         return { ok: true };
       }

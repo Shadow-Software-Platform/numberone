@@ -21,7 +21,7 @@ export interface SafeRegexValidation {
  *  - Repeated alternation groups (`(a|b)+`)
  *  - Adjacent unbounded wildcards (`.*.*`, `.+.+`, `.*.+`, `.+.*`) or consecutive overlapping token quantifiers (`\w+\w+`)
  */
-export function validateRegexSafety(pattern: string): SafeRegexValidation {
+export function validateRegexSafety(pattern: string, flags = 'i'): SafeRegexValidation {
   if (!pattern || typeof pattern !== 'string') {
     return { safe: false, reason: 'Regex pattern must be a non-empty string.' };
   }
@@ -40,13 +40,19 @@ export function validateRegexSafety(pattern: string): SafeRegexValidation {
       reason: 'Lookahead and lookbehind assertions are disallowed in dynamic regex patterns.'
     };
   }
-  if (/\.[*+]\s*\.[*+]/.test(pattern)) {
-    return { safe: false, reason: 'Adjacent unbounded wildcards (.*.*, .+.*, etc.) are disallowed.' };
+  if (/\.[*+]\??\s*\.[*+]/.test(pattern)) {
+    return { safe: false, reason: 'Adjacent unbounded wildcards (.*.*, .+.*, .*?.*?, etc.) are disallowed.' };
   }
-  if (/(\\[wdsWDS])[*+]\s*\1[*+]/.test(pattern)) {
+  if (/(\\[wdsWDS])[*+]\??\s*\1[*+]/.test(pattern)) {
     return {
       safe: false,
       reason: 'Adjacent identical unbounded character-class quantifiers are disallowed (polynomial ReDoS risk).'
+    };
+  }
+  if (/\[[^\]]+\][*+]\??\s*\[[^\]]+\][*+]/.test(pattern)) {
+    return {
+      safe: false,
+      reason: 'Adjacent unbounded bracket character-class quantifiers are disallowed (polynomial ReDoS risk).'
     };
   }
 
@@ -104,8 +110,14 @@ export function validateRegexSafety(pattern: string): SafeRegexValidation {
           reason: 'Repeated alternation group detected (potential polynomial/exponential ReDoS risk).'
         };
       }
-      if (stack.length > 0 && (frame.hasQuantifier || isRepeatedGroup || next === '?')) {
-        stack[stack.length - 1]!.hasQuantifier = true;
+      if (stack.length > 0) {
+        if (frame.hasQuantifier || isRepeatedGroup || next === '?') {
+          stack[stack.length - 1]!.hasQuantifier = true;
+        }
+        // Propagate alternation upward so wrapping `(a|aa)` inside `((a|aa))+` cannot bypass detection
+        if (frame.hasAlternation) {
+          stack[stack.length - 1]!.hasAlternation = true;
+        }
       }
       continue;
     }
@@ -128,7 +140,7 @@ export function validateRegexSafety(pattern: string): SafeRegexValidation {
   }
 
   try {
-    new RegExp(pattern, 'i');
+    new RegExp(pattern, flags);
   } catch (err) {
     return {
       safe: false,
@@ -140,9 +152,13 @@ export function validateRegexSafety(pattern: string): SafeRegexValidation {
 }
 
 export function compileSafeRegex(pattern: string, flags = 'i'): RegExp | null {
-  const check = validateRegexSafety(pattern);
+  const check = validateRegexSafety(pattern, flags);
   if (!check.safe) return null;
-  return new RegExp(pattern, flags);
+  try {
+    return new RegExp(pattern, flags);
+  } catch {
+    return null;
+  }
 }
 
 export function testSafeRegex(pattern: string, input: string, flags = 'i'): boolean {
@@ -152,6 +168,8 @@ export function testSafeRegex(pattern: string, input: string, flags = 'i'): bool
     input.length > MAX_REGEX_INPUT_LENGTH ? input.slice(0, MAX_REGEX_INPUT_LENGTH) : input;
   return rx.test(bounded);
 }
+
+const MAX_GLOB_INPUT_LENGTH = 4096;
 
 /**
  * Linear-time O(N * M) dynamic-programming path glob matcher (zero regex backtracking).
@@ -163,6 +181,7 @@ export function testSafeRegex(pattern: string, input: string, flags = 'i'): bool
  */
 export function matchGlobLinear(inputPath: string, rawGlob: string, caseInsensitive = false): boolean {
   if (!rawGlob || rawGlob.length > MAX_GLOB_LENGTH) return false;
+  if (inputPath.length > MAX_GLOB_INPUT_LENGTH) return false;
   const normPath = inputPath.replace(/\\/g, '/').replace(/^\.\//, '');
   const normGlob = rawGlob.replace(/\\/g, '/').replace(/^\.\//, '');
   const text = caseInsensitive ? normPath.toLowerCase() : normPath;
@@ -180,9 +199,10 @@ export function matchGlobLinear(inputPath: string, rawGlob: string, caseInsensit
   for (let i = 0; i < pat.length; i++) {
     const ch = pat[i]!;
     if (ch === '*' && pat[i + 1] === '*') {
+      const atSegmentStart = i === 0 || pat[i - 1] === '/';
       // Collapse consecutive **
       while (pat[i + 1] === '*') i++;
-      if (pat[i + 1] === '/') {
+      if (atSegmentStart && pat[i + 1] === '/') {
         if (atoms[atoms.length - 1]?.kind !== 'globstar_slash') {
           atoms.push({ kind: 'globstar_slash' });
         }
@@ -203,13 +223,14 @@ export function matchGlobLinear(inputPath: string, rawGlob: string, caseInsensit
 
   const m = atoms.length;
   const n = text.length;
-  // dp[j] = whether atoms[0..i-1] matches text[0..j-1]
+  // dp[j] = whether atoms[0..i-1] matches text[0..j-1] (reuse two buffers to avoid GC pressure)
   let prev = new Uint8Array(n + 1);
+  let curr = new Uint8Array(n + 1);
   prev[0] = 1;
 
   for (let i = 0; i < m; i++) {
     const atom = atoms[i]!;
-    const curr = new Uint8Array(n + 1);
+    curr.fill(0);
 
     if (atom.kind === 'globstar') {
       let seen = 0;
@@ -250,7 +271,9 @@ export function matchGlobLinear(inputPath: string, rawGlob: string, caseInsensit
         }
       }
     }
+    const swap = prev;
     prev = curr;
+    curr = swap;
   }
 
   return prev[n] === 1;

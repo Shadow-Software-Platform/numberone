@@ -458,7 +458,9 @@ export class SecurityOfficer extends BaseBridgeOfficer {
     // 4. Infrastructure & Workflow Hardening
     // ------------------------------------------------------------------
     const dockerfiles = files.filter((f) => /(^|\/)(Dockerfile|Containerfile)$/i.test(f));
-    const iacFiles = files.filter((f) => /\.(tf|ya?ml)$/i.test(f));
+    const iacFiles = files.filter(
+      (f) => /\.(tf|ya?ml)$/i.test(f) && !/(^|\/)(pnpm-lock\.ya?ml|yarn\.lock|package-lock\.json)$/i.test(f)
+    );
     const workflowFiles = files.filter((f) => /^\.github\/workflows\/.+\.ya?ml$/i.test(f));
     let infraIssues = 0;
 

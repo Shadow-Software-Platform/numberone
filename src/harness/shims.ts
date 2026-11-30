@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import {
   atomicWriteFileSync,
   ensureDir,
-  isWritablePathConfinedToRoot
+  isWritablePathConfinedToRoot,
+  readTextFileSafe
 } from '../utils/fs-helpers.js';
 
 const BEGIN_MARKER = '<!-- NUMBERONE:BEGIN -->';
@@ -65,7 +66,10 @@ function upsertManagedSection(
     atomicWriteFileSync(filePath, `${headerIfNew}\n\n${section}\n`);
     return;
   }
-  const existing = fs.readFileSync(filePath, 'utf8');
+  const existing = readTextFileSafe(filePath, 512_000, workspaceRoot);
+  if (existing === null) {
+    throw new Error(`Refusing to modify oversized, binary, or non-regular shim file: ${filePath}`);
+  }
   const beginIdx = existing.indexOf(BEGIN_MARKER);
   const endIdx = existing.indexOf(END_MARKER);
   if (beginIdx !== -1 && endIdx !== -1 && endIdx > beginIdx) {
@@ -129,14 +133,22 @@ export function installHarnessShims(
     }
     let existing: Record<string, unknown> = {};
     if (fs.existsSync(p)) {
-      try {
-        existing = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>;
-      } catch {
-        existing = {};
+      const raw = readTextFileSafe(p, 512_000, resolvedRoot);
+      if (raw !== null) {
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            existing = parsed as Record<string, unknown>;
+          }
+        } catch {
+          existing = {};
+        }
       }
     }
     const mcpServers =
-      existing.mcpServers && typeof existing.mcpServers === 'object'
+      existing.mcpServers &&
+      typeof existing.mcpServers === 'object' &&
+      !Array.isArray(existing.mcpServers)
         ? { ...(existing.mcpServers as Record<string, unknown>) }
         : {};
     mcpServers.numberone = resolveMcpCommand(resolvedRoot);

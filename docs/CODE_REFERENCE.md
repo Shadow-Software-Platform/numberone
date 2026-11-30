@@ -1,13 +1,13 @@
 # Number One (`n1`) — Complete Code & API Reference Manual
 
-This document provides the exhaustive module-by-module, class-by-class, interface-by-interface, function-by-function, CLI subcommand, MCP protocol, and stream event schema reference for **Number One (`n1`) v1.0.0**.
+This document provides the exhaustive module-by-module, class-by-class, interface-by-interface, function-by-function, CLI subcommand, MCP protocol, and stream event schema reference for **Number One (`n1`) v1.1.0**.
 
 ---
 
 ## Table of Contents
 
 1. [Package & Entrypoint Architecture](#1-package--entrypoint-architecture)
-2. [Stream Event Catalog (All 47 `EventType` Variants)](#2-stream-event-catalog-all-47-eventtype-variants)
+2. [Stream Event Catalog (All 49 `EventType` Variants)](#2-stream-event-catalog-all-49-eventtype-variants)
 3. [Core Engine Layer (`src/core/`)](#3-core-engine-layer-srccore)
    - [3.1 `src/core/types.ts` — Schemas & Domain Projections](#31-srccoretypests--schemas--domain-projections)
    - [3.2 `src/core/ulid.ts` — Monotonic Crockford Base32 ULIDs](#32-srccoreulidts--monotonic-crockford-base32-ulids)
@@ -17,6 +17,7 @@ This document provides the exhaustive module-by-module, class-by-class, interfac
    - [3.6 `src/core/lesson-engine.ts` — Institutional Memory & Crash-to-Fix Correlation](#36-srccorelesson-enginets--institutional-memory--crash-to-fix-correlation)
    - [3.7 `src/core/authority-engine.ts` — L1–L4 Precedence & Affirmative Arbitration](#37-srccoreauthority-enginets--l1l4-precedence--affirmative-arbitration)
    - [3.8 `src/core/documentary.ts` — Chronological Workspace Documentary Builder](#38-srccoredocumentaryts--chronological-workspace-documentary-builder)
+   - [3.9 `src/core/whitepaper.ts` — Living Whitepaper Evidence Sync & SHA-256 Ledger](#39-srccorewhitepaperts--living-whitepaper-evidence-sync--sha-256-ledger)
 4. [Distributed Persistence Fabric (`src/persistence/`)](#4-distributed-persistence-fabric-srcpersistence)
    - [4.1 `src/persistence/types.ts` — Adapter & Ledger Contracts](#41-srcpersistencetypests--adapter--ledger-contracts)
    - [4.2 `src/persistence/fabric.ts` — `PersistenceFabric`](#42-srcpersistencefabricts--persistencefabric)
@@ -40,10 +41,10 @@ This document provides the exhaustive module-by-module, class-by-class, interfac
    - [6.8 `src/crew/llm-provider.ts` — `PluggableLlmProvider`](#68-srccrewllm-providerts--pluggablellmprovider)
 7. [Harness Orchestrator, Shims & MCP Server (`src/harness/`)](#7-harness-orchestrator-shims--mcp-server-srcharness)
    - [7.1 `src/harness/number-one.ts` — `NumberOneAgent`](#71-srcharnessnumber-onets--numberoneagent)
-   - [7.2 `src/harness/mcp-server.ts` — `NumberOneMcpServer` (12 Tools & 4 Resources)](#72-srcharnessmcp-serverts--numberonemcpserver-12-tools--4-resources)
+   - [7.2 `src/harness/mcp-server.ts` — `NumberOneMcpServer` (15 Tools & 5 Resources)](#72-srcharnessmcp-serverts--numberonemcpserver-15-tools--5-resources)
    - [7.3 `src/harness/shims.ts` — `installHarnessShims`](#73-srcharnessshimsts--installharnessshims)
 8. [Security, Concurrency & Resilience Utilities (`src/utils/`)](#8-security-concurrency--resilience-utilities-srcutils)
-9. [CLI Reference (`src/cli.ts` — All 24 Commands & Global Flags)](#9-cli-reference-srcclits--all-24-commands--global-flags)
+9. [CLI Reference (`src/cli.ts` — All 28 Commands & Global Flags)](#9-cli-reference-srcclits--all-28-commands--global-flags)
 
 ---
 
@@ -55,9 +56,9 @@ This document provides the exhaustive module-by-module, class-by-class, interfac
 
 ---
 
-## 2. Stream Event Catalog (All 47 `EventType` Variants)
+## 2. Stream Event Catalog (All 49 `EventType` Variants)
 
-Defined in `EVENT_TYPES` (`src/core/types.ts`, lines 3–62). Every event is persisted inside `.numberone/stream/events.jsonl` wrapped in a `StreamEvent` envelope (`schemaVersion: 1`, `id`, `seq`, `timestamp`, `type`, `actor`, `harness`, `sessionId`, `causationId`, `correlationId`, `summary`, `tags`, `affectedPaths`, `payload`, `blobs`, `storageManifest`, `prevHash`, `hash`).
+Defined in `EVENT_TYPES` (`src/core/types.ts`). Every event is persisted as an atomic per-event JSON file inside `.numberone/stream/events/<seq>-<ULID>.json` wrapped in a `StreamEvent` envelope (`schemaVersion: 1`, `id`, `seq`, `timestamp`, `type`, `actor`, `harness`, `sessionId`, `causationId`, `correlationId`, `summary`, `tags`, `affectedPaths`, `payload`, `blobs`, `storageManifest`, `prevHash`, `hash`).
 
 | Domain | `EventType` | Primary Producer | Projection Effect in `ReplayEngine` |
 |---|---|---|---|
@@ -108,6 +109,8 @@ Defined in `EVENT_TYPES` (`src/core/types.ts`, lines 3–62). Every event is per
 | **Persistence** | `sync.pushed` | `PersistenceFabric.syncPush` | Updates `state.syncState[backend].lastSyncedSeq` |
 | **Persistence** | `sync.pulled` | `PersistenceFabric.syncPull` | Updates `state.syncState[backend].lastPulledAt` |
 | **Persistence** | `sync.reconciled` | `PersistenceFabric` | Records distributed bidirectional reconciliation |
+| **Whitepaper** | `whitepaper.synced` | `NumberOneAgent.syncWhitepaper` | Audits living whitepaper evidence sync, block changes & SHA-256 ledger root |
+| **Whitepaper** | `whitepaper.verified` | `NumberOneAgent.verifyWhitepaper` | Audits zero-drift verification status, drifted blocks & tampered files |
 
 ---
 
@@ -123,59 +126,64 @@ Defined in `EVENT_TYPES` (`src/core/types.ts`, lines 3–62). Every event is per
   - `NumberOneConfig`: Workspace `.numberone/config.json` schema.
 
 ### 3.2 `src/core/ulid.ts` — Monotonic Crockford Base32 ULIDs
-- **`generateUlid(now?: number): string`** (`L53`): Generates 26-character lexicographically sortable ULIDs (`48-bit` millisecond timestamp + `80-bit` CSPRNG randomness via `crypto.randomBytes`). Guarantees strict within-millisecond monotonicity inside the same process by incrementing the 80-bit random payload when `now === lastTimestamp`.
+- **`generateUlid(now?: number): string`**: Generates 26-character lexicographically sortable ULIDs (`48-bit` millisecond timestamp + `80-bit` CSPRNG randomness via `crypto.randomBytes`). Guarantees strict within-millisecond monotonicity inside the same process by incrementing the 80-bit random payload when `now === lastTimestamp`.
 
 ### 3.3 `src/core/hash.ts` — Canonical JSON & SHA-256 Primitives
-- **`GENESIS_HASH: string`** (`L70`): `'0'.repeat(64)` — `prevHash` of `seq #1`.
-- **`canonicalJson(value: unknown): string`** (`L54`): Deterministically serializes arbitrary JSON values with recursively sorted object keys (excluding prototype keys via `isSafeRecordKey`), guaranteeing cross-platform byte-identical hashing.
-- **`sha256Hex(input: string | Buffer): string`** (`L62`): Computes lowercase 64-hex-character SHA-256 digest using Node `node:crypto`.
-- **`hashObject(value: unknown): string`** (`L66`): Composition `sha256Hex(canonicalJson(value))`.
+- **`GENESIS_HASH: string`**: `'0'.repeat(64)` — `prevHash` of `seq #1`.
+- **`canonicalJson(value: unknown): string`**: Deterministically serializes arbitrary JSON values with recursively sorted object keys (excluding prototype keys via `isSafeRecordKey`, handling sparse arrays and bounded DAG budgets), guaranteeing cross-platform byte-identical hashing.
+- **`sha256Hex(input: string | Buffer): string`**: Computes lowercase 64-hex-character SHA-256 digest using Node `node:crypto`.
+- **`hashObject(value: unknown): string`**: Composition `sha256Hex(canonicalJson(value))`.
 
 ### 3.4 `src/core/stream-store.ts` — Append-Only Cryptographic Event Store
-Manages `.numberone/` (`0o700`) and `.numberone/stream/events.jsonl` (`0o600`) under cross-process exclusive locks (`withFileLockSync`).
+Manages `.numberone/` (`0o700`) and atomic per-event JSON files under `.numberone/stream/events/` (`0o600`) under cross-process exclusive locks (`withFileLockSync`).
 
-- **`new StreamStore(workspaceRoot: string)`** (`L118`)
-- **`isInitialized(): boolean`** (`L131`): Returns `true` iff `.numberone/config.json` and `.numberone/stream/` exist.
-- **`init(config?: Partial<NumberOneConfig>): NumberOneConfig`** (`L254`): Initializes `.numberone/` directory hierarchy with strict `0o700`/`0o600` permissions and symlink confinement checks.
-- **`readConfig(): NumberOneConfig | null`** (`L306`) / **`writeConfig(config: NumberOneConfig): void`** (`L310`)
-- **`getHead(): StreamHead`** (`L316`): Reads `stream/head.json` and cross-verifies it against the physical tail of `events.jsonl` (recovering from crash-interrupted head writes while failing closed on hash-tampered stream tips).
-- **`storeBlob(key: string, content: string | Buffer, contentType?: string): BlobRef`** (`L345`): Redacts text secrets, computes `sha256`, writes content-addressed blob `.numberone/fallback/blobs/<sha256>.blob` (`0o600`), and returns `n1://fallback/<sha256>` reference.
-- **`readBlob(sha256: string, maxBytes?: number): Buffer | null`** (`L376`) / **`readBlobUtf8(sha256: string): string | null`** (`L383`): Validates strict 64-hex SHA-256 format, reads with `O_NOFOLLOW`, and verifies actual content hash before returning bytes.
-- **`append(input: AppendEventInput): StreamEvent`** (`L388`): Acquires `stream-append` lock, deep-redacts secrets in `summary` and `payload`, stores `fallbackBlobs`, links `prevHash` to `head.lastHash`, computes `hash` via `computeEventHash`, appends JSONL line with `fsyncSync`, and atomically updates `stream/head.json`.
-- **`computeEventHash(event: Omit<StreamEvent, 'hash'>): string`** (`L462`): Hashes the event excluding mutable `storageManifest.remotes` (which are tracked separately in `sync/ledger.json` so remote sync never invalidates historical event hashes).
-- **`readAllEvents(): StreamEvent[]`** (`L496`) / **`readEventsResilient(): { events: StreamEvent[]; errors: string[] }`** (`L509`)
-- **`getEventById(eventId: string): StreamEvent | null`** (`L523`)
-- **`query(filter?: StreamQuery): StreamEvent[]`** (`L535`): Filters stream by `types`, `sinceSeq`, `untilSeq`, `sinceTimestamp`, `untilTimestamp`, `harness`, `actorKind`, `tag`, `affectedPath`, `textSearch`, and `limit`.
-- **`attachRemoteRef(eventId: string, backendKey: string, ref: RemoteRecordRef): void`** (`L598`): Records distributed remote mapping in `sync/ledger.json`.
-- **`verifyIntegrity(): IntegrityCheckResult`** (`L615`): Re-validates every line of `events.jsonl` against `StreamEventSchema`, checks contiguous `seq` (`1..N`), verifies `prevHash` linkage from `GENESIS_HASH`, recomputes every `hash`, verifies `head.json` alignment, and checks every referenced fallback blob's existence and SHA-256 digest.
+- **`new StreamStore(workspaceRoot: string)`**
+- **`isInitialized(): boolean`**: Returns `true` iff `.numberone/config.json` and `.numberone/stream/` exist.
+- **`init(config?: Partial<NumberOneConfig>): NumberOneConfig`**: Initializes `.numberone/` directory hierarchy with strict `0o700`/`0o600` permissions and symlink confinement checks.
+- **`readConfig(): NumberOneConfig | null`** / **`writeConfig(config: NumberOneConfig): void`**
+- **`getHead(): StreamHead`**: Reads `stream/head.json` and cross-verifies it against the physical tail of `stream/events/` (recovering from crash-interrupted head writes only after verifying contiguous `seq` and `prevHash` linkage while failing closed on hash-tampered stream tips).
+- **`storeBlob(key: string, content: string | Buffer, contentType?: string): BlobRef`**: Enforces `MAX_BLOB_BYTES = 50 MB`, redacts text/structured secrets, computes `sha256`, writes content-addressed blob `.numberone/stream/blobs/<sha256>` (`0o600`), and returns `n1://fallback/<sha256>` reference.
+- **`readBlob(sha256: string, maxBytes?: number): Buffer | null`** / **`readBlobUtf8(sha256: string): string | null`**: Validates strict 64-hex SHA-256 format, reads with `O_NOFOLLOW`, and verifies actual content hash before returning bytes.
+- **`append(input: AppendEventInput): StreamEvent`**: Acquires `.stream.lock`, deep-redacts secrets in `summary`, event metadata (`actor`, `harness`, `sessionId`, `tags`), and `payload`, normalizes via `StreamEventSchema` before hashing, stores `fallbackBlobs`, links `prevHash` to `head.lastHash`, computes `hash` via `computeEventHash`, atomically writes the discrete event file with `fsyncSync`, and atomically updates `stream/head.json`.
+- **`computeEventHash(event: Omit<StreamEvent, 'hash'>): string`**: Hashes the normalized event excluding mutable `storageManifest.remotes` (which are tracked separately in `sync/ledger.json` so remote sync never invalidates historical event hashes).
+- **`readAllEvents(): StreamEvent[]`** / **`readEventsResilient(): { events: StreamEvent[]; errors: string[] }`**
+- **`getEventById(eventId: string): StreamEvent | null`**
+- **`query(filter?: StreamQuery): StreamEvent[]`**: Filters stream by `types`, `sinceSeq`, `untilSeq`, `sinceTimestamp`, `untilTimestamp`, `harness`, `actorKind`, `tag`, `affectedPath`, `textSearch`, and `limit`.
+- **`attachRemoteRef(eventId: string, backendKey: string, ref: RemoteRecordRef): void`**: Validates remote ref schema and event hash integrity before updating `storageManifest.remotes`.
+- **`verifyIntegrity(): IntegrityCheckResult`**: Re-validates every file in `stream/events/` against `StreamEventSchema`, checks contiguous `seq` (`1..N`), verifies `prevHash` linkage from `GENESIS_HASH`, recomputes every `hash`, verifies `head.json` alignment, and checks every referenced fallback blob's existence and SHA-256 digest.
 
 ### 3.5 `src/core/replay-engine.ts` — Deterministic Fold & Snapshot Digest Engine
-- **`PROJECTION_VERSION = 3`** (`L30`)
-- **`createInitialProjection(workspaceRoot: string, rebuiltAt?: string): WorkspaceProjection`** (`L71`): Constructs empty `WorkspaceProjection` seeded with baseline practices for `engineering`, `security`, and `bridge` officers.
-- **`computeProjectionDigest(state: WorkspaceProjection): string`** (`L104`): Computes SHA-256 over canonical projection state (excluding volatile `rebuiltAt` and `snapshotDigest`) to detect corrupted or tampered `.numberone/projections/state.json` caches.
-- **`applyEventToProjection(state: WorkspaceProjection, event: StreamEvent): WorkspaceProjection`** (`L177`): Pure deterministic reducer folding a single `StreamEvent` into `WorkspaceProjection`.
-- **`class ReplayEngine`** (`L809`):
-  - **`replay(options?: ReplayOptions): WorkspaceProjection`** (`L823`): Replays from genesis (or up to `untilSeq` / `untilTimestamp`); persists verified `projections/state.json` when replaying full tip with `persist: true`.
-  - **`getCurrentState(): WorkspaceProjection`** (`L848`): Returns cached projection in `O(1)` when `projectionVersion === PROJECTION_VERSION`, `lastSeq`/`lastEventHash` match `StreamStore.getHead()`, and `computeProjectionDigest(cached) === cached.snapshotDigest`; otherwise transparently triggers full deterministic replay.
+- **`PROJECTION_VERSION = 3`**
+- **`createInitialProjection(workspaceRoot: string, rebuiltAt?: string): WorkspaceProjection`**: Constructs empty `WorkspaceProjection` seeded with baseline practices for `engineering`, `security`, and `bridge` officers.
+- **`computeProjectionDigest(state: WorkspaceProjection): string`**: Computes SHA-256 over canonical projection state (excluding `snapshotDigest`) to detect corrupted or tampered `.numberone/projections/state.json` caches.
+- **`applyEventToProjection(state: WorkspaceProjection, event: StreamEvent): WorkspaceProjection`**: Pure deterministic reducer folding a single `StreamEvent` into `WorkspaceProjection` with prototype-pollution and L4 actor privilege guards.
+- **`class ReplayEngine`**:
+  - **`replay(options?: ReplayOptions): WorkspaceProjection`**: Replays from genesis (or up to `untilSeq` / `untilTimestamp`); persists verified `projections/state.json` when replaying full tip with `persistSnapshot: true`.
+  - **`getCurrentState(): WorkspaceProjection`**: Returns cached projection in `O(1)` when `projectionVersion === PROJECTION_VERSION`, `lastSeq` + anchor event hash match `StreamStore`, and `computeProjectionDigest(cached) === cached.snapshotDigest`; otherwise transparently triggers full deterministic replay.
 
 ### 3.6 `src/core/lesson-engine.ts` — Institutional Memory & Crash-to-Fix Correlation
-- **`class LessonEngine`** (`L70`):
-  - **`findRelevantLessons(state: WorkspaceProjection, query: ConsultationQuery): LessonMatch[]`** (`L80`): Ranks non-superseded lessons by path overlap (`+6` exact, `+3` directory prefix), error-signature substring match (`+8`), tag match (`+4`), token overlap (`+1`..`+5`), verification bonus (`+2`), and severity weight.
-  - **`findRelevantFailedAttempts(state: WorkspaceProjection, query: ConsultationQuery)`** (`L171`): Surfaces previously recorded `attempt.failed` dead-ends overlapping target paths, tags, or intent tokens so AI agents never repeat failed experiments.
-  - **`detectFailureToFixCorrelation(fixEvent: StreamEvent): FailureFixCorrelation | null`** (`L203`): Inspects stream events between an earlier `exec.failed`/`exec.crashed` and a newly passing `exec.completed`, identifying intermediate `fs.*`/`git.commit` edits and `attempt.failed` entries to synthesize an automatic `LessonRecord`.
+- **`class LessonEngine`**:
+  - **`findRelevantLessons(state: WorkspaceProjection, query: ConsultationQuery): LessonMatch[]`**: Ranks non-superseded lessons by path overlap, error-signature substring match, tag match, token overlap, verification bonus, and severity weight.
+  - **`findRelevantFailedAttempts(state: WorkspaceProjection, query: ConsultationQuery)`**: Surfaces previously recorded `attempt.failed` dead-ends overlapping target paths, tags, or intent tokens so AI agents never repeat failed experiments.
+  - **`detectFailureToFixCorrelation(fixEvent: StreamEvent): FailureFixCorrelation | null`**: Inspects stream events between an earlier `exec.failed`/`exec.crashed` and a newly passing `exec.completed`, identifying intermediate `fs.*`/`git.commit` edits and `attempt.failed` entries to synthesize an automatic `LessonRecord`.
 
 ### 3.7 `src/core/authority-engine.ts` — L1–L4 Precedence & Affirmative Arbitration
-- **`AuthorityEngine.PRECEDENCE`** (`L210`):
-  1. `L1_SOR_INVARIANT` — Cryptographic stream history, unresolved critical crashes, immutable SoR facts.
+- **`AuthorityEngine.PRECEDENCE`**:
+  1. `L1_SOR_INVARIANT` — Cryptographic stream history, verified critical lessons, unresolved critical crashes, immutable SoR facts.
   2. `L2_NUMBER_ONE_DIRECTIVE` — Active directives issued by `numberone` (`blocking` / `mandatory` / `advisory`).
-  3. `L3_OFFICER_GATE` — Officer-issued directives, verified `critical`/`high` prevention rules, and active ADRs.
+  3. `L3_OFFICER_GATE` — Officer-issued directives, unverified lesson prevention rules, and active ADRs.
   4. `L4_SESSION_CONTEXT` — Ephemeral prompt assumptions or unverified AI agent plans.
-- **`extractAffirmativeClauses(text: string): string[]`** (`L85`): Splits prose/plans into clauses and filters out negated avoidance statements (e.g., `"ensure we do not use eval("`) so stating compliance with a rule never triggers a false-positive `forbiddenPatterns` violation while mixed clauses (`"do not use foo, instead run eval(x)"`) are still caught.
-- **`AuthorityEngine.arbitrate(state, proposal, options?): ArbitrationResult`** (`L222`): Evaluates a proposed action against scoped `L2`/`L3` directives (`forbiddenPatterns` & `requiredPatterns` via ReDoS-safe `testSafeRegex`), historical `failedAttempts`, verified `LessonRecord` prevention rules, and unresolved crashes on `targetPaths`, returning `'APPROVE' | 'APPROVE_WITH_CONDITIONS' | 'OVERRIDE' | 'BLOCK'`.
-- **`AuthorityEngine.compileAuthoritativeBrief(state, focusPaths?): string`** (`L445`): Renders a concise Markdown System of Record briefing for prompt injection or MCP `numberone://brief`.
+- **`extractAffirmativeClauses(text: string): string[]`**: Splits prose/plans into clauses and filters out negated avoidance statements (e.g., `"ensure we do not use eval("`) so stating compliance with a rule never triggers a false-positive `forbiddenPatterns` violation while mixed clauses (`"do not use foo, instead run eval(x)"`) and raw `proposal.command` strings are always caught.
+- **`AuthorityEngine.arbitrate(state, proposal, options?): ArbitrationResult`**: Evaluates a proposed action and raw command against scoped `L2`/`L3` directives (`forbiddenPatterns` & `requiredPatterns` via ReDoS-safe `compileSafeRegex`), historical `failedAttempts`, verified `LessonRecord` prevention rules, and active ADRs, returning `'APPROVE' | 'APPROVE_WITH_CONDITIONS' | 'OVERRIDE' | 'BLOCK'`.
+- **`AuthorityEngine.compileAuthoritativeBrief(state, focusPaths?): string`**: Renders a concise Markdown System of Record briefing for prompt injection or MCP `numberone://brief`.
 
 ### 3.8 `src/core/documentary.ts` — Chronological Workspace Documentary Builder
-- **`buildWorkspaceDocumentary(workspaceRoot, events, state): WorkspaceDocumentary`** (`L27`): Groups the entire event stream into chronological session/epoch chapters (`DocumentaryChapter[]`) and compiles narrative Markdown summarizing actor transitions, harness switches, crashes, dead-ends, lessons, directives, and crew rulings.
+- **`buildWorkspaceDocumentary(events, state): WorkspaceDocumentary`**: Groups the entire event stream into chronological session/epoch chapters (`DocumentaryChapter[]`) and compiles narrative Markdown summarizing actor transitions, harness switches, crashes, dead-ends, lessons, directives, and crew rulings.
+
+### 3.9 `src/core/whitepaper.ts` — Living Whitepaper Evidence Sync & SHA-256 Ledger
+- **`initWhitepaperConfig(workspaceRoot, options?): WhitepaperInitResult`**: Auto-discovers workspace Markdown whitepaper and JSON proof receipts (excluding sensitive secret files), writing `.numberone/whitepaper.json` (`0o600`) with path confinement and protected-target checks.
+- **`syncLivingWhitepaper(workspaceRoot, state, events, options?): WhitepaperSyncResult`**: Evaluates declared JSON receipts, SoR telemetry, computed expressions (`MAX_EXPR_DEPTH = 16`, finite-number guarded), strict typed claim assertions, and fenced living blocks (`receipt_table`, `key_value`, `template`, `audit_telemetry`) with secret redaction, Markdown cell escaping, and marker-injection rejection, then seals all artifacts into the canonical SHA-256 proof ledger manifest.
+- **`verifyLivingWhitepaper(workspaceRoot, state, events, options?): WhitepaperVerifyResult`**: Fails closed on any single-character block drift, claim failure, `schema_version`/ordering/telemetry tampering, `MAX_SEALED_FILES` overflow, unsealed file, or SHA-256 digest mismatch.
 
 ---
 
@@ -247,17 +255,17 @@ Enforces factually proven continuous officer improvement:
 ## 7. Harness Orchestrator, Shims & MCP Server (`src/harness/`)
 
 ### 7.1 `NumberOneAgent` (`src/harness/number-one.ts`, `L69`)
-High-level facade uniting `StreamStore`, `ReplayEngine`, `LessonEngine`, `AuthorityEngine`, `PersistenceFabric`, `PartyModeOrchestrator`, and `KnowledgeEvolutionEngine`. Provides programmatic TypeScript methods for every CLI and MCP operation (`attach`, `recordEvent`, `recordThinking`, `recordFailedAttempt`, `captureLesson`, `recordDecision`, `issueDirective`, `openIssue`, `resolveIssue`, `replay`, `getState`, `consult`, `arbitrate`, `getAuthoritativeBrief`, `buildDocumentary`, `assessOfficer`, `assembleCrew`, `proposeKnowledgeUpdate`, `auditOfficerRegressions`, `revertOfficerPractice`, `syncPush`, `syncPull`, `verifyIntegrity`, `runCommand`, `ingestTranscript`, `createWatcher`, `reconcileOfflineChanges`).
+High-level facade uniting `StreamStore`, `ReplayEngine`, `LessonEngine`, `AuthorityEngine`, `PersistenceFabric`, `PartyModeOrchestrator`, `KnowledgeEvolutionEngine`, and the Living Whitepaper engine. Provides programmatic TypeScript methods for every CLI and MCP operation (`attach`, `recordEvent`, `recordThinking`, `recordFailedAttempt`, `captureLesson`, `recordDecision`, `issueDirective`, `openIssue`, `resolveIssue`, `replay`, `getState`, `consult`, `arbitrate`, `getAuthoritativeBrief`, `buildDocumentary`, `initWhitepaper`, `syncWhitepaper`, `verifyWhitepaper`, `assessOfficer`, `assembleCrew`, `proposeKnowledgeUpdate`, `auditOfficerRegressions`, `revertOfficerPractice`, `syncPush`, `syncPull`, `verifyIntegrity`, `runCommand`, `ingestTranscript`, `createWatcher`, `reconcileOfflineChanges`).
 
 ### 7.2 `NumberOneMcpServer` (`src/harness/mcp-server.ts`, `L261`)
 Implements **Model Context Protocol (`2024-11-05`)** over newline-delimited `stdio` JSON-RPC 2.0:
-- **Transport Hardening**: Enforces `maxLineBytes = 2_000_000` on raw byte chunks *before* UTF-8 string decoding, pauses/resumes `stdin` during async request handling for backpressure, and handles `stdout` `EPIPE` cleanly when a host IDE closes pipes.
-- **`L4` Privilege Boundary**: `record_stream_event` restricts MCP clients to `MCP_ALLOWED_RECORD_TYPES` (`chat.turn`, `chat.thinking`, `attempt.failed`, `issue.opened`, `issue.updated`, `decision.recorded`), `issue_directive` restricts direct MCP calls to `severity: 'advisory'`, and `propose_officer_evolution` forces `allowBenchmarkExec: false`.
-- **12 Exposed Tools**: `get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`.
-- **4 Exposed Resources**: `numberone://brief` (`text/markdown`), `numberone://state` (`application/json`), `numberone://documentary` (`text/markdown`), `numberone://lessons` (`application/json`).
+- **Transport Hardening**: Enforces `maxLineBytes = 2_000_000` on raw byte chunks *before* UTF-8 string decoding, pauses/resumes `stdin` during async request handling for backpressure, and handles `stdin`/`stdout` `EPIPE`/`ECONNRESET`/`ERR_STREAM_DESTROYED` cleanly when a host IDE closes pipes.
+- **`L4` Privilege Boundary**: `record_stream_event` restricts MCP clients to `MCP_ALLOWED_RECORD_TYPES` (`chat.turn`, `chat.thinking`, `attempt.failed`, `issue.opened`, `issue.updated`, `decision.recorded`), `issue_directive` restricts direct MCP calls to `severity: 'advisory'`, `propose_officer_evolution` forces `allowBenchmarkExec: false`, `init_whitepaper` rejects `overwrite: true`, whitepaper `configPath` overrides are confined to `.numberone/*.json`, and `capture_lesson`/`sync_whitepaper`/`verify_whitepaper` are attributed to `ai-agent`.
+- **15 Exposed Tools**: `get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`, `init_whitepaper`, `sync_whitepaper`, `verify_whitepaper`.
+- **5 Exposed Resources**: `numberone://brief` (`text/markdown`), `numberone://state` (`application/json`), `numberone://documentary` (`text/markdown`), `numberone://lessons` (`application/json`), `numberone://whitepaper-status` (`application/json`).
 
 ### 7.3 `installHarnessShims` (`src/harness/shims.ts`, `L80`)
-Idempotently injects/updates marker-fenced `<!-- NUMBERONE:START -->` blocks inside `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`, and merges the `numberone` server entry into `.mcp.json` without clobbering user-defined MCP servers.
+Idempotently injects/updates marker-fenced `<!-- NUMBERONE:BEGIN -->` / `<!-- NUMBERONE:END -->` blocks inside `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`, and merges the `numberone` server entry into `.mcp.json` without clobbering user-defined MCP servers.
 
 ---
 
@@ -275,7 +283,7 @@ Idempotently injects/updates marker-fenced `<!-- NUMBERONE:START -->` blocks ins
 
 ---
 
-## 9. CLI Reference (`src/cli.ts` — All 24 Commands & Global Flags)
+## 9. CLI Reference (`src/cli.ts` — All 28 Commands & Global Flags)
 
 Global flags accepted on every command: `--workspace <path>`, `--json`, `--version` (`-v`), `--help` (`-h`).
 
@@ -283,16 +291,17 @@ Global flags accepted on every command: `--workspace <path>`, `--json`, `--versi
 |---|---|---|---|
 | `n1 attach [path]` | `--no-hooks`, `--no-shims`, `--import-commits <N>`, `--strict\|--advisory`, `--directory-scrum <dir>`, `--project-key <K>`, `--github <o/r>`, `--github-project <N>`, `--jira <url:key[:board]>` | `0` ok, `1` err | Attaches Number One to a workspace |
 | `n1 status` | `--workspace <path>`, `--json` | `0` | Displays stream head, daemon status, officer KPIs, and sync ledger |
-| `n1 doctor` | `--workspace <path>`, `--json` | `0` healthy, `1` error | Runs full toolchain, integrity, hook, daemon, and adapter diagnostics |
+| `n1 doctor` | `--workspace <path>`, `--json` | `0` healthy, `2` unhealthy | Runs full toolchain, integrity, hook, daemon, and adapter diagnostics |
 | `n1 watch` | `--foreground`, `stop` | `0` | Starts detached background watcher, runs in foreground, or stops daemon |
 | `n1 reconcile` | `--harness <name>` | `0` | Scans workspace against projection and appends `fs.*` events for offline edits |
 | `n1 exec -- <cmd...>` | `--timeout-ms <N>`, `--harness <name>` | Child exit code | Runs `<cmd>` while capturing crashes, logs, and auto-correlating fix lessons |
-| `n1 replay` | `--until-seq <N>`, `--until-timestamp <ISO>` | `0` | Deterministically replays `events.jsonl` from genesis (supports time-travel) |
+| `n1 replay` | `--until-seq <N>`, `--until-time <ISO>` | `0` | Deterministically replays `.numberone/stream/events/` from genesis (supports time-travel) |
 | `n1 documentary` | `--out <file.md>` | `0` | Compiles chronological Workspace Documentary markdown |
+| `n1 whitepaper` | `init \| sync \| verify`, `--config <file>`, `--doc <file>`, `--ledger <file>`, `--dry-run` | `0` valid/synced, `2` drift | Initializes `.numberone/whitepaper.json`, deterministically syncs living evidence blocks, and verifies zero-drift SHA-256 proof ledger |
 | `n1 verify` | `--local-only` | `0` valid, `2` tampered | Verifies cryptographic hash chain, blobs, snapshot digest, and remote mirrors |
 | `n1 brief` | `--paths <p1,p2>` | `0` | Outputs authoritative System of Record context brief |
 | `n1 consult` | `--intent "..."`, `--paths <p1,p2>`, `--error "..."`, `--command "..."`, `--tags <t1,t2>` | `0` | Queries relevant Lessons Learned, dead-ends, crashes, and active directives |
-| `n1 arbitrate` | `--action "..."`, `--intent "..."`, `--paths <p1,p2>`, `--command "..."`, `--approach "..."` | `0` approved, `3` blocked | Submits proposed action to `AuthorityEngine` (`L1`–`L4` precedence check) |
+| `n1 arbitrate` | `--action "..."`, `--intent "..."`, `--paths <p1,p2>`, `--command "..."`, `--approach "..."`, `--dry-run` | `0` approved/override, `2` blocked | Submits proposed action to `AuthorityEngine` (`L1`–`L4` precedence check) |
 | `n1 think "<text>"` | `--harness <name>`, `--session <id>`, `--tags <t1,t2>` | `0` | Appends `chat.thinking` reasoning step |
 | `n1 dead-end` | `--approach "..."`, `--reason "..."`, `--paths <p1,p2>` | `0` | Appends `attempt.failed` so dead-end approaches are never repeated |
 | `n1 lesson` | `--title "..."`, `--problem "..."`, `--root-cause "..."`, `--resolution "..."`, `--rule "..."`, `--failed "..."`, `--severity <lvl>` | `0` | Records durable `lesson.captured` in institutional memory |
@@ -301,10 +310,10 @@ Global flags accepted on every command: `--workspace <path>`, `--json`, `--versi
 | `n1 issue open\|resolve` | `--title "..."`, `--desc "..."`, `--kind <k>`, `--priority <p>`, `--officer <role>` / `<id> --resolution "..."` | `0` | Opens or resolves Scrum work items synced across backends |
 | `n1 record` | `--type <EventType>`, `--summary "..."`, `--payload <json>`, `--paths <p1,p2>` | `0` | Appends raw validated atomic event via local operator CLI |
 | `n1 ingest <file>` | `--harness <name>`, `--session <id>` | `0` | Ingests JSONL/JSON/Markdown session transcripts into the stream |
-| `n1 party` | `--topic "..."`, `--mode <roundtable\|specialist\|auto-triage>`, `--officers <list>`, `--paths <p1,p2>` | `0` consensus, `4` veto | Convenes 3-round BMAD Party Mode Bridge Crew audit & arbitration |
+| `n1 party` | `--topic "..."`, `--mode <roundtable\|specialist\|auto-triage>`, `--officers <list>`, `--paths <p1,p2>` | `0` consensus, `2` veto | Convenes 3-round BMAD Party Mode Bridge Crew audit & arbitration |
 | `n1 officer <role>` | `engineering \| security \| bridge`, `--topic "..."`, `--paths <p1,p2>` | `0` | Runs single specialist officer assessment & KPI measurement |
-| `n1 evolve` | `--file <proposal.json> [--allow-exec]` \| `audit <role> [--threshold N] [--force]` \| `revert <role> <id> [--reason "..."]` | `0` accepted, `5` rejected | Evaluates KPI-gated officer evolution proposals, audits regressions, or reverts |
-| `n1 sync [dir]` | `push \| pull \| both` | `0` | Synchronizes distributed stream with Directory / GitHub / Jira backends |
+| `n1 evolve` | `--file <proposal.json> [--allow-exec]` \| `audit <role> [--threshold N] [--force]` \| `revert <role> <id> [--reason "..."]` | `0` accepted, `2` rejected | Evaluates KPI-gated officer evolution proposals, audits regressions, or reverts |
+| `n1 sync [dir]` | `push \| pull \| both` | `0` ok, `2` errors | Synchronizes distributed stream with Directory / GitHub / Jira backends |
 | `n1 shims` | `--workspace <path>` | `0` | Installs/updates universal AI harness instruction shims & `.mcp.json` |
 | `n1 shell-hook [sh]` | `bash \| zsh` | `0` | Outputs POSIX shell hook snippet for automatic terminal crash capture |
 | `n1 mcp` | `--workspace <path>` | `0` | Starts `stdio` JSON-RPC 2.0 Model Context Protocol server |

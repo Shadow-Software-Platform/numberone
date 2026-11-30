@@ -85,11 +85,11 @@ n1 attach .
 ```
 
 Running `n1 attach .` performs five atomic, non-destructive operations:
-1. **Initializes `.numberone/` (`0o700`)**: Creates `config.json`, `stream/events.jsonl` (`0o600`), `stream/head.json`, `fallback/blobs/`, `projections/state.json`, and `sync/ledger.json`.
+1. **Initializes `.numberone/` (`0o700`)**: Creates `config.json`, `stream/events/` (`0o600` per-event JSON files), `stream/head.json`, `stream/blobs/`, `projections/state.json`, and `sync/ledger.json`.
 2. **Records Genesis Events**: Appends `workspace.attached` (`seq = 1`, `prevHash = "0000...0000"`) and an initial `workspace.snapshot` cataloging existing workspace file hashes.
-3. **Imports Git History (if Git repo)**: Imports recent commits into the stream (`--import-commits 50` by default) so Number One starts with historical context.
-4. **Chains Non-Clobbering Git Hooks**: Installs chained hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`, `pre-push`) in `git rev-parse --git-path hooks` (supporting worktrees and custom `core.hooksPath`) without overwriting existing Husky, Lefthook, or pre-commit hooks.
-5. **Installs Universal Instruction Shims**: Generates or updates bounded `<!-- NUMBERONE:START --> ... <!-- NUMBERONE:END -->` blocks inside `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`, and `.mcp.json`.
+3. **Imports Git History (if Git repo)**: Imports recent commits into the stream (`--import-commits 25` by default) so Number One starts with historical context.
+4. **Chains Non-Clobbering Git Hooks**: Installs chained hooks (`post-commit`, `post-checkout`, `post-merge`, `pre-push`) in `git rev-parse --git-path hooks` (worktree-safe and confined to workspace/git common dir) without overwriting existing Husky, Lefthook, or pre-commit hooks.
+5. **Installs Universal Instruction Shims**: Generates or updates bounded `<!-- NUMBERONE:BEGIN --> ... <!-- NUMBERONE:END -->` blocks inside `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`, and `.mcp.json`.
 
 ---
 
@@ -105,7 +105,7 @@ Nearly every modern agent reads at least one workspace instruction file (`AGENTS
 - After fixing non-trivial bugs: record durable lessons (`n1 lesson ...`).
 
 ### Layer 2: Real-Time Background Filesystem Watcher (`n1 watch`)
-Captures every manual save, IDE refactor, formatter run, or AI file edit in real time, computing unified diffs and storing content-addressed snapshots in `.numberone/fallback/blobs/`:
+Captures every manual save, IDE refactor, formatter run, or AI file edit in real time, computing unified diffs and storing content-addressed snapshots in `.numberone/stream/blobs/`:
 
 ```bash
 # Start detached background daemon (writes .numberone/daemon.pid with /proc start-tick binding)
@@ -122,7 +122,7 @@ n1 reconcile
 ```
 
 ### Layer 3: Git Lifecycle Hooks
-Installed automatically by `n1 attach .` (or disable via `--no-hooks`). Every `git commit`, `git checkout`, `git merge`, `git rebase`, and `git push` automatically appends a hash-chained `git.*` event to `.numberone/stream/events.jsonl`.
+Installed automatically by `n1 attach .` (or disable via `--no-hooks`). Every `git commit`, `git checkout`, `git merge`, and `git push` automatically appends a hash-chained `git.*` event file under `.numberone/stream/events/`.
 
 ### Layer 4: Terminal & Test Execution Wrapper (`n1 exec` & `n1 shell-hook`)
 Wrap any build, test, migration, or CLI agent command with `n1 exec`:
@@ -133,7 +133,7 @@ n1 exec -- pytest -q
 ```
 
 - When a command fails or crashes by signal (`SIGSEGV`, `SIGKILL`, non-zero exit), Number One appends `exec.failed` / `exec.crashed`, extracts the deterministic error signature, and stores full logs as content-addressed fallback blobs.
-- When a subsequent `n1 exec` succeeds after code edits, `LessonEngine.correlateFailureToFix` **automatically synthesizes a `lesson.captured` event** linking the crash signature, edited files, and resolution!
+- When a subsequent `n1 exec` succeeds after code edits, `LessonEngine.detectFailureToFixCorrelation` **automatically synthesizes a `lesson.captured` event** linking the crash signature, edited files, and resolution!
 
 To capture interactive terminal failures automatically in Bash or Zsh without typing `n1 exec`:
 
@@ -156,7 +156,7 @@ n1 ingest ./exported-chat.jsonl --harness custom-agent --session sess-2026-11
 
 ## 4. Market AI Coding Harnesses (24 Harnesses — Exact Setup)
 
-Every MCP-capable harness below connects to `n1 mcp --workspace <path>` over standard input/output (`stdio` JSON-RPC 2.0), gaining access to all **12 authoritative MCP tools** (`get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`) and **4 live MCP resources** (`numberone://brief`, `numberone://state`, `numberone://documentary`, `numberone://lessons`).
+Every MCP-capable harness below connects to `n1 mcp --workspace <path>` over standard input/output (`stdio` JSON-RPC 2.0), gaining access to all **15 authoritative MCP tools** (`get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`, `init_whitepaper`, `sync_whitepaper`, `verify_whitepaper`) and **5 live MCP resources** (`numberone://brief`, `numberone://state`, `numberone://documentary`, `numberone://lessons`, `numberone://whitepaper-status`).
 
 ---
 
@@ -243,7 +243,7 @@ codex mcp add numberone -- n1 mcp --workspace .
 }
 ```
 
-Verify in **Cursor Settings -> MCP** that `numberone` shows a green status indicator with 12 tools enabled.
+Verify in **Cursor Settings -> MCP** that `numberone` shows a green status indicator with 15 tools enabled.
 
 ---
 

@@ -11,7 +11,7 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 - **Advisory Lock (`withFileLockSync` / `withFileLockAsync`)**: A cooperative cross-process synchronization file in `.numberone/locks/` created atomically via `linkSync` or `O_CREAT | O_EXCL` to serialize concurrent stream appends and sync ledger updates without database daemons.
 - **Affirmative Clause Extraction (`extractAffirmativeClauses`)**: Linguistic parsing step in `AuthorityEngine` that strips negated avoidance statements (such as `"do not use eval("`) before checking `forbiddenPatterns`, eliminating false-positive blocks when an agent explicitly states compliance with a prohibition.
 - **Air-Gapped Environment**: A physically or logically isolated network enclave with zero outbound internet access. Supported natively by Number One's zero-network core and `DirectoryPersistenceAdapter`.
-- **Append-Only Log**: A storage data structure where records (`StreamEvent`s) are strictly added to the tail of `events.jsonl` and never mutated or deleted in place, guaranteeing complete historical auditability.
+- **Append-Only Log**: A storage data structure where discrete atomic `StreamEvent` files (`.numberone/stream/events/<seq>-<ULID>.json`) are strictly appended and never mutated or deleted in place, guaranteeing complete historical auditability.
 - **Arbitration (`AuthorityEngine.arbitrate`)**: The deterministic evaluation of a proposed AI or human action against Number One's four-tier authority hierarchy (`L1`–`L4`), yielding `APPROVE`, `APPROVE_WITH_CONDITIONS`, `OVERRIDE`, or `BLOCK`.
 - **Archify (`tt-a1i/archify`)**: A schema-validated visual architecture compiler that produces self-contained interactive HTML diagrams (10 native diagram types), 4-style One-Page Explainers, Story choreographies/walkthroughs, source-backed Code Analysis workbenches, and Pull Request visual packs.
 - **Artifact Provenance (`npm publish --provenance`)**: Cryptographically signed SLSA build attestation generated via GitHub Actions OIDC (`id-token: write`) proving an npm tarball was built from a specific public commit and workflow.
@@ -128,7 +128,7 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 
 - **JQL (Jira Query Language)**: Structured query syntax used by `JiraPersistenceAdapter` (`project = "KEY" AND labels = "n1-managed" ORDER BY updated ASC`) to pull external Jira Scrum updates.
 - **JSON-RPC 2.0**: Lightweight stateless remote procedure call protocol (`{"jsonrpc":"2.0","id":1,"method":"...","params":{...}}`) underlying the Model Context Protocol (`MCP`).
-- **JSONL (JSON Lines / NDJSON)**: Newline-delimited UTF-8 file format (`.numberone/stream/events.jsonl`) where each line is a self-contained, atomic JSON `StreamEvent`, enabling `O(1)` append-only writes and line-by-line streaming recovery.
+- **JSONL (JSON Lines / NDJSON)**: Newline-delimited UTF-8 file format supported by `ingestTranscriptFile` (`n1 ingest`) for importing AI harness session transcripts (while Number One's own event store persists each `StreamEvent` as an atomic per-event JSON file under `.numberone/stream/events/<seq>-<ULID>.json`).
 
 ---
 
@@ -147,6 +147,7 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 - **L4 — Session Context (`L4_SESSION_CONTEXT`)**: Lowest tier of authority: ephemeral chat prompts, compacted summaries, or unverified AI agent assumptions. Always superseded by `L1`–`L3` on conflict.
 - **Lesson Learned (`LessonRecord` / `lesson.captured`)**: Structured institutional memory entry recording `problem`, `rootCause`, `failedApproaches`, `resolution`, `preventionRule`, and `errorSignatures`.
 - **Link-Local / Cloud Metadata IP (`169.254.169.254`)**: Non-routable IPv4 range (`169.254.0.0/16`) used by AWS/GCP/Azure instance metadata services to vend IAM credentials; strictly blocked by `isPrivateOrReservedIp` in `src/utils/http.ts`.
+- **Living Whitepaper (`n1 whitepaper` / `src/core/whitepaper.ts`)**: Deterministic documentation-synchronization and zero-drift cryptographic proof engine that renders Markdown evidence blocks directly from executed JSON proof receipts and live SoR state, checks strict typed claim assertions, and seals workspace files into a SHA-256 ledger manifest (`whitepaper.synced`, `whitepaper.verified`).
 
 ---
 
@@ -182,7 +183,7 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 - **PID Reuse / `/proc/<pid>/stat` Start Ticks (`readProcStartTicks`)**: Operating system phenomenon where a terminated daemon's numeric process ID (`PID`) is later assigned to an unrelated process. Mitigated in `WatcherDaemonManager` and `lock.ts` by binding PIDs to field 22 (`starttime` in kernel clock ticks) of `/proc/<pid>/stat` on Linux.
 - **PKI (Public Key Infrastructure)**: Enterprise certificate hierarchy used to sign internal HTTPS services (GHES, Jira Data Center, vLLM), trusted in Node.js via `NODE_EXTRA_CA_CERTS`.
 - **Podman (Rootless)**: Daemonless OCI container engine capable of running containers entirely under an unprivileged user namespace without a root daemon.
-- **POSIX Permissions (`0o700` / `0o600`)**: Unix filesystem mode bits restricting `.numberone/` (`rwx------`) and `.numberone/stream/events.jsonl` (`rw-------`) exclusively to the workspace owner UID.
+- **POSIX Permissions (`0o700` / `0o600`)**: Unix filesystem mode bits restricting `.numberone/` (`rwx------`) and per-event files under `.numberone/stream/events/` (`rw-------`) exclusively to the workspace owner UID.
 - **PR Pack (`archify-pr` / `pr-pack.schema.json`)**: Archify pull-request review artifact highlighting `added`, `modified`, and `removed` (ghost) architecture/schema/sequence elements introduced by a branch diff.
 - **Projection (`WorkspaceProjection`)**: Materialized in-memory and cached (`projections/state.json`) view of current workspace state computed by folding `StreamEvent`s through `ReplayEngine`.
 - **Prototype Pollution**: JavaScript vulnerability where untrusted JSON keys (`__proto__`, `constructor`, `prototype`) mutate `Object.prototype` or intercept property lookups; blocked globally in `canonicalJson`, `redactObjectDeep`, and record maps via `isSafeRecordKey`.
@@ -196,7 +197,7 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 - **Redaction (`redactSecrets` / `redactObjectDeep`)**: Linear-time sanitization pass applied before any stream write or blob persistence that replaces secret credentials (API keys, PATs, JWTs, PEM blocks, cloud keys, Basic/Bearer headers, URL userinfo, SAS signatures) with `[REDACTED:<KIND>]`.
 - **ReDoS (Regular Expression Denial of Service, CWE-1333)**: Algorithmic complexity attack exploiting backtracking regexes to freeze Node's single-threaded event loop; prevented by `validateRegexSafety` and `matchGlobLinear`.
 - **Remediation Plan (`RemediationItem[]`)**: Prioritized, deduplicated action list produced by `PartyModeOrchestrator` ranking concrete fixes (`P0` -> `P3`) with file targets and owning officers.
-- **Replay Engine (`ReplayEngine`)**: Deterministic event-sourcing fold engine (`src/core/replay-engine.ts`) that reconstructs `WorkspaceProjection` from `events.jsonl` and supports historical time-travel (`--until-seq`, `--until-timestamp`).
+- **Replay Engine (`ReplayEngine`)**: Deterministic event-sourcing fold engine (`src/core/replay-engine.ts`) that reconstructs `WorkspaceProjection` from `.numberone/stream/events/` and supports historical time-travel (`--until-seq`, `--until-time`).
 - **Rollback (`scripts/rollback.sh` / `revertPractice`)**: Automated procedure to restore a previous known-good git tag/release (`scripts/rollback.sh`) or deactivate a regressed officer practice (`n1 evolve revert`).
 
 ---
@@ -219,14 +220,14 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 - **SSRF (Server-Side Request Forgery, CWE-918)**: Attack inducing a server/CLI process to issue HTTP requests to internal/loopback/cloud-metadata endpoints; blocked in `src/utils/http.ts` by `validateHttpUrl` and `isPrivateOrReservedIp`.
 - **`stdio` Transport**: Standard input (`fd 0`) and standard output (`fd 1`) IPC pipe channel used by `NumberOneMcpServer` for zero-port, zero-network local communication with AI coding harnesses.
 - **Story Choreography (`story-choreography` / `story stage` / `story attach`)**: Archify guided walkthrough and multi-diagram animation engine supporting step-by-step narrative captions, cross-view transitions, code callouts, dual-theme animated SVGs, and 1080p60 WebM/MP4 video export.
-- **Stream Event (`StreamEvent`)**: Single immutable, timestamped, ULID-identified, SHA-256 hash-chained fact recorded in `.numberone/stream/events.jsonl`.
+- **Stream Event (`StreamEvent`)**: Single immutable, timestamped, ULID-identified, SHA-256 hash-chained fact recorded as `.numberone/stream/events/<seq>-<ULID>.json`.
 - **Sync Ledger (`.numberone/sync/ledger.json` / `SyncLedger`)**: Local mapping table tracking `eventId -> RemoteRecordRef` and pulled external hashes (`externalId -> syncedHash`) across Directory, GitHub, and Jira adapters.
 
 ---
 
 ## T
 
-- **Time-Travel Replay (`--until-seq` / `--until-timestamp`)**: Reconstructing the exact `WorkspaceProjection` as it existed at any historical sequence number or ISO-8601 timestamp without mutating current state.
+- **Time-Travel Replay (`--until-seq` / `--until-time`)**: Reconstructing the exact `WorkspaceProjection` as it existed at any historical sequence number or ISO-8601 timestamp without mutating current state.
 - **TOCTOU (Time-of-Check to Time-of-Use)**: Race-condition vulnerability class where a file path checked for safety is swapped for a symlink before `open(2)`. Mitigated via `O_NOFOLLOW` descriptor operations and `realpathSync` confinement.
 - **Transcript Ingestor (`ingestTranscriptFile`)**: Parser in `src/watchers/transcript-ingestor.ts` converting offline chat transcripts (`.jsonl`, `.json`, `.md`) into structured `StreamEvent`s.
 

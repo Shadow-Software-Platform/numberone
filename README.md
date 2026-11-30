@@ -39,8 +39,8 @@ Every time you start a new AI chat, switch to a different AI tool, or come back 
    - **The Builder Helper** *(Engineering Officer)* — Checks that your project is organized, clearly explained, and runs smoothly.
    - **The Safety Helper** *(Security Officer)* — Watches out for accidental passwords, unsafe shortcuts, or risky settings.
    - **The Launch Helper** *(Bridge Officer)* — Checks that your tests work and you're ready to share your project safely.
-5. **A Storyteller & Time Machine**  
-   Turn everything you built into a clean, chapter-by-chapter **Project Documentary** you can read or hand in — or rewind the clock to see what your project looked like at any earlier step.
+5. **A Storyteller, Time Machine & Living Whitepaper**  
+   Turn everything you built into a clean, chapter-by-chapter **Project Documentary** you can read or hand in, rewind the clock to see what your project looked like at any earlier step, or keep **Living Whitepapers** automatically synced and cryptographically verified against real test receipts (`n1 whitepaper`).
 
 Everything runs **privately on your own computer** with no account required, automatically hides accidental passwords before saving notes, and works with **any AI tool** — or with **no AI at all**.
 

@@ -15,7 +15,7 @@
     <div class="header-inner">
       <a href="#top" class="brand-mark" id="brand-home-link">
         <span>Number One</span>
-        <span class="brand-cli">n1 v1.0.0</span>
+        <span class="brand-cli">n1 v1.1.0</span>
       </a>
       <nav class="primary-nav" aria-label="Primary documentation sections">
         <a href="#plain-english" class="nav-link" id="nav-plain">Plain English</a>
@@ -391,7 +391,7 @@
           <span class="section-kicker section-kicker-sky">Part 3 · Full Engineering &amp; Architecture Documentation</span>
           <h2>Under the Hood: Complete Technical Specification &amp; Interactive Portal</h2>
           <p>
-            Everything below combines the complete unabridged technical specification (formerly in <code>README.md</code>) with the full interactive GitHub Pages architecture portal — 11 deep architectural specifications, 24 compiled Archify viewers (16 core + 8 sample deliverables), 24+ AI harness &amp; air-gapped configs, all CLI commands, 12 MCP tools, 38 modules, governance automation, and searchable glossary.
+            Everything below combines the complete unabridged technical specification (formerly in <code>README.md</code>) with the full interactive GitHub Pages architecture portal — 11 deep architectural specifications, 24 compiled Archify viewers (16 core + 8 sample deliverables), 24+ AI harness &amp; air-gapped configs, all 28 CLI commands, 15 MCP tools, 39 modules, Living Whitepaper proof sealing, governance automation, and searchable glossary.
           </p>
         </div>
         <div class="tech-jump-pills">
@@ -461,11 +461,11 @@ n1 ingest ./chat-export.jsonl</code></pre>
                 <span>bash · hardened-docker</span>
                 <button type="button" class="copy-btn" data-copy-target="qs-docker-code">Copy</button>
               </div>
-              <pre><code id="qs-docker-code">docker build -t numberone:1.0.0 .
+              <pre><code id="qs-docker-code">docker build -t numberone:1.1.0 .
 docker run --rm --network=none --user "$(id -u):$(id -g)" \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   --cap-drop=ALL --security-opt=no-new-privileges \
-  -v "$(pwd):/workspace" numberone:1.0.0 party --workspace /workspace --topic "Air-gap audit"</code></pre>
+  -v "$(pwd):/workspace" numberone:1.1.0 party --workspace /workspace --topic "Air-gap audit"</code></pre>
             </div>
           </article>
         </div>
@@ -484,6 +484,7 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
               </div>
               <pre><code id="layout-tree-code">.numberone/                       # Mode 0o700 (owner rwx only)
 ├── config.json                   # Mode 0o600 — NumberOneConfig (mode, watcher, persistence, crew, llm)
+├── whitepaper.json               # Mode 0o600 — Optional Living Whitepaper receipts, claims &amp; ledger manifest config
 ├── daemon.pid                    # Detached watcher PID + Linux /proc/&lt;pid&gt;/stat field-22 startTicks
 ├── daemon.log                    # Background watcher operational log (gitignored)
 ├── stream/
@@ -501,16 +502,16 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
     └── ledger.json               # Mode 0o600 — Bidirectional mapping between event ULIDs and remote IDs</code></pre>
             </div>
             <ul class="spec-list">
-              <li><strong>Symlink Escape Prevention (<code>src/utils/fs-helpers.ts</code>)</strong>: Every read and write verifies <code>isPathConfinedToRoot</code> / <code>isWritablePathConfinedToRoot</code> via <code>fs.realpathSync</code> and opens descriptors with <code>fs.constants.O_NOFOLLOW</code> where supported, neutralizing symlink-swap TOCTOU (CWE-59/CWE-367) attacks.</li>
+              <li><strong>Symlink Escape Prevention (<code>src/utils/fs-helpers.ts</code>)</strong>: Every read and write verifies <code>isPathConfinedToRoot</code> / <code>isWritablePathConfinedToRoot</code> via <code>fs.realpathSync</code> / <code>fs.lstatSync</code> (including dangling symlinks) and opens descriptors with <code>fs.constants.O_NOFOLLOW</code> where supported, neutralizing symlink-swap TOCTOU (CWE-59/CWE-367) attacks.</li>
               <li><strong>Crash-Safe Atomic Writes (<code>atomicWriteFileSync</code>)</strong>: Writes to a unique sibling temporary file (<code>O_CREAT | O_EXCL</code>), flushes kernel page buffers via <code>fs.fsyncSync(fd)</code>, applies <code>0o600</code> mode bits, and atomically replaces the target via <code>fs.renameSync</code>.</li>
-              <li><strong>PID-Reuse-Safe Advisory Locks (<code>src/utils/lock.ts</code>)</strong>: Concurrent writers (<code>n1 watch</code>, IDE <code>n1 mcp</code>, <code>post-commit</code> hooks) serialize via atomic <code>fs.linkSync</code> (with <code>wx</code> fallback), zero-CPU <code>Atomics.wait</code> sleep, and single-FD <code>O_RDONLY | O_NOFOLLOW</code> stale-lock checks against <code>process.kill(pid, 0)</code> and field 22 (<code>starttime</code> ticks) of <code>/proc/&lt;pid&gt;/stat</code>.</li>
+              <li><strong>PID-Reuse-Safe Advisory Locks (<code>src/utils/lock.ts</code>)</strong>: Concurrent writers (<code>n1 watch</code>, IDE <code>n1 mcp</code>, <code>post-commit</code> hooks) serialize via atomic <code>fs.linkSync</code> (with <code>wx</code> fallback), zero-CPU <code>Atomics.wait</code> sleep, and single-FD <code>O_RDONLY | O_NOFOLLOW</code> stale-lock checks against <code>process.kill(pid, 0)</code>, zombie state, and field 22 (<code>starttime</code> ticks) of <code>/proc/&lt;pid&gt;/stat</code>.</li>
             </ul>
           </article>
 
           <article class="spec-block">
             <h3>3.2 Cryptographic Append-Only Event Stream (<code>StreamStore</code>)</h3>
             <p>
-              Every workspace occurrence is recorded as one of <strong>47 typed <code>StreamEvent</code>s</strong> (<code>src/core/types.ts</code>).
+              Every workspace occurrence is recorded as one of <strong>49 typed <code>StreamEvent</code>s</strong> (<code>src/core/types.ts</code>).
             </p>
             <ul class="spec-list">
               <li><strong>Monotonic ULID Assignment (<code>generateUlid</code>)</strong>: 26-char Crockford Base32 ULID combining a 48-bit millisecond timestamp with 80 bits of <code>crypto.randomBytes</code> entropy; increments monotonically within the same millisecond.</li>
@@ -538,8 +539,8 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
               <code>ReplayEngine</code> (<code>src/core/replay-engine.ts</code>) implements pure functional event sourcing with zero external side effects.
             </p>
             <ul class="spec-list">
-              <li><strong>Pure Reducer (<code>applyEventToProjection</code>)</strong>: Deterministically folds all 47 event types without reading wall-clock time, randomness, or live disk state.</li>
-              <li><strong>Tamper-Evident Cache Guard (<code>computeProjectionDigest</code>)</strong>: <code>projections/state.json</code> embeds <code>projectionVersion: 3</code> and canonical SHA-256 <code>snapshotDigest</code>. <code>getCurrentState()</code> uses the <code>O(1)</code> cache only when <code>lastSeq</code>, <code>lastEventHash</code>, and recomputed <code>snapshotDigest</code> all match; any drift triggers full replay from <code>seq #1</code>.</li>
+              <li><strong>Pure Reducer (<code>applyEventToProjection</code>)</strong>: Deterministically folds all 49 event types without reading wall-clock time, randomness, or live disk state.</li>
+              <li><strong>Tamper-Evident Cache Guard (<code>computeProjectionDigest</code>)</strong>: <code>projections/state.json</code> embeds <code>projectionVersion: 3</code> and canonical SHA-256 <code>snapshotDigest</code>. <code>getCurrentState()</code> uses the <code>O(1)</code> cache only when <code>lastSeq</code>, anchor event hash, and recomputed <code>snapshotDigest</code> all match; any drift triggers full replay from <code>seq #1</code>.</li>
               <li><strong>Forensic Time-Travel</strong>: Run <code>n1 replay --until-seq 25</code> or <code>n1 replay --until-time 2026-11-23T09:05:00Z</code> to inspect exact workspace state at any historical point without mutating current state.</li>
             </ul>
           </article>
@@ -749,13 +750,13 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
           <span class="section-kicker">Complete Technical Reference Hub</span>
           <h2>CLI Commands, MCP Protocol, Codebase Modules &amp; Governance</h2>
           <p>
-            Switch tabs to browse all 24 <code>n1</code> CLI commands, all 12 MCP tools &amp; 4 <code>numberone://</code> resources, all 30+ production TypeScript modules in <code>src/</code>, and GitHub platform security governance &amp; licensing.
+            Switch tabs to browse all 28 <code>n1</code> CLI commands, all 15 MCP tools &amp; 5 <code>numberone://</code> resources, all 39 production TypeScript modules in <code>src/</code>, and GitHub platform security governance &amp; licensing.
           </p>
         </div>
 
         <div class="ref-tab-bar" role="tablist" aria-label="Technical reference categories">
           <button type="button" class="ref-tab-btn active" id="ref-tab-cli" role="tab" aria-selected="true" data-ref-panel="panel-cli">CLI Commands</button>
-          <button type="button" class="ref-tab-btn" id="ref-tab-mcp" role="tab" aria-selected="false" data-ref-panel="panel-mcp">MCP Protocol (12 Tools / 4 Resources)</button>
+          <button type="button" class="ref-tab-btn" id="ref-tab-mcp" role="tab" aria-selected="false" data-ref-panel="panel-mcp">MCP Protocol (15 Tools / 5 Resources)</button>
           <button type="button" class="ref-tab-btn" id="ref-tab-code" role="tab" aria-selected="false" data-ref-panel="panel-code">Codebase Reference (src/)</button>
           <button type="button" class="ref-tab-btn" id="ref-tab-gov" role="tab" aria-selected="false" data-ref-panel="panel-gov">GitHub Governance &amp; License</button>
         </div>
@@ -782,9 +783,9 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 
         <!-- TAB 2: MCP PROTOCOL -->
         <div class="ref-panel" id="panel-mcp" role="tabpanel" aria-labelledby="ref-tab-mcp" hidden>
-          <h3 style="margin:0 0 0.75rem;font-size:1.08rem;">12 MCP Tools (<code>n1 mcp</code> · JSON-RPC 2.0 over <code>stdio</code> · MCP <code>2024-11-05</code>)</h3>
+          <h3 style="margin:0 0 0.75rem;font-size:1.08rem;">15 MCP Tools (<code>n1 mcp</code> · JSON-RPC 2.0 over <code>stdio</code> · MCP <code>2024-11-05</code>)</h3>
           <div class="mcp-grid" id="mcp-tools-grid"></div>
-          <h3 style="margin:1.5rem 0 0.75rem;font-size:1.08rem;">4 Read-Only MCP Resources</h3>
+          <h3 style="margin:1.5rem 0 0.75rem;font-size:1.08rem;">5 Read-Only MCP Resources</h3>
           <div class="table-scroll">
             <table>
               <thead>
@@ -827,16 +828,17 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
               </div>
               <pre><code id="src-map-tree">src/
 ├── index.ts                        # Public TypeScript ESM library exports
-├── cli.ts                          # 24-command POSIX CLI parser &amp; runner (n1 / numberone)
+├── cli.ts                          # 28-command POSIX CLI parser &amp; runner (n1 / numberone)
 ├── core/
-│   ├── types.ts                    # 47 EventTypes, Zod schemas, WorkspaceProjection &amp; config types
+│   ├── types.ts                    # 49 EventTypes, Zod schemas, WorkspaceProjection &amp; config types
 │   ├── ulid.ts                     # Monotonic 128-bit Crockford Base32 ULID generator
 │   ├── hash.ts                     # Canonical JSON serializer &amp; SHA-256 primitives
 │   ├── stream-store.ts             # Append-only SHA-256 event store, CAS blobs &amp; chain verifier
 │   ├── replay-engine.ts            # Pure deterministic fold engine &amp; snapshotDigest cache guard
 │   ├── lesson-engine.ts            # Relevance scorer, dead-end matcher &amp; crash-to-fix correlator
 │   ├── authority-engine.ts         # L1-L4 precedence gate &amp; affirmative-clause arbitrator
-│   └── documentary.ts              # Chronological chaptered Workspace Documentary compiler
+│   ├── documentary.ts              # Chronological chaptered Workspace Documentary compiler
+│   └── whitepaper.ts               # Deterministic Living Whitepaper sync &amp; SHA-256 proof ledger
 ├── persistence/
 │   ├── types.ts                    # PersistenceAdapter, SyncLedger &amp; integrity contracts
 │   ├── fabric.ts                   # Bidirectional push/pull coordinator &amp; fallback manager
@@ -860,7 +862,7 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 │   └── llm-provider.ts             # Optional OpenAI-compatible / Anthropic / Gemini / vLLM adapter
 ├── harness/
 │   ├── number-one.ts               # High-level NumberOneAgent orchestrator facade
-│   ├── mcp-server.ts               # Hardened stdio JSON-RPC 2.0 MCP server (12 tools, 4 resources)
+│   ├── mcp-server.ts               # Hardened stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources)
 │   └── shims.ts                    # Idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot &amp; .mcp.json shims
 └── utils/
     ├── redactor.ts                 # Linear-time secret scrubber &amp; child env sanitizer

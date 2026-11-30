@@ -43,22 +43,22 @@ cp -R dist package.json package-lock.json LICENSE NOTICE README.md SECURITY.md "
 npm --prefix "$OFFLINE_STAGE" ci --omit=dev --ignore-scripts
 
 # 3. Package tarball + cryptographic checksum for air-gap transfer
-tar -czf numberone-1.0.0-airgap-bundle.tar.gz -C "$OFFLINE_STAGE" .
-sha256sum numberone-1.0.0-airgap-bundle.tar.gz > numberone-1.0.0-airgap-bundle.tar.gz.sha256
+tar -czf numberone-1.1.0-airgap-bundle.tar.gz -C "$OFFLINE_STAGE" .
+sha256sum numberone-1.1.0-airgap-bundle.tar.gz > numberone-1.1.0-airgap-bundle.tar.gz.sha256
 rm -rf "$OFFLINE_STAGE"
 ```
 
 ### Installing Inside the Air-Gapped Host
 
-Transfer `numberone-1.0.0-airgap-bundle.tar.gz` and `.sha256` across your approved media/diode, verify integrity, and install into `/opt/numberone`:
+Transfer `numberone-1.1.0-airgap-bundle.tar.gz` and `.sha256` across your approved media/diode, verify integrity, and install into `/opt/numberone`:
 
 ```bash
 # 1. Verify cryptographic checksum before extraction
-sha256sum -c numberone-1.0.0-airgap-bundle.tar.gz.sha256
+sha256sum -c numberone-1.1.0-airgap-bundle.tar.gz.sha256
 
 # 2. Extract to /opt/numberone with root-owned read-only binaries
 sudo mkdir -p /opt/numberone
-sudo tar -xzf numberone-1.0.0-airgap-bundle.tar.gz -C /opt/numberone
+sudo tar -xzf numberone-1.1.0-airgap-bundle.tar.gz -C /opt/numberone
 sudo chown -R root:root /opt/numberone
 sudo chmod 0755 /opt/numberone/dist/cli.js
 
@@ -96,21 +96,21 @@ npm install -g @shadow-software-platform/numberone --registry https://npm.intern
 
 ## 3. Hardened Container Deployment (Docker & Rootless Podman)
 
-Number One ships with a hardened multi-stage [`Dockerfile`](../Dockerfile) pinned to immutable SHA-256 base image digests (`node:22.22.0-bookworm-slim`), utilizing `tini` as PID 1 reaper, stripping `npm`/`corepack` from the runtime layer to minimize attack surface, and running as non-root UID/GID `1000:1000`.
+Number One ships with a hardened multi-stage [`Dockerfile`](../Dockerfile) pinned to immutable SHA-256 base image digests (`node:22.22-alpine3.24`), utilizing `tini` as PID 1 reaper, keeping `/app` root-owned and read-only, including OCI provenance labels, and running as non-root UID/GID `1000:1000` (`USER node`).
 
 ### Air-Gapped Image Export & Load
 
 ```bash
 # On connected builder
-docker build -t registry.internal.corp.example/platform/numberone:1.0.0 .
-docker save registry.internal.corp.example/platform/numberone:1.0.0 | gzip > numberone-1.0.0-oci.tar.gz
-sha256sum numberone-1.0.0-oci.tar.gz > numberone-1.0.0-oci.tar.gz.sha256
+docker build -t registry.internal.corp.example/platform/numberone:1.1.0 .
+docker save registry.internal.corp.example/platform/numberone:1.1.0 | gzip > numberone-1.1.0-oci.tar.gz
+sha256sum numberone-1.1.0-oci.tar.gz > numberone-1.1.0-oci.tar.gz.sha256
 
 # On air-gapped target (Docker or Podman)
-sha256sum -c numberone-1.0.0-oci.tar.gz.sha256
-docker load < numberone-1.0.0-oci.tar.gz
+sha256sum -c numberone-1.1.0-oci.tar.gz.sha256
+docker load < numberone-1.1.0-oci.tar.gz
 # Or with rootless Podman:
-podman load < numberone-1.0.0-oci.tar.gz
+podman load < numberone-1.1.0-oci.tar.gz
 ```
 
 ### Running Under Strict Read-Only & Zero-Capability Constraints
@@ -127,7 +127,7 @@ docker run --rm \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   -v "$(pwd):/workspace" \
-  registry.internal.corp.example/platform/numberone:1.0.0 \
+  registry.internal.corp.example/platform/numberone:1.1.0 \
   attach /workspace
 
 # Run continuous foreground filesystem watcher daemon
@@ -141,7 +141,7 @@ docker run -d \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   -v "$(pwd):/workspace" \
-  registry.internal.corp.example/platform/numberone:1.0.0 \
+  registry.internal.corp.example/platform/numberone:1.1.0 \
   watch --foreground --workspace /workspace
 ```
 
@@ -220,7 +220,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: numberone-curator
-          image: registry.internal.corp.example/platform/numberone:1.0.0
+          image: registry.internal.corp.example/platform/numberone:1.1.0
           args: ["watch", "--foreground", "--workspace", "/workspace"]
           securityContext:
             allowPrivilegeEscalation: false
@@ -350,7 +350,8 @@ By default, `validateHttpUrl` enforces strict Server-Side Request Forgery (SSRF)
 ## 9. Security Hardening, Backup, Disaster Recovery & Cryptographic Audit
 
 ### What to Commit vs. Ignore in Git
-- **Safe to commit (or archive to object storage)**: `.numberone/config.json`, `.numberone/stream/events.jsonl`, `.numberone/stream/head.json`, `.numberone/fallback/blobs/`, `.numberone/sync/ledger.json`. (All stream payloads and diffs pass through `redactSecrets` / `redactObjectDeep` before disk write, and sensitive files like `.env*`, `*.pem`, `*.key`, `.aws/credentials` never have their contents snapshotted.)
+- **Safe to commit (or archive to object storage)**: `.numberone/config.json`, `.numberone/whitepaper.json`, `.numberone/stream/events/`, `.numberone/stream/head.json`, `.numberone/stream/blobs/`, `.numberone/sync/ledger.json`. (All stream payloads, metadata, and diffs pass through `redactSecrets` / `redactObjectDeep` before disk write, and sensitive files like `.env*`, `*.pem`, `*.key`, `.aws/credentials` never have their contents snapshotted.)
+- **Host-side security opt-ins for private networks**: When pointing `apiBaseUrl` / `baseUrl` at self-hosted GHES, Jira Data Center, or internal vLLM/Ollama endpoints, explicitly declare trusted hostnames in `N1_TRUSTED_API_HOSTS` (comma-separated) on the host process, and set `N1_ALLOW_PRIVATE_HOSTS=1` only when intentionally targeting RFC 1918 / internal enclave hosts.
 - **Ephemeral per-machine files (keep in `.gitignore`)**:
   - `.numberone/daemon.pid`
   - `.numberone/daemon.log`

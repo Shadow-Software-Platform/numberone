@@ -1,4 +1,10 @@
 import path from 'node:path';
+import {
+  compareSemver,
+  getInstalledPackageName,
+  isValidPackageName,
+  parseSemver
+} from '../bridge/semver.js';
 import { GENESIS_HASH, hashObject } from './hash.js';
 import { StreamStore } from './stream-store.js';
 import {
@@ -9,6 +15,7 @@ import {
   LessonRecord,
   OfficerRole,
   OfficerStateProjection,
+  ReleaseRecord,
   StreamEvent,
   WorkspaceProjection
 } from './types.js';
@@ -27,7 +34,7 @@ const OFFICER_DEFAULT_KPIS: Record<OfficerRole, string> = {
   bridge: 'continuous_delivery_score'
 };
 
-export const PROJECTION_VERSION = 3;
+export const PROJECTION_VERSION = 4;
 
 const MAX_THINKING_RECORDS = 250;
 const MAX_FAILED_ATTEMPTS = 250;
@@ -97,6 +104,8 @@ export function createInitialProjection(workspaceRoot: string, rebuiltAt?: strin
       bridge: createEmptyOfficerProjection('bridge')
     },
     partySessions: nullRecord(),
+    releases: nullRecord(),
+    latestRelease: null,
     syncState: nullRecord()
   };
 }
@@ -116,6 +125,8 @@ function hydrateCachedProjection(raw: WorkspaceProjection): WorkspaceProjection 
     directives: hydrateNullRecord(raw.directives),
     issues: hydrateNullRecord(raw.issues),
     partySessions: hydrateNullRecord(raw.partySessions),
+    releases: hydrateNullRecord(raw.releases),
+    latestRelease: raw.latestRelease ?? null,
     syncState: hydrateNullRecord(raw.syncState),
     officers: {
       engineering: {
@@ -816,6 +827,101 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
           lastPulledAt: event.timestamp,
           remoteMappingsCount: asNumber(p.remoteMappingsCount, prev?.remoteMappingsCount ?? 0)
         };
+      }
+      break;
+    }
+
+    case 'release.published': {
+      // Security (L4 boundary): untrusted AI sessions cannot forge Number One release announcements
+      if (!isPrivilegedActor(event.actor.kind)) break;
+      const parsedVer = parseSemver(asString(p.version));
+      if (!parsedVer || !isSafeRecordKey(parsedVer.normalized)) break;
+      const version = parsedVer.normalized;
+      const rawPkg = asString(p.packageName, getInstalledPackageName()).trim();
+      const packageName = isValidPackageName(rawPkg) ? rawPkg : getInstalledPackageName();
+      const rawSource = asString(p.source);
+      const source: ReleaseRecord['source'] =
+        rawSource === 'npm' ||
+        rawSource === 'github' ||
+        rawSource === 'custom-feed' ||
+        rawSource === 'manual' ||
+        rawSource === 'release-workflow'
+          ? rawSource
+          : 'manual';
+      const existing = hasOwnSafe(state.releases, version) ? state.releases[version] : undefined;
+      const releaseTag = asString(p.releaseTag, `v${version}`);
+      const npmTag = asString(p.npmTag, parsedVer.isPrerelease ? 'next' : 'latest');
+      const record: ReleaseRecord = {
+        version,
+        packageName,
+        releaseTag,
+        npmTag,
+        isPrerelease: Boolean(p.isPrerelease ?? parsedVer.isPrerelease),
+        releaseUrl: typeof p.releaseUrl === 'string' && p.releaseUrl ? p.releaseUrl : existing?.releaseUrl,
+        tarballUrl: typeof p.tarballUrl === 'string' && p.tarballUrl ? p.tarballUrl : existing?.tarballUrl,
+        checksumSha256:
+          typeof p.checksumSha256 === 'string' && p.checksumSha256
+            ? p.checksumSha256
+            : existing?.checksumSha256,
+        installCommand: `npm install -g ${packageName}@${version} --ignore-scripts`,
+        releaseNotes:
+          typeof p.releaseNotes === 'string' && p.releaseNotes
+            ? p.releaseNotes.slice(0, 4000)
+            : existing?.releaseNotes,
+        source,
+        announcedAt: event.timestamp,
+        releasedAt: typeof p.releasedAt === 'string' && p.releasedAt ? p.releasedAt : existing?.releasedAt,
+        eventId: event.id,
+        seq: event.seq,
+        appliedAt: existing?.appliedAt,
+        appliedEventId: existing?.appliedEventId
+      };
+      state.releases[version] = record;
+      if (
+        !state.latestRelease ||
+        compareSemver(record.version, state.latestRelease.version) >= 0
+      ) {
+        state.latestRelease = record;
+      }
+      break;
+    }
+
+    case 'release.applied': {
+      if (!isPrivilegedActor(event.actor.kind)) break;
+      const parsedVer = parseSemver(asString(p.toVersion, asString(p.version)));
+      if (!parsedVer || !isSafeRecordKey(parsedVer.normalized)) break;
+      const version = parsedVer.normalized;
+      const existing = hasOwnSafe(state.releases, version) ? state.releases[version] : undefined;
+      if (existing) {
+        existing.appliedAt = event.timestamp;
+        existing.appliedEventId = event.id;
+        if (state.latestRelease && state.latestRelease.version === version) {
+          state.latestRelease = { ...existing };
+        }
+      } else {
+        const rawPkg = asString(p.packageName, getInstalledPackageName()).trim();
+        const packageName = isValidPackageName(rawPkg) ? rawPkg : getInstalledPackageName();
+        const record: ReleaseRecord = {
+          version,
+          packageName,
+          releaseTag: `v${version}`,
+          npmTag: parsedVer.isPrerelease ? 'next' : 'latest',
+          isPrerelease: parsedVer.isPrerelease,
+          installCommand: `npm install -g ${packageName}@${version} --ignore-scripts`,
+          source: 'manual',
+          announcedAt: event.timestamp,
+          eventId: event.id,
+          seq: event.seq,
+          appliedAt: event.timestamp,
+          appliedEventId: event.id
+        };
+        state.releases[version] = record;
+        if (
+          !state.latestRelease ||
+          compareSemver(record.version, state.latestRelease.version) >= 0
+        ) {
+          state.latestRelease = record;
+        }
       }
       break;
     }

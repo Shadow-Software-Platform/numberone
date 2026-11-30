@@ -15,7 +15,7 @@
     <div class="header-inner">
       <a href="#top" class="brand-mark" id="brand-home-link">
         <span>Number One</span>
-        <span class="brand-cli">n1 v1.1.0</span>
+        <span class="brand-cli">n1 v1.2.0</span>
       </a>
       <nav class="primary-nav" aria-label="Primary documentation sections">
         <a href="#plain-english" class="nav-link" id="nav-plain">Plain English</a>
@@ -461,11 +461,11 @@ n1 ingest ./chat-export.jsonl</code></pre>
                 <span>bash · hardened-docker</span>
                 <button type="button" class="copy-btn" data-copy-target="qs-docker-code">Copy</button>
               </div>
-              <pre><code id="qs-docker-code">docker build -t numberone:1.1.0 .
+              <pre><code id="qs-docker-code">docker build -t numberone:1.2.0 .
 docker run --rm --network=none --user "$(id -u):$(id -g)" \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
   --cap-drop=ALL --security-opt=no-new-privileges \
-  -v "$(pwd):/workspace" numberone:1.1.0 party --workspace /workspace --topic "Air-gap audit"</code></pre>
+  -v "$(pwd):/workspace" numberone:1.2.0 party --workspace /workspace --topic "Air-gap audit"</code></pre>
             </div>
           </article>
         </div>

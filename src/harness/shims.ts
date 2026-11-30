@@ -48,6 +48,7 @@ function buildAuthoritativeShimBlock(workspaceName: string): string {
     '3. **Arbitrate high-impact changes**: run `n1 arbitrate` (or MCP `arbitrate_action`) and `n1 party` before architectural, security, infrastructure, or release changes.',
     '4. **Record intermediate context**: log rejected approaches (`n1 dead-end`), reasoning (`n1 think`), lessons (`n1 lesson`), and decisions (`n1 decision`).',
     '5. **Run verification commands via `n1 exec -- <cmd>`** so crashes and subsequent fixes are correlated into verified lessons.',
+    '6. **Stay synced via the real-time Bridge**: subscribe to `numberone://lessons` and `numberone://updates` over MCP (or inspect `.numberone/bridge/feed.md` / `n1 bridge subscribe`) to receive newly produced lessons and Number One release updates immediately.',
     END_MARKER
   ].join('\n');
 }

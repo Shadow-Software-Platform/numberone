@@ -1,4 +1,36 @@
 import path from 'node:path';
+import { BridgeClient, BridgeClientOptions } from '../bridge/bridge-client.js';
+import { BridgeDaemonManager } from '../bridge/daemon.js';
+import { listLiveHarnessPresences } from '../bridge/presence.js';
+import {
+  announceNumberOneRelease,
+  applyNumberOneUpdate,
+  checkForNumberOneUpdates
+} from '../bridge/release-monitor.js';
+import {
+  getInstalledNumberOneVersion,
+  getInstalledPackageName,
+  isNewerVersion
+} from '../bridge/semver.js';
+import {
+  getBridgeLiveFeedPaths,
+  queryBridgeEnvelopes,
+  readLiveBridgeEndpoint,
+  StreamBridge,
+  StreamBridgeOptions
+} from '../bridge/stream-bridge.js';
+import {
+  AnnounceReleaseInput,
+  AnnounceReleaseResult,
+  BridgeEnvelope,
+  BridgeStatus,
+  BridgeTopic,
+  PropagatedReleaseInfo,
+  ReleaseCheckOptions,
+  ReleaseCheckResult,
+  UpdateApplyOptions,
+  UpdateApplyResult
+} from '../bridge/types.js';
 import {
   ArbitrationProposal,
   ArbitrationResult,
@@ -87,6 +119,7 @@ export class NumberOneAgent {
   public readonly partyMode: PartyModeOrchestrator;
   public readonly evolution: KnowledgeEvolutionEngine;
   public readonly daemon: WatcherDaemonManager;
+  public readonly bridgeDaemon: BridgeDaemonManager;
 
   private readonly hasCustomAdapters: boolean;
 
@@ -102,6 +135,7 @@ export class NumberOneAgent {
     this.partyMode = new PartyModeOrchestrator(this.store, this.replayEngine, this.roster);
     this.evolution = new KnowledgeEvolutionEngine(this.store, this.replayEngine, this.roster);
     this.daemon = new WatcherDaemonManager(this.store);
+    this.bridgeDaemon = new BridgeDaemonManager(this.store);
   }
 
   /**
@@ -568,5 +602,84 @@ export class NumberOneAgent {
     }
 
     return res;
+  }
+
+  public createBridge(options?: StreamBridgeOptions): StreamBridge {
+    return new StreamBridge(this.store, this.replayEngine, options);
+  }
+
+  public createBridgeClient(options: BridgeClientOptions): BridgeClient {
+    return new BridgeClient(this.store, this.replayEngine, options);
+  }
+
+  public getBridgeStatus(): BridgeStatus {
+    const initialized = this.store.isInitialized();
+    const state = initialized ? this.getState() : null;
+    const headSeq = initialized ? this.store.getHead().lastSeq : 0;
+    const liveEndpoint = initialized ? readLiveBridgeEndpoint(this.store) : null;
+    const daemonStatus = initialized ? this.bridgeDaemon.getStatus() : null;
+    const connectedHarnesses = initialized ? listLiveHarnessPresences(this.store) : [];
+    const currentVersion = getInstalledNumberOneVersion();
+    const packageName = getInstalledPackageName();
+
+    const latestRelease: PropagatedReleaseInfo | null = state?.latestRelease
+      ? {
+          ...state.latestRelease,
+          currentVersion,
+          updateAvailable: isNewerVersion(state.latestRelease.version, currentVersion, {
+            includePrereleases: state.latestRelease.isPrerelease
+          })
+        }
+      : null;
+
+    const lessonCount = state ? Object.keys(state.lessons).length : 0;
+    const releaseCount = state ? Object.keys(state.releases ?? {}).length : 0;
+    const directiveCount = state ? Object.keys(state.directives).length : 0;
+
+    return {
+      running: Boolean(liveEndpoint || daemonStatus?.running),
+      bridgeId: liveEndpoint?.bridgeId ?? null,
+      pid: liveEndpoint?.pid ?? daemonStatus?.pid ?? null,
+      startedAt: liveEndpoint?.startedAt ?? daemonStatus?.startedAt ?? null,
+      workspaceRoot: this.workspaceRoot,
+      currentVersion,
+      packageName,
+      lastPropagatedSeq: headSeq,
+      streamHeadSeq: headSeq,
+      totalMessagesPropagated: lessonCount + releaseCount + directiveCount,
+      lessonsPropagated: lessonCount,
+      updatesPropagated: releaseCount,
+      directivesPropagated: directiveCount,
+      connectedHarnesses,
+      socketPath: liveEndpoint?.socketPath ?? null,
+      httpUrl: liveEndpoint?.httpUrl ?? null,
+      liveFeedPaths: getBridgeLiveFeedPaths(this.store),
+      latestRelease,
+      releaseWatch: null
+    };
+  }
+
+  public getBridgeFeed(options?: {
+    sinceSeq?: number;
+    topics?: BridgeTopic[];
+    tags?: string[];
+    pathPrefixes?: string[];
+    harness?: string;
+    excludeSelfHarness?: boolean;
+    limit?: number;
+  }): BridgeEnvelope[] {
+    return queryBridgeEnvelopes(this.store, this.replayEngine, options);
+  }
+
+  public async checkForUpdates(options?: ReleaseCheckOptions): Promise<ReleaseCheckResult> {
+    return checkForNumberOneUpdates(this.store, this.replayEngine, options);
+  }
+
+  public announceRelease(input: AnnounceReleaseInput): AnnounceReleaseResult {
+    return announceNumberOneRelease(this.store, this.replayEngine, input);
+  }
+
+  public async applyUpdate(options?: UpdateApplyOptions): Promise<UpdateApplyResult> {
+    return applyNumberOneUpdate(this.store, this.replayEngine, options);
   }
 }

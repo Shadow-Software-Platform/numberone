@@ -1,6 +1,6 @@
 {
   "name": "@shadow-software-platform/numberone",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Harness-agnostic, event-sourced authoritative workspace curator and System of Record (SoR) with BMAD Party Mode bridge crew and KPI-proven continuous self-evolution.",
   "type": "module",
   "main": "dist/index.js",

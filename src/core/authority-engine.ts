@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { getInstalledNumberOneVersion, isNewerVersion } from '../bridge/semver.js';
 import { LessonEngine, LessonMatch } from './lesson-engine.js';
 import { StreamStore } from './stream-store.js';
 import {
@@ -508,6 +509,24 @@ export class AuthorityEngine {
       `- Officer KPIs: Engineering=${state.officers.engineering.currentKpiScore ?? 'unmeasured'} | Security=${state.officers.security.currentKpiScore ?? 'unmeasured'} | Bridge=${state.officers.bridge.currentKpiScore ?? 'unmeasured'}`,
       ''
     ];
+
+    const installedVersion = getInstalledNumberOneVersion();
+    if (
+      state.latestRelease &&
+      isNewerVersion(state.latestRelease.version, installedVersion, {
+        includePrereleases: state.latestRelease.isPrerelease
+      })
+    ) {
+      lines.push(`## Number One Update Available`);
+      lines.push(
+        `- **Release \`v${state.latestRelease.version}\`** (installed: \`v${installedVersion}\`, channel: \`${state.latestRelease.npmTag}\`)`
+      );
+      lines.push(`  - Upgrade: \`${state.latestRelease.installCommand}\``);
+      if (state.latestRelease.releaseUrl) {
+        lines.push(`  - Release Notes: ${state.latestRelease.releaseUrl}`);
+      }
+      lines.push('');
+    }
 
     if (activeDirectives.length > 0) {
       lines.push(`## Active Directives (${activeDirectives.length})`);

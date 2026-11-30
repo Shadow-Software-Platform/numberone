@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BRIDGE_TOPICS, BridgeEnvelope, BridgeTopic } from './bridge/types.js';
 import { EVENT_TYPES, EventType, OfficerRole } from './core/types.js';
 import { KnowledgeUpdateProposal } from './crew/types.js';
 import { NumberOneMcpServer } from './harness/mcp-server.js';
@@ -42,7 +43,18 @@ const BOOLEAN_FLAGS = new Set([
   'version',
   'force',
   'overwrite',
-  'record'
+  'record',
+  'no-record',
+  'no-bridge',
+  'watch-releases',
+  'no-release-watch',
+  'no-live-feed',
+  'allow-remote-bind',
+  'allow-private-hosts',
+  'direct',
+  'once',
+  'exclude-self',
+  'include-prereleases'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
@@ -62,6 +74,8 @@ const VALID_ISSUE_KINDS = new Set<string>([
 ]);
 const VALID_PARTY_MODES = new Set<string>(['roundtable', 'specialist', 'auto-triage']);
 const VALID_OFFICERS = new Set<string>(['engineering', 'security', 'bridge']);
+const VALID_BRIDGE_TOPICS = new Set<string>(BRIDGE_TOPICS);
+const VALID_RELEASE_CHANNELS = new Set<string>(['latest', 'next', 'beta', 'rc']);
 
 class CliInputError extends Error {
   constructor(message: string) {
@@ -80,7 +94,7 @@ function getPackageVersion(): string {
   } catch {
     // ignore
   }
-  return '1.1.0';
+  return '1.2.0';
 }
 
 function assertSafeFlagKey(key: string): void {
@@ -129,7 +143,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
         const k = tok.slice(2, eqIdx);
         assertSafeFlagKey(k);
         const v = tok.slice(eqIdx + 1);
-        if (BOOLEAN_FLAGS.has(k)) {
+        const isBoolFlag = BOOLEAN_FLAGS.has(k) && !(k === 'version' && command === 'bridge');
+        if (isBoolFlag) {
           flags[k] = v !== 'false' && v !== '0';
         } else {
           pushFlag(flags, k, v);
@@ -137,7 +152,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       } else {
         const k = tok.slice(2);
         assertSafeFlagKey(k);
-        if (BOOLEAN_FLAGS.has(k)) {
+        const isBoolFlag = BOOLEAN_FLAGS.has(k) && !(k === 'version' && command === 'bridge');
+        if (isBoolFlag) {
           flags[k] = true;
         } else {
           const next = mainArgs[i + 1];
@@ -252,11 +268,11 @@ function printOutput(data: unknown, asJson: boolean): void {
 }
 
 function printError(message: string, asJson: boolean): void {
-  const safe = redactSecrets(message);
+  const safe = redactSecrets(message).replace(/[\r\n\u2028\u2029]/g, ' ');
   if (asJson) {
     process.stderr.write(JSON.stringify({ error: safe }) + '\n');
   } else {
-    console.error(safe);
+    process.stderr.write(safe + '\n');
   }
 }
 
@@ -313,11 +329,25 @@ BRIDGE CREW (BMAD PARTY MODE) & CONTINUOUS EVOLUTION:
   evolve revert <role> <practiceId> [--reason "..."]
                          Revert an evolved officer practice
 
+REAL-TIME BRIDGE & NUMBER ONE UPDATES:
+  bridge start [--foreground] [--http-port N] [--release-feed URL] [--no-release-watch]
+                         Start real-time Bridge propagating lessons & Number One releases to all harnesses
+  bridge stop            Stop detached background Bridge daemon
+  bridge status          Show live Bridge endpoints, connected harnesses, and available updates
+  bridge subscribe [--topics lessons,updates] [--since-seq N] [--once]
+                         Stream newly produced lessons & Number One updates in real time
+  bridge check-updates [--channel latest|next|beta|rc] [--feed URL]
+                         Check upstream registries/feeds and propagate newly released Number One versions
+  bridge announce-update --version <semver> [--notes "..."] [--tag latest]
+                         Publish a Number One release update immediately to all connected harnesses
+  bridge apply-update [--version <semver>] [--dry-run]
+                         Safely apply a Number One release update (--ignore-scripts) and record release.applied
+
 DISTRIBUTED PERSISTENCE & HARNESS INTEGRATION:
   sync [push|pull|both]  Sync distributed stream with GitHub Issues/Projects v2 & Jira Scrum
   shims                  Install/refresh AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json
   shell-hook [bash|zsh]  Print shell hook for capturing terminal crashes automatically
-  mcp                    Start JSON-RPC 2.0 MCP Server on stdio for any AI harness
+  mcp                    Start JSON-RPC 2.0 MCP Server on stdio (with real-time Bridge push)
 
 GLOBAL OPTIONS:
   --workspace <path>     Target workspace directory (defaults to current working directory)
@@ -352,7 +382,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
   const { command, positionals, flags, passthrough } = parsed;
   const asJson = flagBool(flags, 'json');
 
-  if (flagBool(flags, 'version') || command === 'version') {
+  if ((flagBool(flags, 'version') && command !== 'bridge') || command === 'version') {
     const version = getPackageVersion();
     printOutput(asJson ? { name: 'numberone', version } : version, asJson);
     return 0;
@@ -396,10 +426,21 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const state = agent.getState();
       const head = agent.store.getHead();
       const daemonStatus = agent.daemon.getStatus();
+      const bridgeStatus = agent.getBridgeStatus();
       const summary = {
         workspaceRoot: workspace,
         head,
         daemon: daemonStatus,
+        bridge: {
+          running: bridgeStatus.running,
+          pid: bridgeStatus.pid,
+          connectedHarnessesCount: bridgeStatus.connectedHarnesses.length,
+          socketPath: bridgeStatus.socketPath,
+          httpUrl: bridgeStatus.httpUrl,
+          currentVersion: bridgeStatus.currentVersion,
+          latestReleaseVersion: bridgeStatus.latestRelease?.version ?? null,
+          updateAvailable: Boolean(bridgeStatus.latestRelease?.updateAvailable)
+        },
         harnessesSeen: state.harnessesSeen,
         counts: {
           filesTracked: Object.keys(state.files).length,
@@ -408,7 +449,8 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           activeDirectives: Object.values(state.directives).filter((d) => d.active).length,
           openIssues: Object.values(state.issues).filter((i) => i.status !== 'resolved').length,
           unresolvedCrashes: state.crashes.filter((c) => !c.resolvedByEventId).length,
-          partySessions: Object.keys(state.partySessions).length
+          partySessions: Object.keys(state.partySessions).length,
+          releasesTracked: Object.keys(state.releases ?? {}).length
         },
         officerKpis: {
           engineering: state.officers.engineering.currentKpiScore,
@@ -435,6 +477,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const inGitRepo = isGitRepository(workspace);
       const localIntegrity = initialized ? agent.store.verifyIntegrity() : null;
       const daemon = initialized ? agent.daemon.getStatus() : null;
+      const bridge = initialized ? agent.getBridgeStatus() : null;
       const config = initialized ? agent.store.readConfig() : null;
       const backends = {
         directory: Boolean(config?.persistence.directory?.enabled),
@@ -473,6 +516,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         isGitRepository: inGitRepo,
         streamIntegrity: localIntegrity,
         daemon,
+        bridge,
         backends,
         healthy
       };
@@ -504,18 +548,53 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           console.log(`Reconciled ${offline.length} offline file change(s).`);
         }
         watcher.start();
-        if (!asJson) console.log(`Number One watching ${workspace}... (Ctrl+C to stop)`);
+
+        // Start embedded real-time Bridge unless --no-bridge or another live Bridge already owns this stream
+        let bridge: ReturnType<NumberOneAgent['createBridge']> | null = null;
+        const cfgBridgeEnabled = agent.store.readConfig()?.bridge?.enabled !== false;
+        if (!flagBool(flags, 'no-bridge') && cfgBridgeEnabled && !agent.getBridgeStatus().running) {
+          const watchReleases =
+            flagBool(flags, 'watch-releases') && process.env.N1_OFFLINE !== '1';
+          const candidate = agent.createBridge({
+            persistent: true,
+            enableSocket: true,
+            syncLiveFeed: !flagBool(flags, 'no-live-feed'),
+            releaseWatch: {
+              enabled: watchReleases
+            }
+          });
+          try {
+            await candidate.start();
+            bridge = candidate;
+          } catch {
+            // Non-fatal: continue filesystem watching even if another bridge started concurrently
+            await candidate.stop().catch(() => {});
+          }
+        }
+
+        if (!asJson) {
+          console.log(
+            `Number One watching ${workspace}${bridge ? ' (with real-time Bridge active)' : ''}... (Ctrl+C to stop)`
+          );
+        }
 
         await new Promise<void>((resolve) => {
           const keepAlive = setInterval(() => {
             // Keeps event loop alive even if all subdir watchers temporarily close
           }, 60_000);
+          let shuttingDown = false;
           const shutdown = () => {
+            if (shuttingDown) return;
+            shuttingDown = true;
             clearInterval(keepAlive);
             process.removeListener('SIGINT', shutdown);
             process.removeListener('SIGTERM', shutdown);
             watcher.stop(true);
-            resolve();
+            if (bridge) {
+              void bridge.stop().finally(() => resolve());
+            } else {
+              resolve();
+            }
           };
           process.on('SIGINT', shutdown);
           process.on('SIGTERM', shutdown);
@@ -1108,6 +1187,371 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const res = installHarnessShims(workspace, name);
       printOutput(res, asJson);
       return 0;
+    }
+
+    case 'bridge': {
+      const sub = positionals[0] ?? 'status';
+      const formatEnvelopeLine = (env: BridgeEnvelope): string => {
+        if (env.topic === 'lessons' && env.lesson) {
+          return `[#${env.seq} LESSON/${env.lessonAction ?? 'captured'}] ${env.lesson.title} (${env.lesson.severity}${env.lesson.verified ? ', verified' : ''}) — Prevention: ${env.lesson.preventionRule}`;
+        }
+        if (env.topic === 'updates' && env.release) {
+          return `[#${env.seq} UPDATE/${env.releaseAction ?? 'available'}] Number One v${env.release.version} (installed: v${env.release.currentVersion}) — Upgrade: ${env.release.installCommand}`;
+        }
+        if (env.topic === 'directives' && env.directive) {
+          return `[#${env.seq} DIRECTIVE/${env.directiveAction ?? 'issued'}] ${env.directive.title}: ${env.directive.directive}`;
+        }
+        return `[#${env.seq} ${env.eventType}] ${env.summary}`;
+      };
+
+      if (sub === 'stop') {
+        const res = agent.bridgeDaemon.stop();
+        printOutput(res, asJson);
+        return 0;
+      }
+
+      if (sub === 'status') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const status = agent.getBridgeStatus();
+        if (asJson) {
+          printOutput(status, true);
+        } else {
+          console.log(`Number One Real-Time Bridge (${workspace})`);
+          console.log(`  Running: ${status.running ? `yes (PID ${status.pid ?? 'in-process'})` : 'no (zero-daemon direct/MCP mode available)'}`);
+          console.log(`  Stream Head: seq #${status.streamHeadSeq}`);
+          console.log(`  Installed Version: v${status.currentVersion} (${status.packageName})`);
+          console.log(
+            `  Latest Known Release: ${status.latestRelease ? `v${status.latestRelease.version} (${status.latestRelease.updateAvailable ? 'UPDATE AVAILABLE' : 'up to date'})` : 'none'}`
+          );
+          if (status.latestRelease?.updateAvailable) {
+            console.log(`  Upgrade Command: ${status.latestRelease.installCommand}`);
+          }
+          console.log(`  Connected Harnesses: ${status.connectedHarnesses.length}`);
+          for (const h of status.connectedHarnesses) {
+            console.log(
+              `    - ${h.harness} [${h.transport}] (${h.clientId}, seq #${h.lastDeliveredSeq}, topics: ${h.topics.join(',')})`
+            );
+          }
+          if (status.socketPath) console.log(`  IPC Socket: ${status.socketPath}`);
+          if (status.httpUrl) console.log(`  HTTP SSE URL: ${status.httpUrl}/events`);
+          console.log(`  Live Feed: ${status.liveFeedPaths.feedMarkdown}`);
+        }
+        return 0;
+      }
+
+      if (sub === 'start') {
+        if (!agent.store.isInitialized()) agent.attach({ installShims: false });
+        const httpPortRaw = flagStr(flags, 'http-port');
+        const httpPort =
+          httpPortRaw !== undefined ? parseNonNegativeIntFlag(httpPortRaw, 'http-port', 0) : undefined;
+        const httpHost = flagStr(flags, 'http-host');
+        const allowRemoteBind = flagBool(flags, 'allow-remote-bind');
+        const pollMs = parsePositiveIntFlag(flagStr(flags, 'poll-ms'), 'poll-ms');
+        const releasePollMs = parsePositiveIntFlag(
+          flagStr(flags, 'release-poll-ms'),
+          'release-poll-ms'
+        );
+        const releaseFeedUrl = flagStr(flags, 'release-feed');
+        const channelRaw = flagStr(flags, 'channel');
+        const channel = channelRaw
+          ? assertEnumFlag<'latest' | 'next' | 'beta' | 'rc'>(
+              channelRaw,
+              VALID_RELEASE_CHANNELS,
+              'channel',
+              'latest'
+            )
+          : undefined;
+        const noReleaseWatch = flagBool(flags, 'no-release-watch');
+        const noLiveFeed = flagBool(flags, 'no-live-feed');
+        const allowPrivateHosts =
+          flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1';
+
+        if (flagBool(flags, 'foreground')) {
+          const cfg = agent.store.readConfig();
+          const releaseWatchEnabled =
+            !noReleaseWatch &&
+            process.env.N1_OFFLINE !== '1' &&
+            cfg?.bridge?.releaseWatch?.enabled !== false;
+
+          const bridge = agent.createBridge({
+            persistent: true,
+            enableSocket: true,
+            socketPath: flagStr(flags, 'socket'),
+            http:
+              httpPort !== undefined
+                ? {
+                    enabled: true,
+                    host: httpHost ?? '127.0.0.1',
+                    port: httpPort,
+                    allowRemoteBind
+                  }
+                : undefined,
+            pollIntervalMs: pollMs,
+            syncLiveFeed: !noLiveFeed,
+            releaseWatch: {
+              enabled: releaseWatchEnabled,
+              pollIntervalMs: releasePollMs,
+              customFeedUrl: releaseFeedUrl,
+              channel,
+              includePrereleases: flagBool(flags, 'include-prereleases') || undefined,
+              allowPrivateHosts
+            }
+          });
+
+          const status = await bridge.start();
+          if (asJson) {
+            process.stdout.write(JSON.stringify({ event: 'bridge.started', status }) + '\n');
+          } else {
+            console.log(`Number One Bridge running for ${workspace} (Ctrl+C to stop)`);
+            if (status.socketPath) console.log(`  IPC Socket: ${status.socketPath}`);
+            if (status.httpUrl) console.log(`  HTTP SSE:   ${status.httpUrl}/events`);
+            console.log(
+              `  Release Watch: ${releaseWatchEnabled ? `enabled (channel: ${channel ?? 'latest'})` : 'disabled'}`
+            );
+          }
+
+          bridge.subscribe(
+            { harness: 'bridge-console', topics: ['lessons', 'updates', 'directives'] },
+            (env) => {
+              if (asJson) {
+                process.stdout.write(JSON.stringify(env) + '\n');
+              } else {
+                console.log(formatEnvelopeLine(env));
+              }
+            }
+          );
+
+          await new Promise<void>((resolve) => {
+            const keepAlive = setInterval(() => {
+              // Keep event loop alive until SIGINT/SIGTERM
+            }, 60_000);
+            let stopping = false;
+            const shutdown = () => {
+              if (stopping) return;
+              stopping = true;
+              clearInterval(keepAlive);
+              process.removeListener('SIGINT', shutdown);
+              process.removeListener('SIGTERM', shutdown);
+              void bridge.stop().finally(() => resolve());
+            };
+            process.on('SIGINT', shutdown);
+            process.on('SIGTERM', shutdown);
+          });
+          return 0;
+        }
+
+        const thisFile = fileURLToPath(import.meta.url);
+        const daemonStatus = agent.bridgeDaemon.startDetached(thisFile, {
+          httpPort,
+          httpHost,
+          allowRemoteBind,
+          pollIntervalMs: pollMs,
+          releasePollIntervalMs: releasePollMs,
+          releaseFeedUrl,
+          channel,
+          noReleaseWatch,
+          noLiveFeed
+        });
+        printOutput(daemonStatus, asJson);
+        return 0;
+      }
+
+      if (sub === 'subscribe') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const rawTopics = flagList(flags, 'topics');
+        for (const t of rawTopics) {
+          if (!VALID_BRIDGE_TOPICS.has(t)) {
+            throw new CliInputError(
+              `Invalid topic "${t}" in --topics. Allowed: ${BRIDGE_TOPICS.join(', ')}`
+            );
+          }
+        }
+        const topics =
+          rawTopics.length > 0 ? (rawTopics as BridgeTopic[]) : (['lessons', 'updates'] as BridgeTopic[]);
+        const sinceSeqRaw = flagStr(flags, 'since-seq');
+        const sinceSeq =
+          sinceSeqRaw !== undefined ? parseNonNegativeIntFlag(sinceSeqRaw, 'since-seq', 0) : undefined;
+        const harness = flagStr(flags, 'harness') ?? 'cli-subscriber';
+        const tags = flagList(flags, 'tags');
+        const pathPrefixes = flagList(flags, 'paths');
+        const excludeSelfHarness = flagBool(flags, 'exclude-self');
+
+        if (flagBool(flags, 'once')) {
+          const envelopes = agent.getBridgeFeed({
+            sinceSeq: sinceSeq ?? 0,
+            topics,
+            tags,
+            pathPrefixes,
+            harness,
+            excludeSelfHarness
+          });
+          if (asJson) {
+            printOutput(
+              {
+                streamHeadSeq: agent.store.getHead().lastSeq,
+                count: envelopes.length,
+                envelopes
+              },
+              true
+            );
+          } else if (envelopes.length === 0) {
+            console.log('No propagated lessons or updates found after the requested sequence.');
+          } else {
+            for (const env of envelopes) {
+              console.log(formatEnvelopeLine(env));
+            }
+          }
+          return 0;
+        }
+
+        const socketPath = flagStr(flags, 'socket');
+        const httpUrl = flagStr(flags, 'url');
+        const mode = flagBool(flags, 'direct')
+          ? 'direct'
+          : httpUrl
+            ? 'sse'
+            : socketPath
+              ? 'socket'
+              : 'auto';
+
+        const client = agent.createBridgeClient({
+          harness,
+          mode,
+          topics,
+          sinceSeq,
+          tags,
+          pathPrefixes,
+          excludeSelfHarness,
+          socketPath,
+          httpUrl,
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+          persistent: true,
+          onWelcome: (info) => {
+            if (!asJson) {
+              console.log(
+                `Subscribed to Number One Bridge via ${info.mode} (clientId=${info.clientId}, head=#${info.streamHeadSeq}, topics=${topics.join(',')})...`
+              );
+            }
+          },
+          onEnvelope: (env) => {
+            if (asJson) {
+              process.stdout.write(JSON.stringify(env) + '\n');
+            } else {
+              console.log(formatEnvelopeLine(env));
+            }
+          },
+          onError: (err) => {
+            printError(err.message, asJson);
+          }
+        });
+
+        await client.connect();
+        await new Promise<void>((resolve) => {
+          const keepAlive = setInterval(() => {}, 60_000);
+          const shutdown = () => {
+            clearInterval(keepAlive);
+            process.removeListener('SIGINT', shutdown);
+            process.removeListener('SIGTERM', shutdown);
+            client.disconnect();
+            resolve();
+          };
+          process.on('SIGINT', shutdown);
+          process.on('SIGTERM', shutdown);
+        });
+        return 0;
+      }
+
+      if (sub === 'check-updates') {
+        const channelRaw = flagStr(flags, 'channel');
+        const channel = channelRaw
+          ? assertEnumFlag<'latest' | 'next' | 'beta' | 'rc'>(
+              channelRaw,
+              VALID_RELEASE_CHANNELS,
+              'channel',
+              'latest'
+            )
+          : undefined;
+        const result = await agent.checkForUpdates({
+          channel,
+          customFeedUrl: flagStr(flags, 'feed'),
+          customFeedFile: flagStr(flags, 'feed-file'),
+          npmRegistryUrl: flagStr(flags, 'npm-registry'),
+          githubApiBaseUrl: flagStr(flags, 'github-api'),
+          includePrereleases: flagBool(flags, 'include-prereleases') || undefined,
+          recordEvent: !flagBool(flags, 'no-record'),
+          forceRecord: flagBool(flags, 'force'),
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+          harness: flagStr(flags, 'harness') ?? 'cli'
+        });
+        if (asJson) {
+          printOutput(result, true);
+        } else if (result.updateAvailable && result.release) {
+          console.log(
+            `Update available: Number One v${result.release.version} (installed: v${result.currentVersion})`
+          );
+          console.log(`  Upgrade: ${result.release.installCommand}`);
+          if (result.release.releaseUrl) console.log(`  Notes:   ${result.release.releaseUrl}`);
+          if (result.recordedEvent) {
+            console.log(`  Propagated via stream event #${result.recordedEvent.seq} (${result.recordedEvent.id})`);
+          }
+        } else {
+          console.log(
+            `Number One v${result.currentVersion} is up to date${result.latestVersion ? ` (latest: v${result.latestVersion})` : ''}.`
+          );
+          if (result.errors.length > 0) {
+            for (const e of result.errors) console.error(`  Warning: ${e}`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'announce-update') {
+        const version = flagStr(flags, 'version') ?? positionals[1];
+        if (!version) {
+          printError(
+            'Usage: n1 bridge announce-update --version <semver> [--notes "..."] [--tag latest] [--url "..."] [--sha256 "..."] [--force]',
+            asJson
+          );
+          return 1;
+        }
+        const result = agent.announceRelease({
+          version,
+          packageName: flagStr(flags, 'package'),
+          releaseTag: flagStr(flags, 'release-tag'),
+          npmTag: flagStr(flags, 'tag'),
+          isPrerelease: flagBool(flags, 'include-prereleases') || undefined,
+          releaseUrl: flagStr(flags, 'url'),
+          tarballUrl: flagStr(flags, 'tarball'),
+          checksumSha256: flagStr(flags, 'sha256'),
+          releaseNotes: flagStr(flags, 'notes'),
+          harness: flagStr(flags, 'harness') ?? 'cli',
+          force: flagBool(flags, 'force')
+        });
+        printOutput(result, asJson);
+        return 0;
+      }
+
+      if (sub === 'apply-update') {
+        const result = await agent.applyUpdate({
+          version: flagStr(flags, 'version') ?? positionals[1],
+          packageName: flagStr(flags, 'package'),
+          registryUrl: flagStr(flags, 'registry'),
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+          dryRun: flagBool(flags, 'dry-run'),
+          harness: flagStr(flags, 'harness') ?? 'cli'
+        });
+        printOutput(result, asJson);
+        return result.applied || result.dryRun ? 0 : 1;
+      }
+
+      printError(
+        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update> [options]',
+        asJson
+      );
+      return 1;
     }
 
     case 'mcp': {

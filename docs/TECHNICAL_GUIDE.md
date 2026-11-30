@@ -17,7 +17,7 @@
 | **[Kids & School Projects Guide (`docs/KIDS_AND_SCHOOL_PROJECTS.md`)](./KIDS_AND_SCHOOL_PROJECTS.md)** | Step-by-step terminal and JavaScript library examples for science fairs, coding clubs, robotics logs, and group projects |
 | **[All-Harness & Generic Installation (`docs/INSTALLATION.md`)](./INSTALLATION.md)** | Copy-paste setup for **24 AI coding harnesses** (Claude Code, Codex CLI, Cursor, Windsurf, Antigravity, Gemini CLI, Copilot, Cline, Roo Code, Continue, Zed, Aider, OpenCode, Goose, Devin, Amazon Q, Amp, Junie, Trae, PearAI/Void, Kilo Code, Neovim, Emacs, Kimi Work) + **Generic Harness-Agnostic** setup |
 | **[On-Premises & Air-Gapped Guide (`docs/ONPREM.md`)](./ONPREM.md)** | Offline tarball bundles, Artifactory/Nexus/Verdaccio, hardened Docker & rootless Podman (`--read-only --cap-drop=ALL`), `systemd`, Kubernetes `StatefulSet`/sidecars, GitHub Enterprise Server, Jira Data Center, vLLM/Ollama & corporate PKI |
-| **[Complete Code & API Reference (`docs/CODE_REFERENCE.md`)](./CODE_REFERENCE.md)** | Every module, class, method, interface, CLI subcommand/flag, MCP tool/resource, and all 47 `EventType` schemas across `src/` |
+| **[Complete Code & API Reference (`docs/CODE_REFERENCE.md`)](./CODE_REFERENCE.md)** | Every module, class, method, interface, CLI subcommand/flag, MCP tool/resource, and all 49 `EventType` schemas across `src/` |
 | **[Exhaustive Technical Glossary (`docs/GLOSSARY.md`)](./GLOSSARY.md)** | Complete A–Z glossary defining every technical word, cryptographic primitive, POSIX flag, CWE/standard, Scrum concept, Archify term, and Number One primitive |
 | **[Archify Visual Suite Guide (`docs/ARCHIFY_GUIDE.md`)](./ARCHIFY_GUIDE.md)** | Guide to all 10 native Archify diagram types + Explainer, Story Walkthrough, Choreography Stage, Architecture Compare, Code Analysis & PR Pack |
 | **[Operations & Recovery Runbook (`docs/ARCHITECTURE.md`)](./ARCHITECTURE.md)** | Concise architecture summary and operator recovery commands |
@@ -121,7 +121,7 @@ When `n1 attach .` runs, `StreamStore.init()` initializes a confined `.numberone
   <img alt="Number One Physical Stream and Projection ERD" src="./assets/archify/sor-data-model-erd-light.svg" width="100%">
 </picture>
 
-Every workspace occurrence is recorded as one of **47 typed `StreamEvent`s** (`src/core/types.ts`). When `StreamStore.append(input)` executes:
+Every workspace occurrence is recorded as one of **49 typed `StreamEvent`s** (`src/core/types.ts`). When `StreamStore.append(input)` executes:
 1. **Monotonic ULID Assignment (`generateUlid`)**: Generates a 26-character Crockford Base32 ULID combining a 48-bit millisecond timestamp with 80 bits of `crypto.randomBytes` entropy. Within the same millisecond, the 80-bit random payload increments monotonically so lexicographical sort order always matches causal arrival order.
 2. **Tip Cross-Verification (`getHead`)**: Reads `stream/head.json` and cross-checks it against the physical tail event in `stream/events/`. If a prior process crashed after writing the next chained event file but before renaming `head.json`, `getHead()` self-heals `head.json` after verifying the tail event's `seq === lastSeq + 1`, `prevHash`, and `hash`. If the tail event is corrupted JSON, truncated, or fails SHA-256 verification, `StreamStore` **fails closed** with `Stream integrity violation` rather than building on tampered history.
 3. **Canonical SHA-256 Hash Chaining (`computeEventHash`)**:
@@ -151,7 +151,7 @@ Before any `StreamEvent` or text `BlobRef` touches disk, `redactSecrets` and `re
 ### 3.4 Deterministic Event Replay, Snapshot Digests & Time-Travel (`ReplayEngine`)
 
 `ReplayEngine` (`src/core/replay-engine.ts`) implements pure functional event sourcing:
-- **Pure Reducer (`applyEventToProjection`)**: Takes `(state: WorkspaceProjection, event: StreamEvent)` and deterministically folds all 47 event types without reading wall-clock time, randomness, or live disk state.
+- **Pure Reducer (`applyEventToProjection`)**: Takes `(state: WorkspaceProjection, event: StreamEvent)` and deterministically folds all 49 event types without reading wall-clock time, randomness, or live disk state.
 - **Tamper-Evident Projection Cache (`computeProjectionDigest`)**: Cached `.numberone/projections/state.json` embeds `projectionVersion: 3` and `snapshotDigest` (canonical SHA-256 of the entire projection minus `rebuiltAt`). `getCurrentState()` returns the cached projection in `O(1)` **only** when `lastSeq` and `lastEventHash` match `StreamStore.getHead()` *and* recomputing `computeProjectionDigest` matches `snapshotDigest`. Any drift triggers a clean full replay from `seq #1`.
 - **Forensic Time-Travel**: Run `n1 replay --until-seq 25` or `n1 replay --until-time 2026-11-23T09:05:00Z` to inspect the exact state of files, open issues, active directives, and officer KPIs at any moment in project history.
 
@@ -404,13 +404,13 @@ n1 ingest ./chat-export.jsonl      # Ingests offline transcripts from any extern
 - **100% Zero-Egress Core**: Runs completely offline (`--network=none`) with a single vendored dependency (`zod`) and shared Git-worktree/NFS Scrum boards (`DirectoryPersistenceAdapter`).
 - **Hardened Container Execution (Docker & Rootless Podman)**:
   ```bash
-  docker build -t numberone:1.0.0 .
+  docker build -t numberone:1.1.0 .
   docker run --rm --network=none --user "$(id -u):$(id -g)" \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
     --cap-drop=ALL --security-opt=no-new-privileges \
-    -v "$(pwd):/workspace" numberone:1.0.0 party --workspace /workspace --topic "Air-gap audit"
+    -v "$(pwd):/workspace" numberone:1.1.0 party --workspace /workspace --topic "Air-gap audit"
   ```
-- **Self-Hosted Enterprise Integrations**: Native support for **GitHub Enterprise Server** (`apiBaseUrl`), **Jira Data Center / Server**, **vLLM / Ollama / TGI** (`openai-compatible` `baseUrl`), **`systemd`** sandboxing units, **Kubernetes `StatefulSet` sidecars**, and internal root CAs (`NODE_EXTRA_CA_CERTS`).
+- **Self-Hosted Enterprise Integrations**: Native support for **GitHub Enterprise Server** (`apiBaseUrl`), **Jira Data Center / Server**, **vLLM / Ollama / TGI** (`openai-compatible` `baseUrl`), **`systemd`** sandboxing units, **Kubernetes `StatefulSet` sidecars**, internal root CAs (`NODE_EXTRA_CA_CERTS`), and host-side `N1_TRUSTED_API_HOSTS` / `N1_ALLOW_PRIVATE_HOSTS` security opt-ins.
 
 ---
 
@@ -430,6 +430,7 @@ n1 ingest ./chat-export.jsonl      # Ingests offline transcripts from any extern
 | **Replay & Audit** | `n1 replay [--until-seq N \| --until-time ISO]` | Deterministically rebuild `WorkspaceProjection` (or time-travel) |
 | | `n1 verify [--local-only]` | Verify SHA-256 hash chain, CAS blobs, snapshot digest & remote mirrors |
 | | `n1 documentary [--out F]` | Generate chronological chaptered Workspace Documentary markdown |
+| | `n1 whitepaper <init\|sync\|verify>` | Initialize, deterministically sync, and zero-drift verify Living Whitepaper evidence blocks & SHA-256 proof ledger |
 | **Memory & Authority** | `n1 brief [--paths p1,p2]` | Print authoritative System of Record brief |
 | | `n1 consult --intent "..."` | Query ranked lessons learned, dead-ends, crashes & directives |
 | | `n1 arbitrate --action "..."` | Evaluate proposed plan against `L1`–`L4` precedence (`0` ok, `2` blocked) |
@@ -438,7 +439,7 @@ n1 ingest ./chat-export.jsonl      # Ingests offline transcripts from any extern
 | | `n1 lesson` / `n1 decision` | Record durable `LessonRecord` or `DecisionRecord` (ADR) |
 | | `n1 directive` | Issue authoritative `advisory` / `mandatory` / `blocking` directive |
 | | `n1 issue open\|resolve` | Manage Scrum work items synced across `.numberone`, GitHub & Jira |
-| | `n1 record --type <T> --summary "..."` | Append any of the 47 typed atomic events directly to the stream |
+| | `n1 record --type <T> --summary "..."` | Append any of the 49 typed atomic events directly to the stream |
 | **Bridge Crew & Sync** | `n1 party --topic "..."` | Convene 3-round BMAD Party Mode roundtable (`0` consensus, `2` veto) |
 | | `n1 officer <role>` | Run single officer (`engineering` \| `security` \| `bridge`) assessment |
 | | `n1 evolve [--file\|audit\|revert]` | Submit KPI-proven practice update (`delta > 0`), audit drops, or revert |
@@ -447,8 +448,8 @@ n1 ingest ./chat-export.jsonl      # Ingests offline transcripts from any extern
 
 ### MCP Tools & Resources (`n1 mcp`)
 
-- **12 Tools**: `get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`.
-- **4 Resources**: `numberone://brief` (`text/markdown`), `numberone://state` (`application/json`), `numberone://documentary` (`text/markdown`), `numberone://lessons` (`application/json`).
+- **15 Tools**: `get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`, `init_whitepaper`, `sync_whitepaper`, `verify_whitepaper`.
+- **5 Resources**: `numberone://brief` (`text/markdown`), `numberone://state` (`application/json`), `numberone://documentary` (`text/markdown`), `numberone://lessons` (`application/json`), `numberone://whitepaper-status` (`application/json`).
 
 ---
 
@@ -459,16 +460,17 @@ Full signature-level documentation is maintained in [`docs/CODE_REFERENCE.md`](.
 ```text
 src/
 ├── index.ts                        # Public TypeScript ESM library exports
-├── cli.ts                          # 24-command POSIX CLI parser & runner (n1 / numberone)
+├── cli.ts                          # 28-command POSIX CLI parser & runner (n1 / numberone)
 ├── core/
-│   ├── types.ts                    # 47 EventTypes, Zod schemas, WorkspaceProjection & config types
+│   ├── types.ts                    # 49 EventTypes, Zod schemas, WorkspaceProjection & config types
 │   ├── ulid.ts                     # Monotonic 128-bit Crockford Base32 ULID generator
 │   ├── hash.ts                     # Canonical JSON serializer & SHA-256 primitives
 │   ├── stream-store.ts             # Append-only SHA-256 event store, CAS blobs & chain verifier
 │   ├── replay-engine.ts            # Pure deterministic fold engine & snapshotDigest cache guard
 │   ├── lesson-engine.ts            # Relevance scorer, dead-end matcher & crash-to-fix correlator
 │   ├── authority-engine.ts         # L1-L4 precedence gate & affirmative-clause arbitrator
-│   └── documentary.ts              # Chronological chaptered Workspace Documentary compiler
+│   ├── documentary.ts              # Chronological chaptered Workspace Documentary compiler
+│   └── whitepaper.ts               # Deterministic Living Whitepaper sync, claim checks & SHA-256 ledger
 ├── persistence/
 │   ├── types.ts                    # PersistenceAdapter, SyncLedger & integrity contracts
 │   ├── fabric.ts                   # Bidirectional push/pull coordinator & fallback manager
@@ -492,13 +494,13 @@ src/
 │   └── llm-provider.ts             # Optional OpenAI-compatible / Anthropic / Gemini / vLLM adapter
 ├── harness/
 │   ├── number-one.ts               # High-level NumberOneAgent orchestrator facade
-│   ├── mcp-server.ts               # Hardened stdio JSON-RPC 2.0 MCP server (12 tools, 4 resources)
+│   ├── mcp-server.ts               # Hardened stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources)
 │   └── shims.ts                    # Idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot & .mcp.json shims
 └── utils/
     ├── redactor.ts                 # Linear-time secret scrubber & child env sanitizer
     ├── safe-regex.ts               # ReDoS validator & O(N*M) linear-time glob matcher
-    ├── http.ts                     # SSRF IP guard, origin-scoped env vars & retry/jitter fetch
-    ├── lock.ts                     # Atomic linkSync/O_EXCL locks with /proc start-tick validation
+    ├── http.ts                     # IPv4/IPv6 SSRF guard, host-bound creds & retry/jitter fetch
+    ├── lock.ts                     # Atomic linkSync/O_EXCL locks with /proc zombie & start-tick validation
     ├── fs-helpers.ts               # Atomic temp+fsync+rename writes, realpath & O_NOFOLLOW confinement
     ├── diff.ts                     # Bounded line-level unified diff engine
     └── ignore.ts                   # .gitignore + .numberone path filter
@@ -518,7 +520,8 @@ Every single technical and domain term in Number One is defined in full inside *
 - **Fallback Blob (`n1://fallback/<sha256>`)**: Local `.numberone/` storage preserving large logs, snapshots, or rich fields that cannot fit in GitHub or Jira schemas.
 - **Hash Chain**: Tamper-evident sequence where every `StreamEvent` embeds `prevHash` of the preceding event and its own SHA-256 `hash`.
 - **`L1` / `L2` / `L3` / `L4` Precedence**: Authority tiers ranking `L1` Stream Invariants > `L2` Number One Directives > `L3` Officer Gates & Verified Lessons > `L4` Ephemeral AI Session Context.
-- **MCP (Model Context Protocol)**: Open `JSON-RPC 2.0` protocol over `stdio` connecting any modern AI IDE/CLI to Number One's 12 tools and 4 resources.
+- **Living Whitepaper (`n1 whitepaper`)**: Evidence-backed Markdown documentation whose fenced blocks (`receipt_table`, `key_value`, `template`, `audit_telemetry`) are deterministically rendered from executed JSON receipts & SoR state and verified against a SHA-256 proof ledger.
+- **MCP (Model Context Protocol)**: Open `JSON-RPC 2.0` protocol over `stdio` connecting any modern AI IDE/CLI to Number One's 15 tools and 5 resources.
 - **ReDoS (Regular Expression Denial of Service)**: Exponential regex backtracking vulnerability prevented in Number One by `validateRegexSafety` and linear-time `matchGlobLinear`.
 - **Snapshot Digest (`snapshotDigest`)**: Canonical SHA-256 checksum inside `projections/state.json` verifying cached state matches deterministic stream replay.
 - **SoR (System of Record)**: The single authoritative source of truth for workspace history, lessons learned, active directives, and release readiness.

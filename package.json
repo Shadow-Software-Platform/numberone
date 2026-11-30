@@ -1,6 +1,6 @@
 {
   "name": "@shadow-software-platform/numberone",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Harness-agnostic, event-sourced authoritative workspace curator and System of Record (SoR) with BMAD Party Mode bridge crew and KPI-proven continuous self-evolution.",
   "type": "module",
   "main": "dist/index.js",
@@ -14,6 +14,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "README.md",
     "CHANGELOG.md",
     "SECURITY.md",
@@ -46,7 +47,7 @@
     "verify:workflows": "node scripts/verify-workflows.mjs",
     "pr:triage": "node scripts/pr-automation.mjs sweep --dry-run --verify-remote-tags",
     "pr:merge": "node scripts/pr-automation.mjs sweep --apply --verify-remote-tags",
-    "clean": "rm -rf dist"
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
   },
   "keywords": [
     "ai-agent",
@@ -58,7 +59,9 @@
     "continuous-delivery",
     "devsecops",
     "infrastructure",
-    "harness-agnostic"
+    "harness-agnostic",
+    "whitepaper",
+    "living-documentation"
   ],
   "license": "AGPL-3.0-or-later",
   "engines": {

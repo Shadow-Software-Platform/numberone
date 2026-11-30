@@ -416,7 +416,7 @@
       name: 'Cursor',
       category: 'IDE',
       configFile: '.cursor/mcp.json + .cursor/rules/numberone.mdc',
-      summary: 'n1 attach creates always-applied .cursor/rules/numberone.mdc; add .cursor/mcp.json for all 12 MCP tools.',
+      summary: 'n1 attach creates always-applied .cursor/rules/numberone.mdc; add .cursor/mcp.json for all 15 MCP tools.',
       snippet: '{\n  "mcpServers": {\n    "numberone": {\n      "command": "n1",\n      "args": ["mcp", "--workspace", "${workspaceFolder}"]\n    }\n  }\n}'
     },
     {
@@ -561,7 +561,7 @@
       category: 'On-Premises',
       configFile: '/opt/numberone + SHA-256 Manifest',
       summary: 'Zero-network offline deployment bundling compiled dist/ and vendored zod across an air-gap diode.',
-      snippet: '# Verify SHA-256 digest & install into /opt/numberone\nsha256sum -c numberone-1.0.0-airgap-bundle.tar.gz.sha256\nsudo mkdir -p /opt/numberone\nsudo tar -xzf numberone-1.0.0-airgap-bundle.tar.gz -C /opt/numberone\nsudo ln -sf /opt/numberone/dist/cli.js /usr/local/bin/n1\nn1 --version'
+      snippet: '# Verify SHA-256 digest & install into /opt/numberone\nsha256sum -c numberone-1.1.0-airgap-bundle.tar.gz.sha256\nsudo mkdir -p /opt/numberone\nsudo tar -xzf numberone-1.1.0-airgap-bundle.tar.gz -C /opt/numberone\nsudo ln -sf /opt/numberone/dist/cli.js /usr/local/bin/n1\nn1 --version'
     },
     {
       id: 'onprem-docker',
@@ -569,7 +569,7 @@
       category: 'On-Premises',
       configFile: 'Dockerfile (--read-only --cap-drop=ALL --network=none)',
       summary: 'Runs under UID/GID mapping, read-only rootfs, zero Linux capabilities, tini PID 1, and zero network egress.',
-      snippet: 'docker run --rm --network=none \\\n  --user "$(id -u):$(id -g)" \\\n  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \\\n  --cap-drop=ALL --security-opt=no-new-privileges \\\n  -v "$(pwd):/workspace" \\\n  numberone:1.0.0 party --workspace /workspace --topic "Enclave readiness"'
+      snippet: 'docker run --rm --network=none \\\n  --user "$(id -u):$(id -g)" \\\n  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \\\n  --cap-drop=ALL --security-opt=no-new-privileges \\\n  -v "$(pwd):/workspace" \\\n  numberone:1.1.0 party --workspace /workspace --topic "Enclave readiness"'
     },
     {
       id: 'onprem-ghes-jira',
@@ -582,7 +582,7 @@
   ];
 
   // =========================================================================
-  // 5. CLI COMMANDS (ALL 24), MCP PROTOCOL (12 TOOLS / 4 RESOURCES) & MODULES
+  // 5. CLI COMMANDS (ALL 28), MCP PROTOCOL (15 TOOLS / 5 RESOURCES) & MODULES (39)
   // =========================================================================
   const CLI_COMMANDS = [
     { cat: 'Lifecycle & Sensors', cmd: 'n1 attach [path]', desc: 'Initialize .numberone/, chained Git hooks, universal shims, git backfill & baseline file snapshot.' },
@@ -596,6 +596,7 @@
     { cat: 'Replay & Audit', cmd: 'n1 replay [--until-seq N | --until-time ISO]', desc: 'Deterministically rebuild WorkspaceProjection from event #1 (or time-travel to an exact sequence/timestamp).' },
     { cat: 'Replay & Audit', cmd: 'n1 verify [--local-only]', desc: 'Verify SHA-256 hash chain, CAS fallback blobs, projection snapshotDigest, and remote GitHub/Jira mirrors (exit 0 valid, 2 invalid).' },
     { cat: 'Replay & Audit', cmd: 'n1 documentary [--out FILE]', desc: 'Generate chronological, chapter-structured Workspace Documentary Markdown.' },
+    { cat: 'Replay & Audit', cmd: 'n1 whitepaper <init | sync | verify>', desc: 'Initialize .numberone/whitepaper.json, deterministically sync living evidence blocks from JSON receipts & SoR state, and verify zero-drift SHA-256 proof ledger (exit 0 valid, 2 drift).' },
     { cat: 'Memory & Authority', cmd: 'n1 brief [--paths p1,p2]', desc: 'Print Number One authoritative System of Record brief (active directives, unresolved crashes, top lessons, dead ends).' },
     { cat: 'Memory & Authority', cmd: 'n1 consult --intent "..." [--paths ...]', desc: 'Query ranked lessons learned, dead-ends, unresolved crashes, and active directives.' },
     { cat: 'Memory & Authority', cmd: 'n1 arbitrate --action "..." [--dry-run]', desc: 'Evaluate proposed plan against L1-L4 precedence (exit 0 approve/override, exit 2 blocked).' },
@@ -605,50 +606,55 @@
     { cat: 'Memory & Authority', cmd: 'n1 decision --title "..." --decision "..."', desc: 'Record an Architecture or Process Decision Record (ADR) with rationale and rejected alternatives.' },
     { cat: 'Memory & Authority', cmd: 'n1 directive --title "..." --directive "..."', desc: 'Issue an authoritative advisory, mandatory, or blocking directive with optional --forbid / --require patterns.' },
     { cat: 'Memory & Authority', cmd: 'n1 issue [open | resolve]', desc: 'List, open, or resolve Scrum work items synced across .numberone, Directory, GitHub Projects v2, and Jira.' },
-    { cat: 'Memory & Authority', cmd: 'n1 record --type <EventType> --summary "..."', desc: 'Append any of the 47 typed atomic StreamEvents directly with validated JSON --payload.' },
+    { cat: 'Memory & Authority', cmd: 'n1 record --type <EventType> --summary "..."', desc: 'Append any of the 49 typed atomic StreamEvents directly with validated JSON --payload.' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 party --topic "..." [--officers ...]', desc: 'Convene 3-round BMAD Party Mode roundtable with challenge verification, decision matrix & remediation plan (exit 0 consensus, 2 veto).' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 officer <engineering|security|bridge>', desc: 'Run a single specialist officer assessment and record officer.kpi.measured.' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 evolve [--file F | audit ROLE | revert ROLE ID]', desc: 'Submit KPI-proven practice update (delta > 0), audit KPI regressions, or revert an evolved practice.' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 sync [push | pull | both]', desc: 'Synchronize distributed Scrum state bidirectionally with Directory, GitHub Issues/Projects v2, and Jira.' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 shims', desc: 'Install or refresh idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json harness shims.' },
-    { cat: 'Bridge Crew & Sync', cmd: 'n1 mcp', desc: 'Launch hardened stdio JSON-RPC 2.0 MCP server (12 tools, 4 resources, strict L4 privilege boundary).' }
+    { cat: 'Bridge Crew & Sync', cmd: 'n1 mcp', desc: 'Launch hardened stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources, strict L4 privilege boundary).' }
   ];
 
   const MCP_TOOLS = [
     { name: 'get_authoritative_brief', guard: 'Read-Only', desc: 'Returns the authoritative System of Record brief (active directives, unresolved crashes, verified lessons, and recent decisions).' },
     { name: 'consult_number_one', guard: 'Read-Only', desc: 'Scores and returns relevant LessonRecords, dead-end failedAttempts, active directives, and unresolved crashes for an intent or path.' },
-    { name: 'arbitrate_action', guard: 'L1-L4 Gate', desc: 'Evaluates a proposed action against L1-L4 precedence with affirmative-clause negation stripping and ReDoS-safe pattern matching.' },
+    { name: 'arbitrate_action', guard: 'L1-L4 Gate', desc: 'Evaluates a proposed action against L1-L4 precedence with affirmative-clause negation stripping, raw command matching, and ReDoS-safe pattern checks.' },
     { name: 'record_stream_event', guard: 'L4 Restricted', desc: 'Appends strictly non-privileged telemetry (chat.turn, chat.thinking, attempt.failed, issue.opened, issue.updated, decision.recorded).' },
-    { name: 'capture_lesson', guard: 'Memory Write', desc: 'Records a structured LessonRecord with root cause, resolution, preventionRule, and errorSignatures.' },
+    { name: 'capture_lesson', guard: 'L4 Memory Write', desc: 'Records a structured unverified LessonRecord attributed to ai-agent with root cause, resolution, preventionRule, and errorSignatures.' },
     { name: 'issue_directive', guard: 'L4 Advisory Cap', desc: 'Issues a scoped directive over MCP strictly capped at severity="advisory" (mandatory/blocking L2 requires operator CLI or Crew veto).' },
     { name: 'replay_workspace_state', guard: 'Read-Only', desc: 'Deterministically replays WorkspaceProjection up to current head or an optional untilSeq / untilTimestamp.' },
     { name: 'get_documentary', guard: 'Read-Only', desc: 'Compiles and returns the chronological chaptered Workspace Documentary narrative.' },
     { name: 'assemble_crew', guard: 'BMAD Party Mode', desc: 'Convenes Engineering, Security, and Bridge Officers for a 3-round evidence-backed audit, decision matrix, and ranked remediation plan.' },
-    { name: 'propose_officer_evolution', guard: 'No Shell Exec', desc: 'Evaluates a candidate practice via counterfactual virtual-file replay with allowBenchmarkExec unconditionally locked to false.' },
+    { name: 'propose_officer_evolution', guard: 'No Shell Exec', desc: 'Evaluates a candidate practice via counterfactual virtual-file replay with allowCommandExecution unconditionally locked to false.' },
     { name: 'sync_persistence', guard: 'Scrum Sync', desc: 'Runs bidirectional push/pull synchronization across configured Directory, GitHub Projects v2, and Jira adapters.' },
-    { name: 'verify_integrity', guard: 'Audit', desc: 'Verifies local SHA-256 hash chain, CAS fallback blobs, snapshotDigest, and optional remote mirror parity.' }
+    { name: 'verify_integrity', guard: 'Audit', desc: 'Verifies local SHA-256 hash chain, CAS fallback blobs, snapshotDigest, and optional remote mirror parity.' },
+    { name: 'init_whitepaper', guard: 'L4 No Overwrite', desc: 'Initializes .numberone/whitepaper.json by discovering workspace markdown whitepapers and JSON proof receipts (overwrite disabled over MCP).' },
+    { name: 'sync_whitepaper', guard: 'Evidence Sync', desc: 'Deterministically synchronizes living-whitepaper evidence blocks from executed JSON receipts & SoR state and reseals the SHA-256 ledger manifest.' },
+    { name: 'verify_whitepaper', guard: 'Zero-Drift Gate', desc: 'Verifies zero single-character drift across living whitepaper blocks, claim assertions, receipts, SoR telemetry, and SHA-256 ledger manifest.' }
   ];
 
   const MCP_RESOURCES = [
     { uri: 'numberone://brief', mime: 'text/markdown', desc: 'Authoritative System of Record Markdown brief for immediate AI session grounding.' },
     { uri: 'numberone://state', mime: 'application/json', desc: 'Full deterministic WorkspaceProjection JSON snapshot verified by snapshotDigest.' },
     { uri: 'numberone://documentary', mime: 'text/markdown', desc: 'Chronological, chaptered Workspace Documentary compiled from all atomic stream events.' },
-    { uri: 'numberone://lessons', mime: 'application/json', desc: 'Complete array of structured LessonRecords and prevention rules captured in the workspace.' }
+    { uri: 'numberone://lessons', mime: 'application/json', desc: 'Complete array of structured LessonRecords and prevention rules captured in the workspace.' },
+    { uri: 'numberone://whitepaper-status', mime: 'application/json', desc: 'Live zero-drift verification report for the workspace living whitepaper and sealed SHA-256 proof ledger.' }
   ];
 
   const CODE_MODULES = [
-    { group: 'core', path: 'src/core/types.ts', symbol: 'EVENT_TYPES, StreamEvent, WorkspaceProjection, NumberOneConfig', desc: '47 typed atomic event schemas, Zod runtime validators, projection entities, and configuration interfaces.' },
+    { group: 'core', path: 'src/core/types.ts', symbol: 'EVENT_TYPES, StreamEvent, WorkspaceProjection, NumberOneConfig', desc: '49 typed atomic event schemas, Zod runtime validators, projection entities, and configuration interfaces.' },
     { group: 'core', path: 'src/core/ulid.ts', symbol: 'generateUlid(now?)', desc: 'Monotonic 26-char Crockford Base32 ULID generator (48-bit ms timestamp + 80-bit CSPRNG entropy).' },
-    { group: 'core', path: 'src/core/hash.ts', symbol: 'canonicalJson, sha256Hex, hashObject, GENESIS_HASH', desc: 'Deterministic sorted-key JSON serialization (prototype-key safe) and SHA-256 hashing.' },
+    { group: 'core', path: 'src/core/hash.ts', symbol: 'canonicalJson, sha256Hex, hashObject, GENESIS_HASH', desc: 'Deterministic sorted-key JSON serialization (prototype-key & sparse-array safe) and SHA-256 hashing.' },
     { group: 'core', path: 'src/core/stream-store.ts', symbol: 'StreamStore', desc: 'Append-only SHA-256 event store (0o700/0o600), CAS blobs, advisory locking, fsync durability, and chain verifier.' },
     { group: 'core', path: 'src/core/replay-engine.ts', symbol: 'ReplayEngine, applyEventToProjection, computeProjectionDigest', desc: 'Pure functional fold reconstructing WorkspaceProjection with snapshotDigest cache verification and time-travel.' },
     { group: 'core', path: 'src/core/lesson-engine.ts', symbol: 'LessonEngine', desc: 'Multi-signal lesson relevance scorer, dead-end matcher, and automatic crash-to-fix lesson correlator.' },
-    { group: 'core', path: 'src/core/authority-engine.ts', symbol: 'AuthorityEngine, extractAffirmativeClauses', desc: 'Four-tier L1-L4 precedence arbitrator with affirmative-clause negation filtering and ReDoS-safe pattern checks.' },
+    { group: 'core', path: 'src/core/authority-engine.ts', symbol: 'AuthorityEngine, extractAffirmativeClauses', desc: 'Four-tier L1-L4 precedence arbitrator with affirmative-clause negation filtering, raw command checks, and ReDoS-safe patterns.' },
     { group: 'core', path: 'src/core/documentary.ts', symbol: 'buildWorkspaceDocumentary', desc: 'Compiles chronological session chapters into a human-readable engineering documentary.' },
-    { group: 'persistence', path: 'src/persistence/types.ts', symbol: 'PersistenceAdapter, SyncLedger, DistributedIntegrityReport', desc: 'Distributed persistence adapter, sync ledger, and cross-backend integrity contracts.' },
+    { group: 'core', path: 'src/core/whitepaper.ts', symbol: 'initWhitepaperConfig, syncLivingWhitepaper, verifyLivingWhitepaper', desc: 'Deterministic Living Whitepaper evidence sync, strict claim evaluation, and SHA-256 proof ledger sealing.' },
+    { group: 'persistence', path: 'src/persistence/types.ts', symbol: 'PersistenceAdapter, SyncLedger & DistributedIntegrityReport', desc: 'Distributed persistence adapter, sync ledger, and cross-backend integrity contracts.' },
     { group: 'persistence', path: 'src/persistence/fabric.ts', symbol: 'PersistenceFabric', desc: 'Coordinates idempotent push/pull Scrum sync and distributed integrity checks across all adapters.' },
     { group: 'persistence', path: 'src/persistence/directory-adapter.ts', symbol: 'DirectoryPersistenceAdapter', desc: 'Air-gapped local, NFS, or Git-worktree Scrum/Kanban board adapter.' },
-    { group: 'persistence', path: 'src/persistence/github-adapter.ts', symbol: 'GitHubPersistenceAdapter', desc: 'GitHub Issues + Projects v2 GraphQL + GHES adapter with lossless HTML5-safe <!-- n1-meta --> footers.' },
+    { group: 'persistence', path: 'src/persistence/github-adapter.ts', symbol: 'GitHubPersistenceAdapter', desc: 'GitHub Issues + Projects v2 GraphQL + GHES adapter with lossless HTML5-safe <!-- numberone:event --> footers.' },
     { group: 'persistence', path: 'src/persistence/jira-adapter.ts', symbol: 'JiraPersistenceAdapter', desc: 'Jira Cloud & Data Center REST v3 adapter with ADF rich text, Agile Sprints, and JQL search.' },
     { group: 'watchers', path: 'src/watchers/fs-watcher.ts', symbol: 'WorkspaceFsWatcher', desc: 'Debounced live filesystem watcher, unified diff generator, CAS snapshotting, and offline reconcile.' },
     { group: 'watchers', path: 'src/watchers/daemon.ts', symbol: 'WatcherDaemonManager', desc: 'Detached daemon lifecycle manager binding PIDs to /proc/<pid>/stat field-22 start ticks.' },
@@ -663,18 +669,18 @@
     { group: 'crew', path: 'src/crew/bridge-officer.ts', symbol: 'BridgeOfficer', desc: 'Audits automated tests, stream pass rate, CI triggers, release automation, typecheck gates, and rollback scripts.' },
     { group: 'crew', path: 'src/crew/evolution-engine.ts', symbol: 'KnowledgeEvolutionEngine', desc: 'Promotes candidate officer practices ONLY when counterfactual or empirical proof shows KPI delta > 0.' },
     { group: 'crew', path: 'src/crew/llm-provider.ts', symbol: 'PluggableLlmProvider', desc: 'Optional validated OpenAI-compatible, Anthropic, Gemini, or self-hosted vLLM/Ollama provider adapter.' },
-    { group: 'harness', path: 'src/harness/number-one.ts', symbol: 'NumberOneAgent', desc: 'Unified programmatic facade orchestrating stream, replay, authority, crew, watchers, and persistence.' },
-    { group: 'harness', path: 'src/harness/mcp-server.ts', symbol: 'NumberOneMcpServer', desc: 'Zero-dependency stdio JSON-RPC 2.0 MCP server (12 tools, 4 resources, 2 MB pre-decode cap, L4 boundary).' },
+    { group: 'harness', path: 'src/harness/number-one.ts', symbol: 'NumberOneAgent', desc: 'Unified programmatic facade orchestrating stream, replay, authority, whitepaper, crew, watchers, and persistence.' },
+    { group: 'harness', path: 'src/harness/mcp-server.ts', symbol: 'NumberOneMcpServer', desc: 'Zero-dependency stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources, 2 MB pre-decode cap, L4 boundary).' },
     { group: 'harness', path: 'src/harness/shims.ts', symbol: 'installHarnessShims', desc: 'Idempotently injects marker-fenced SoR instructions into AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json.' },
     { group: 'utils', path: 'src/utils/redactor.ts', symbol: 'redactSecrets, redactObjectDeep, buildSanitizedChildEnv', desc: 'Linear-time O(n) secret token scrubber, Slack webhook scanner, prototype-key guard, and env sanitizer.' },
-    { group: 'utils', path: 'src/utils/safe-regex.ts', symbol: 'validateRegexSafety, testSafeRegex, matchGlobLinear', desc: 'Static ReDoS detector rejecting nested quantifiers/backreferences plus O(N*M) linear glob matcher.' },
-    { group: 'utils', path: 'src/utils/http.ts', symbol: 'validateHttpUrl, resolveScopedEnvVar, resilientFetch', desc: 'SSRF private/metadata IP blocker, origin-bound credential resolver, bounded reads, and jittered retries.' },
-    { group: 'utils', path: 'src/utils/lock.ts', symbol: 'withFileLockSync, withFileLockAsync, readProcStartTicks', desc: 'Cross-process advisory locking via linkSync/O_EXCL, Atomics.wait sleep, and single-FD /proc tick checks.' },
-    { group: 'utils', path: 'src/utils/fs-helpers.ts', symbol: 'atomicWriteFileSync, isPathConfinedToRoot, readTextFileSafe', desc: 'Atomic temp+fsync+rename writes, realpath root confinement, and O_NOFOLLOW symlink escape defense.' },
+    { group: 'utils', path: 'src/utils/safe-regex.ts', symbol: 'validateRegexSafety, testSafeRegex, matchGlobLinear', desc: 'Static ReDoS detector rejecting nested quantifiers/alternations/backreferences plus O(N*M) linear glob matcher.' },
+    { group: 'utils', path: 'src/utils/http.ts', symbol: 'validateHttpUrl, isTrustedHostForAmbientToken, resilientFetch', desc: 'IPv4/IPv6 SSRF blocker, host-bound credential resolver, streaming body timeouts, and jittered retries.' },
+    { group: 'utils', path: 'src/utils/lock.ts', symbol: 'withFileLockSync, withFileLockAsync, readProcStartTicks', desc: 'Cross-process advisory locking via linkSync/O_EXCL, Atomics.wait sleep, and single-FD /proc zombie/tick checks.' },
+    { group: 'utils', path: 'src/utils/fs-helpers.ts', symbol: 'atomicWriteFileSync, isPathConfinedToRoot, readTextFileSafe', desc: 'Atomic temp+fsync+rename writes, dangling-symlink-safe root confinement, and O_NOFOLLOW reads.' },
     { group: 'utils', path: 'src/utils/diff.ts', symbol: 'computeUnifiedDiff', desc: 'Bounded line-level unified diff generator for workspace file modifications.' },
     { group: 'utils', path: 'src/utils/ignore.ts', symbol: 'WorkspaceIgnore', desc: 'Linear-time .gitignore and .numberone workspace path exclusion filter.' },
-    { group: 'cli', path: 'src/cli.ts', symbol: 'parseCliArgs, runCli', desc: '24-subcommand POSIX CLI supporting human output and machine-readable --json envelopes.' },
-    { group: 'cli', path: 'src/index.ts', symbol: 'Public ESM Library Entrypoint', desc: 'Re-exports NumberOneAgent, engines, officers, adapters, watchers, and utilities for Node.js & school JS apps.' }
+    { group: 'cli', path: 'src/cli.ts', symbol: 'parseCliArgs, runCli', desc: '28-subcommand POSIX CLI supporting human output and machine-readable --json envelopes.' },
+    { group: 'cli', path: 'src/index.ts', symbol: 'Public ESM Library Entrypoint', desc: 'Re-exports NumberOneAgent, engines, living whitepaper, officers, adapters, watchers, and utilities.' }
   ];
 
   // =========================================================================
@@ -733,7 +739,8 @@
     { term: 'KPI (Key Performance Indicator)', cat: 'Evolution', def: '0..100 quantitative score per officer (runtime_readiness_score, security_posture_score, continuous_delivery_score).' },
     { term: 'L4 Privilege Boundary', cat: 'Security', def: 'MCP server enforcement blocking AI clients from forging privileged L1-L3 directives, officer promotions, or shell benchmarks.' },
     { term: 'Lesson Learned (LessonRecord)', cat: 'Memory', def: 'Structured record of problem, rootCause, failedApproaches, resolution, preventionRule, and errorSignatures.' },
-    { term: 'MCP (Model Context Protocol)', cat: 'Protocols', def: 'Open standard connecting AI harnesses to Number One 12 tools and 4 numberone:// resources over stdio.' },
+    { term: 'Living Whitepaper (n1 whitepaper)', cat: 'Cryptography', def: 'Deterministic evidence-sync and zero-drift SHA-256 proof ledger engine keeping markdown whitepapers locked to executed JSON receipts and live SoR telemetry.' },
+    { term: 'MCP (Model Context Protocol)', cat: 'Protocols', def: 'Open standard connecting AI harnesses to Number One 15 tools and 5 numberone:// resources over stdio.' },
     { term: 'O_NOFOLLOW', cat: 'POSIX', def: 'POSIX open(2) flag rejecting symbolic links at the target path to prevent symlink-swap TOCTOU escapes.' },
     { term: 'PID Start Ticks (/proc/<pid>/stat)', cat: 'POSIX', def: 'Linux kernel clock-tick timestamp (field 22) bound to daemon.pid and lockfiles to prevent recycled-PID collisions.' },
     { term: 'Prototype Pollution', cat: 'Security', def: 'JavaScript object injection (__proto__, constructor, prototype) blocked globally by isSafeRecordKey.' },

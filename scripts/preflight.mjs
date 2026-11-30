@@ -38,6 +38,12 @@ const POLY_TRAILING_REGEX_RX = new RegExp('\\.replace\\s*\\(\\s*/' + '(?:\\\\/|\
 const HTTP_ERR_EXPOSURE_RX = new RegExp(
   '\\bres\\.(?:end|send|json)\\s*\\([^\\n;]*\\b(?:err|error)\\.' + '(?:stack|message)\\b'
 );
+const FS_EXISTS_CHECK_RX = new RegExp(
+  '\\b(?:fs\\.)?exists' + 'Sync\\s*\\(\\s*([A-Za-z_$][A-Za-z0-9_$.]*)\\s*\\)'
+);
+const FS_MUTATE_FN_RX = new RegExp(
+  '\\b(?:fs\\.)?(?:writeFile|appendFile|chmod|truncate)' + 'Sync\\s*\\(\\s*([A-Za-z_$][A-Za-z0-9_$.]*)'
+);
 const STANDARD_ENV_VARS = new Set([
   'NODE_ENV',
   'HOME',
@@ -70,6 +76,53 @@ const STANDARD_ENV_VARS = new Set([
   'NODE_EXTRA_CA_CERTS'
 ]);
 
+function readFileIfExists(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function writeFullFd(fd, content) {
+  const buf = Buffer.from(content, 'utf8');
+  fs.ftruncateSync(fd, 0);
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+    if (written <= 0) break;
+    offset += written;
+  }
+}
+
+/**
+ * Atomically read (and optionally rewrite in place via the SAME file descriptor)
+ * without a separate existence check, preventing TOCTOU races (CodeQL js/file-system-race).
+ */
+function readAndOptionallyRewriteFile(filePath, fix, computeNext) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fix ? fs.constants.O_RDWR : fs.constants.O_RDONLY);
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+  try {
+    const raw = fs.readFileSync(fd, 'utf8');
+    const next = computeNext(raw);
+    if (fix && typeof next === 'string' && next !== raw) {
+      writeFullFd(fd, next);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function stripCommentsAndStringsForScan(code) {
   const noLineComments = code
     .split(/\r?\n/)
@@ -86,8 +139,16 @@ function stripCommentsAndStringsForScan(code) {
 
 function walkSourceFiles(rootDir, relDir, out = []) {
   const absDir = path.join(rootDir, relDir);
-  if (!fs.existsSync(absDir)) return out;
-  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(absDir, { withFileTypes: true });
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return out;
+    }
+    throw err;
+  }
+  for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
     const relPath = path.posix.join(relDir.replace(/\\/g, '/'), entry.name);
     if (entry.isDirectory()) {
@@ -111,6 +172,7 @@ export function auditCodeqlParityPatterns(rootDir) {
     const raw = fs.readFileSync(absPath, 'utf8');
     const stripped = stripCommentsAndStringsForScan(raw);
     const lines = stripped.split(/\r?\n/);
+    const reportedToctouLines = new Set();
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -132,6 +194,25 @@ export function auditCodeqlParityPatterns(rootDir) {
             'HTTP response exposes raw `err.message` or `err.stack` (CodeQL js/stack-trace-exposure). Return a static generic JSON error string.'
         });
       }
+      const existsMatch = FS_EXISTS_CHECK_RX.exec(line);
+      if (existsMatch) {
+        const checkedVar = existsMatch[1];
+        const lookaheadEnd = Math.min(lines.length, i + 26);
+        for (let j = i; j < lookaheadEnd; j++) {
+          if (reportedToctouLines.has(j)) continue;
+          const mutateMatch = FS_MUTATE_FN_RX.exec(lines[j]);
+          if (mutateMatch && mutateMatch[1] === checkedVar) {
+            reportedToctouLines.add(j);
+            errors.push({
+              file: relPath,
+              line: j + 1,
+              code: 'codeql-toctou-fs-race',
+              message:
+                `Potential TOCTOU file system race on \`${checkedVar}\` (CodeQL js/file-system-race): checked for existence then mutated by path. Operate on an open file descriptor or use atomic temp-file writes instead.`
+            });
+          }
+        }
+      }
     }
   }
 
@@ -142,9 +223,8 @@ export function auditCodeqlParityPatterns(rootDir) {
  * Extract the primary `node:<tag>` base image tag from `Dockerfile` (e.g. `node:26.13-alpine3.24`).
  */
 export function extractDockerfileNodeTag(rootDir) {
-  const dockerfilePath = path.join(rootDir, 'Dockerfile');
-  if (!fs.existsSync(dockerfilePath)) return null;
-  const content = fs.readFileSync(dockerfilePath, 'utf8');
+  const content = readFileIfExists(path.join(rootDir, 'Dockerfile'));
+  if (content === null) return null;
   const m = /^\s*FROM\s+(node:[0-9A-Za-z._-]+)@sha256:[0-9a-f]{64}/im.exec(content);
   return m?.[1] ?? null;
 }
@@ -159,63 +239,59 @@ export function auditMetadataAndReleaseParity(rootDir, { fix = false } = {}) {
   const warnings = [];
   const remediated = [];
 
-  const pkgPath = path.join(rootDir, 'package.json');
-  if (!fs.existsSync(pkgPath)) {
+  const pkgRaw = readFileIfExists(path.join(rootDir, 'package.json'));
+  if (pkgRaw === null) {
     return { errors, warnings, remediated };
   }
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const pkg = JSON.parse(pkgRaw);
   const pkgVersion = typeof pkg.version === 'string' ? pkg.version.trim() : '';
 
-  // 1. package-lock.json lockstep check (+ auto-remediation)
-  const lockPath = path.join(rootDir, 'package-lock.json');
-  if (fs.existsSync(lockPath) && pkgVersion) {
-    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    const rootVer = lock.version;
-    const pkgVer = lock.packages?.['']?.version;
-    if (rootVer !== pkgVersion || pkgVer !== pkgVersion) {
-      if (fix) {
-        lock.version = pkgVersion;
-        if (lock.packages?.['']) {
-          lock.packages[''].version = pkgVersion;
+  // 1. package-lock.json lockstep check (+ auto-remediation via single fd)
+  if (pkgVersion) {
+    readAndOptionallyRewriteFile(path.join(rootDir, 'package-lock.json'), fix, (lockRaw) => {
+      const lock = JSON.parse(lockRaw);
+      const rootVer = lock.version;
+      const pkgVer = lock.packages?.['']?.version;
+      if (rootVer !== pkgVersion || pkgVer !== pkgVersion) {
+        if (fix) {
+          lock.version = pkgVersion;
+          if (lock.packages?.['']) {
+            lock.packages[''].version = pkgVersion;
+          }
+          remediated.push(`Synced package-lock.json version (${rootVer ?? 'unset'} -> ${pkgVersion})`);
+          return JSON.stringify(lock, null, 2) + '\n';
         }
-        fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n', 'utf8');
-        remediated.push(`Synced package-lock.json version (${rootVer ?? 'unset'} -> ${pkgVersion})`);
-      } else {
         errors.push({
           file: 'package-lock.json',
           code: 'lockfile-version-mismatch',
           message: `package-lock.json version mismatch (root=${rootVer}, packages['']=${pkgVer}, package.json=${pkgVersion}). Run \`npm run preflight:fix\`.`
         });
       }
-    }
+      return null;
+    });
   }
 
-  // 2. Fallback version literals in src/cli.ts & src/bridge/semver.ts (+ auto-remediation)
+  // 2. Fallback version literals in src/cli.ts & src/bridge/semver.ts (+ auto-remediation via single fd)
   if (pkgVersion) {
-    const cliPath = path.join(rootDir, 'src/cli.ts');
-    if (fs.existsSync(cliPath)) {
-      const cliRaw = fs.readFileSync(cliPath, 'utf8');
+    readAndOptionallyRewriteFile(path.join(rootDir, 'src/cli.ts'), fix, (cliRaw) => {
       const m = /(function getPackageVersion\(\)[\s\S]{0,400}?return\s+')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(';)/.exec(
         cliRaw
       );
       if (m && m[2] !== pkgVersion) {
         if (fix) {
-          const updated = cliRaw.replace(m[0], `${m[1]}${pkgVersion}${m[3]}`);
-          fs.writeFileSync(cliPath, updated, 'utf8');
           remediated.push(`Synced src/cli.ts fallback version (${m[2]} -> ${pkgVersion})`);
-        } else {
-          errors.push({
-            file: 'src/cli.ts',
-            code: 'cli-fallback-version-drift',
-            message: `src/cli.ts fallback version (${m[2]}) does not match package.json (${pkgVersion}). Run \`npm run preflight:fix\`.`
-          });
+          return cliRaw.replace(m[0], `${m[1]}${pkgVersion}${m[3]}`);
         }
+        errors.push({
+          file: 'src/cli.ts',
+          code: 'cli-fallback-version-drift',
+          message: `src/cli.ts fallback version (${m[2]}) does not match package.json (${pkgVersion}). Run \`npm run preflight:fix\`.`
+        });
       }
-    }
+      return null;
+    });
 
-    const semverPath = path.join(rootDir, 'src/bridge/semver.ts');
-    if (fs.existsSync(semverPath)) {
-      const semverRaw = fs.readFileSync(semverPath, 'utf8');
+    readAndOptionallyRewriteFile(path.join(rootDir, 'src/bridge/semver.ts'), fix, (semverRaw) => {
       const fallbackRx = /(version:\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)('\s*\})/;
       const parsedFallbackRx = /(\?\s*parsedVer\.normalized\s*:\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(')/;
       const m1 = fallbackRx.exec(semverRaw);
@@ -226,23 +302,22 @@ export function auditMetadataAndReleaseParity(rootDir, { fix = false } = {}) {
           let updated = semverRaw;
           if (m1) updated = updated.replace(m1[0], `${m1[1]}${pkgVersion}${m1[3]}`);
           if (m2) updated = updated.replace(m2[0], `${m2[1]}${pkgVersion}${m2[3]}`);
-          fs.writeFileSync(semverPath, updated, 'utf8');
           remediated.push(`Synced src/bridge/semver.ts fallback version to ${pkgVersion}`);
-        } else {
-          errors.push({
-            file: 'src/bridge/semver.ts',
-            code: 'semver-fallback-version-drift',
-            message: `src/bridge/semver.ts fallback version does not match package.json (${pkgVersion}). Run \`npm run preflight:fix\`.`
-          });
+          return updated;
         }
+        errors.push({
+          file: 'src/bridge/semver.ts',
+          code: 'semver-fallback-version-drift',
+          message: `src/bridge/semver.ts fallback version does not match package.json (${pkgVersion}). Run \`npm run preflight:fix\`.`
+        });
       }
-    }
+      return null;
+    });
   }
 
   // 3. CHANGELOG.md heading presence for current package.json version
-  const changelogPath = path.join(rootDir, 'CHANGELOG.md');
-  if (fs.existsSync(changelogPath) && pkgVersion) {
-    const changelog = fs.readFileSync(changelogPath, 'utf8');
+  const changelog = pkgVersion ? readFileIfExists(path.join(rootDir, 'CHANGELOG.md')) : null;
+  if (changelog !== null && pkgVersion) {
     const expectedPrefix = `## [${pkgVersion}]`;
     const hasSection = changelog
       .split(/\r?\n/)
@@ -256,32 +331,30 @@ export function auditMetadataAndReleaseParity(rootDir, { fix = false } = {}) {
     }
   }
 
-  // 4. Dockerfile <-> docs/ONPREM.md base tag parity (+ auto-remediation)
+  // 4. Dockerfile <-> docs/ONPREM.md base tag parity (+ auto-remediation via single fd)
   const dockerNodeTag = extractDockerfileNodeTag(rootDir);
-  const onpremPath = path.join(rootDir, 'docs/ONPREM.md');
-  if (dockerNodeTag && fs.existsSync(onpremPath)) {
-    const onprem = fs.readFileSync(onpremPath, 'utf8');
-    const tagMatch = /`node:\d+(?:\.\d+)*-alpine[0-9.]+`/.exec(onprem);
-    if (tagMatch && tagMatch[0] !== `\`${dockerNodeTag}\``) {
-      if (fix) {
-        const updated = onprem.replace(tagMatch[0], `\`${dockerNodeTag}\``);
-        fs.writeFileSync(onpremPath, updated, 'utf8');
-        remediated.push(`Synced docs/ONPREM.md Docker base image tag (${tagMatch[0]} -> \`${dockerNodeTag}\`)`);
-      } else {
+  if (dockerNodeTag) {
+    readAndOptionallyRewriteFile(path.join(rootDir, 'docs/ONPREM.md'), fix, (onprem) => {
+      const tagMatch = /`node:\d+(?:\.\d+)*-alpine[0-9.]+`/.exec(onprem);
+      if (tagMatch && tagMatch[0] !== `\`${dockerNodeTag}\``) {
+        if (fix) {
+          remediated.push(`Synced docs/ONPREM.md Docker base image tag (${tagMatch[0]} -> \`${dockerNodeTag}\`)`);
+          return onprem.replace(tagMatch[0], `\`${dockerNodeTag}\``);
+        }
         warnings.push({
           file: 'docs/ONPREM.md',
           code: 'docker-doc-tag-drift',
           message: `docs/ONPREM.md references ${tagMatch[0]} while Dockerfile uses \`${dockerNodeTag}\`. Run \`npm run preflight:fix\`.`
         });
       }
-    }
+      return null;
+    });
   }
 
   // 5. .env.example documentation coverage for process.env.<VAR> in src/
-  const envExamplePath = path.join(rootDir, '.env.example');
-  if (fs.existsSync(envExamplePath)) {
-    const envLines = fs
-      .readFileSync(envExamplePath, 'utf8')
+  const envExampleRaw = readFileIfExists(path.join(rootDir, '.env.example'));
+  if (envExampleRaw !== null) {
+    const envLines = envExampleRaw
       .split(/\r?\n/)
       .map((l) => l.trim().replace(/^#\s*/, ''));
     const documentedVars = new Set();
@@ -401,19 +474,28 @@ export function runPreflightAudit(options = {}) {
 
   // 3. Workflows, Dependabot label/ecosystem parity, release.yml, Dockerfile, & Pages bundle
   const wfDir = path.join(rootDir, '.github', 'workflows');
-  if (fs.existsSync(wfDir)) {
+  let hasWorkflowsDir = false;
+  try {
+    fs.readdirSync(wfDir);
+    hasWorkflowsDir = true;
+  } catch (err) {
+    if (!err || typeof err !== 'object' || !('code' in err) || err.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  if (hasWorkflowsDir) {
     const wfReport = verifyRepositoryWorkflows({ rootDir });
     errors.push(...wfReport.errors);
     warnings.push(...wfReport.warnings);
     stepsExecuted.push('verify-workflows');
-  } else if (fs.existsSync(path.join(rootDir, 'Dockerfile'))) {
-    const dockerAudit = auditDockerfileContent(
-      'Dockerfile',
-      fs.readFileSync(path.join(rootDir, 'Dockerfile'), 'utf8')
-    );
-    errors.push(...dockerAudit.errors);
-    warnings.push(...dockerAudit.warnings);
-    stepsExecuted.push('audit-dockerfile');
+  } else {
+    const dockerfileRaw = readFileIfExists(path.join(rootDir, 'Dockerfile'));
+    if (dockerfileRaw !== null) {
+      const dockerAudit = auditDockerfileContent('Dockerfile', dockerfileRaw);
+      errors.push(...dockerAudit.errors);
+      warnings.push(...dockerAudit.warnings);
+      stepsExecuted.push('audit-dockerfile');
+    }
   }
 
   // 4. Optional full local CI parity (typecheck + build + test + audit + tarball smoke)
@@ -519,17 +601,36 @@ export function installPrePushHook(rootDir) {
     ''
   ].join('\n');
 
-  if (fs.existsSync(hookPath)) {
-    const existing = fs.readFileSync(hookPath, 'utf8');
+  let fd;
+  let existed = true;
+  try {
+    fd = fs.openSync(hookPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o755);
+    existed = false;
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'EEXIST') {
+      fd = fs.openSync(hookPath, fs.constants.O_RDWR, 0o755);
+      existed = true;
+    } else {
+      throw err;
+    }
+  }
+
+  try {
+    if (!existed) {
+      writeFullFd(fd, '#!/usr/bin/env bash\nset -euo pipefail\n' + snippet);
+      fs.fchmodSync(fd, 0o755);
+      return { hookPath, installed: true, alreadyInstalled: false };
+    }
+    const existing = fs.readFileSync(fd, 'utf8');
     if (existing.includes(PREFLIGHT_HOOK_MARKER)) {
       return { hookPath, installed: false, alreadyInstalled: true };
     }
-    fs.writeFileSync(hookPath, existing.trimEnd() + '\n' + snippet, { mode: 0o755 });
-  } else {
-    fs.writeFileSync(hookPath, '#!/usr/bin/env bash\nset -euo pipefail\n' + snippet, { mode: 0o755 });
+    writeFullFd(fd, existing.trimEnd() + '\n' + snippet);
+    fs.fchmodSync(fd, 0o755);
+    return { hookPath, installed: true, alreadyInstalled: false };
+  } finally {
+    fs.closeSync(fd);
   }
-  fs.chmodSync(hookPath, 0o755);
-  return { hookPath, installed: true, alreadyInstalled: false };
 }
 
 function parseArgs(argv) {

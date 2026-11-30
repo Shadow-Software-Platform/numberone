@@ -723,8 +723,10 @@ describe('npm Release Pipeline & Package Publishability', () => {
       ws,
       'src/bad.ts',
       [
+        "import fs from 'node:fs';",
         "export function strip(s: string) { return s.replace(/\\/+$/, ''); }",
-        'export function fail(res: { end: (s: string) => void }, err: Error) { res.end(err.message); }'
+        'export function fail(res: { end: (s: string) => void }, err: Error) { res.end(err.message); }',
+        'export function racy(p: string) { if (fs.existsSync(p)) { fs.writeFileSync(p, "x"); } }'
       ].join('\n') + '\n'
     );
 
@@ -735,6 +737,7 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(badCodes).toContain('lockfile-version-mismatch');
     expect(badCodes).toContain('codeql-polynomial-redos');
     expect(badCodes).toContain('codeql-http-error-exposure');
+    expect(badCodes).toContain('codeql-toctou-fs-race');
     expect(badReport.warnings.map((w: { code: string }) => w.code)).toContain('docker-doc-tag-drift');
 
     // SecurityOfficer must ALSO catch polynomial ReDoS and HTTP error exposure on src/bad.ts!

@@ -61,7 +61,10 @@ export const EVENT_TYPES = [
   'sync.reconciled',
   // Living whitepaper evidence synchronization & cryptographic ledger sealing
   'whitepaper.synced',
-  'whitepaper.verified'
+  'whitepaper.verified',
+  // Real-time Number One release updates & propagation
+  'release.published',
+  'release.applied'
 ] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -320,6 +323,51 @@ export interface PartySessionSummary {
   vetoOfficers?: OfficerRole[];
 }
 
+export interface ReleaseRecord {
+  version: string;
+  packageName: string;
+  releaseTag: string;
+  npmTag: string;
+  isPrerelease: boolean;
+  releaseUrl?: string;
+  tarballUrl?: string;
+  checksumSha256?: string;
+  installCommand: string;
+  releaseNotes?: string;
+  source: 'npm' | 'github' | 'custom-feed' | 'manual' | 'release-workflow';
+  announcedAt: string;
+  releasedAt?: string;
+  eventId: string;
+  seq: number;
+  appliedAt?: string;
+  appliedEventId?: string;
+}
+
+export interface BridgeConfig {
+  enabled: boolean;
+  socketPath?: string;
+  http?: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    allowRemoteBind?: boolean;
+  };
+  pollIntervalMs?: number;
+  syncLiveFeed?: boolean;
+  releaseWatch?: {
+    enabled: boolean;
+    packageName?: string;
+    githubRepo?: string;
+    npmRegistryUrl?: string;
+    githubApiBaseUrl?: string;
+    customFeedUrl?: string;
+    channel?: 'latest' | 'next' | 'beta' | 'rc';
+    pollIntervalMs?: number;
+    includePrereleases?: boolean;
+    allowPrivateHosts?: boolean;
+  };
+}
+
 export interface WorkspaceProjection {
   projectionVersion: number;
   snapshotDigest?: string;
@@ -364,6 +412,8 @@ export interface WorkspaceProjection {
   }>;
   officers: Record<OfficerRole, OfficerStateProjection>;
   partySessions: Record<string, PartySessionSummary>;
+  releases: Record<string, ReleaseRecord>;
+  latestRelease: ReleaseRecord | null;
   syncState: Record<
     string,
     {
@@ -386,6 +436,7 @@ export interface NumberOneConfig {
     ignore: string[];
     maxInlineDiffBytes: number;
   };
+  bridge?: BridgeConfig;
   persistence: {
     directory?: {
       enabled: boolean;

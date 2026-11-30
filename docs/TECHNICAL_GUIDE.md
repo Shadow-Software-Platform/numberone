@@ -404,11 +404,11 @@ n1 ingest ./chat-export.jsonl      # Ingests offline transcripts from any extern
 - **100% Zero-Egress Core**: Runs completely offline (`--network=none`) with a single vendored dependency (`zod`) and shared Git-worktree/NFS Scrum boards (`DirectoryPersistenceAdapter`).
 - **Hardened Container Execution (Docker & Rootless Podman)**:
   ```bash
-  docker build -t numberone:1.1.0 .
+  docker build -t numberone:1.2.0 .
   docker run --rm --network=none --user "$(id -u):$(id -g)" \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
     --cap-drop=ALL --security-opt=no-new-privileges \
-    -v "$(pwd):/workspace" numberone:1.1.0 party --workspace /workspace --topic "Air-gap audit"
+    -v "$(pwd):/workspace" numberone:1.2.0 party --workspace /workspace --topic "Air-gap audit"
   ```
 - **Self-Hosted Enterprise Integrations**: Native support for **GitHub Enterprise Server** (`apiBaseUrl`), **Jira Data Center / Server**, **vLLM / Ollama / TGI** (`openai-compatible` `baseUrl`), **`systemd`** sandboxing units, **Kubernetes `StatefulSet` sidecars**, internal root CAs (`NODE_EXTRA_CA_CERTS`), and host-side `N1_TRUSTED_API_HOSTS` / `N1_ALLOW_PRIVATE_HOSTS` security opt-ins.
 

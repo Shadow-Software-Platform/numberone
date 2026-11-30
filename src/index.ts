@@ -38,6 +38,16 @@ export * from './harness/shims.js';
 export * from './harness/number-one.js';
 export * from './harness/mcp-server.js';
 
+// Real-Time Bridge Propagation (Lessons Learned & Number One Release Updates)
+export * from './bridge/types.js';
+export * from './bridge/semver.js';
+export * from './bridge/presence.js';
+export * from './bridge/stream-tailer.js';
+export * from './bridge/release-monitor.js';
+export * from './bridge/stream-bridge.js';
+export * from './bridge/daemon.js';
+export * from './bridge/bridge-client.js';
+
 // Security, Resilience & Durability Utilities
 export * from './utils/redactor.js';
 export * from './utils/safe-regex.js';

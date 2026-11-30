@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
+### Added
+- **Real-Time Bridge Propagation for Lessons Learned & Number One Release Updates (`src/bridge/`)**:
+  - Added [`StreamBridge`](src/bridge/stream-bridge.ts) hub with multi-channel fan-out so every harness connected to a `.numberone/` stream immediately receives newly produced lessons (`lesson.captured`, `lesson.verified`, `attempt.failed`, `directive.*`, `decision.recorded`) and newly released Number One versions (`release.published`, `release.applied`):
+    - **In-process event bus** (`0ms` via `StreamStore.onAppend()`, dispatched outside the stream lock).
+    - **Owner-only (`0o600`) Unix Domain Socket NDJSON pub/sub** (`.numberone/bridge/bridge.sock` with automatic short-path fallback in `os.tmpdir()` when workspace paths approach the `sun_path` limit).
+    - **Optional loopback-only HTTP + Server-Sent Events (SSE)** (`GET /health`, `GET /lessons`, `GET /releases`, `GET /events` with `Last-Event-ID` replay & heartbeat frames, and constant-time Bearer-token authenticated `POST /releases/announce` webhook).
+    - **Atomic `0o600` Live Feed Projection Files** (`.numberone/bridge/live-lessons.json`, `.numberone/bridge/live-updates.json`, `.numberone/bridge/feed.md`) and cross-process harness presence registry (`.numberone/bridge/clients/` with PID + Linux `/proc/<pid>/stat` start-tick liveness pruning).
+  - Added [`StreamTailWatcher`](src/bridge/stream-tailer.ts) combining `StreamStore.onAppend`, `fs.watch` on `.numberone/stream/events/` and `head.json`, fallback polling, monotonic `seq` deduplication, and SHA-256 event hash verification so cross-process writes propagate in real time.
+  - Added [`ReleaseUpdateMonitor`](src/bridge/release-monitor.ts), `checkForNumberOneUpdates`, idempotent `announceNumberOneRelease`, shell-free `applyNumberOneUpdate` (`npm install -g <pkg>@<semver> --ignore-scripts` via `execFile`), and linear-time SemVer 2.0.0 comparator (`src/bridge/semver.ts`):
+    - Detects new releases immediately from npm Registry (`dist-tags` + packument fallback), GitHub Releases API (with host-bound credential guards), or custom HTTP/local JSON release feeds with `ETag`/`If-None-Match` 304 caching, SSRF protection, and `N1_OFFLINE=1` air-gap enforcement.
+  - Added [`BridgeClient`](src/bridge/bridge-client.ts) (`auto` / `socket` / `sse` / `direct` transports with monotonic cursor catch-up) and [`BridgeDaemonManager`](src/bridge/daemon.ts) for detached background Bridge daemons.
+- **MCP Real-Time Push Subscriptions, New Resources & Bridge Tools (`src/harness/mcp-server.ts`)**:
+  - Advertised MCP `resources: { subscribe: true }` and `logging: {}` capabilities; implemented `resources/subscribe`, `resources/unsubscribe`, and `logging/setLevel`.
+  - Embedded `StreamTailWatcher` inside `NumberOneMcpServer` to push `notifications/resources/updated` (`numberone://lessons`, `numberone://updates`, `numberone://brief`, `numberone://bridge-status`) and `notifications/message` immediately to connected MCP harnesses (Claude Code, Cursor, Antigravity, Windsurf, Copilot, etc.) whenever a lesson or release event lands in the stream.
+  - Added `numberone://updates` and `numberone://bridge-status` resources (7 resources total) and L4-safe tools `get_bridge_status`, `poll_bridge_updates`, and `check_numberone_updates` (18 tools total).
+- **CLI Bridge Subcommands & Embedded Watcher Bridge (`src/cli.ts`)**:
+  - Added `n1 bridge start|stop|status|subscribe|check-updates|announce-update|apply-update`.
+  - Embedded a local `StreamBridge` inside `n1 watch --foreground`, surfaced Bridge & update status in `n1 status` and `n1 doctor`, injected a `## Number One Update Available` banner in `AuthorityEngine.compileAuthoritativeBrief()`, and updated universal harness shims (`src/harness/shims.ts`).
+- **Stream Event & Projection Upgrades (`src/core/`)**:
+  - Added `release.published` and `release.applied` stream events (51 event types total), bumped `PROJECTION_VERSION` to `4` with L4-guarded release reducers, and added `bridge` configuration defaults to `.numberone/config.json`.
+- **Release Manifest Artifact & Verification (`.github/workflows/release.yml`, `tests/bridge-realtime.test.ts`)**:
+  - Emits checksummed `release-manifest.json` alongside the canonical `.tgz` and `SHA256SUMS.txt` in every GitHub Release and smoke-tests all Bridge exports.
+  - Added comprehensive zero-mock integration test suite (`tests/bridge-realtime.test.ts`) covering all Bridge transports, multi-process MCP stdio push notifications, npm/GitHub/webhook release detection, live `applyUpdate`, prerelease gating, tamper rejection, L4 guards, and CLI daemon/subscribe flows.
+
 ## [1.1.0] - 2026-11-29
 
 ### Added

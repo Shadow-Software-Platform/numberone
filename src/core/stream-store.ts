@@ -120,9 +120,12 @@ export class StreamStore {
   public readonly blobsDir: string;
   public readonly syncDir: string;
   public readonly projectionsDir: string;
+  public readonly bridgeDir: string;
   public readonly configPath: string;
   public readonly headPath: string;
   public readonly lockPath: string;
+
+  private readonly appendListeners = new Set<(event: StreamEvent) => void>();
 
   constructor(workspaceRoot: string) {
     this.workspaceRoot = path.resolve(workspaceRoot);
@@ -132,6 +135,7 @@ export class StreamStore {
     this.blobsDir = path.join(this.streamDir, 'blobs');
     this.syncDir = path.join(this.rootDir, 'sync');
     this.projectionsDir = path.join(this.rootDir, 'projections');
+    this.bridgeDir = path.join(this.rootDir, 'bridge');
     this.configPath = path.join(this.rootDir, 'config.json');
     this.headPath = path.join(this.streamDir, 'head.json');
     this.lockPath = path.join(this.streamDir, '.stream.lock');
@@ -139,6 +143,17 @@ export class StreamStore {
 
   public isInitialized(): boolean {
     return fs.existsSync(this.configPath) && fs.existsSync(this.eventsDir);
+  }
+
+  /**
+   * Registers an in-process listener invoked immediately after every atomic event append
+   * (outside the stream lock so listeners can safely read projections or propagate events).
+   */
+  public onAppend(listener: (event: StreamEvent) => void): () => void {
+    this.appendListeners.add(listener);
+    return () => {
+      this.appendListeners.delete(listener);
+    };
   }
 
   public withStreamLock<T>(fn: () => T): T {
@@ -291,11 +306,14 @@ export class StreamStore {
     ensureDir(this.blobsDir, 0o700);
     ensureDir(this.syncDir, 0o700);
     ensureDir(this.projectionsDir, 0o700);
+    ensureDir(this.bridgeDir, 0o700);
 
     return this.withStreamLock(() => {
       const existing = this.readConfig();
       const workspaceName =
         config?.workspaceName ?? existing?.workspaceName ?? path.basename(this.workspaceRoot);
+      const existingBridge = existing?.bridge;
+      const incomingBridge = config?.bridge;
       const merged: NumberOneConfig = {
         schemaVersion: 1,
         workspaceId: config?.workspaceId ?? existing?.workspaceId ?? generateUlid(),
@@ -307,6 +325,45 @@ export class StreamStore {
           ignore: config?.watcher?.ignore ?? existing?.watcher?.ignore ?? [],
           maxInlineDiffBytes:
             config?.watcher?.maxInlineDiffBytes ?? existing?.watcher?.maxInlineDiffBytes ?? 16_384
+        },
+        bridge: {
+          enabled: incomingBridge?.enabled ?? existingBridge?.enabled ?? true,
+          socketPath: incomingBridge?.socketPath ?? existingBridge?.socketPath,
+          http: incomingBridge?.http ?? existingBridge?.http,
+          pollIntervalMs: incomingBridge?.pollIntervalMs ?? existingBridge?.pollIntervalMs ?? 250,
+          syncLiveFeed: incomingBridge?.syncLiveFeed ?? existingBridge?.syncLiveFeed ?? true,
+          releaseWatch: {
+            enabled:
+              incomingBridge?.releaseWatch?.enabled ?? existingBridge?.releaseWatch?.enabled ?? true,
+            packageName:
+              incomingBridge?.releaseWatch?.packageName ?? existingBridge?.releaseWatch?.packageName,
+            githubRepo:
+              incomingBridge?.releaseWatch?.githubRepo ?? existingBridge?.releaseWatch?.githubRepo,
+            npmRegistryUrl:
+              incomingBridge?.releaseWatch?.npmRegistryUrl ??
+              existingBridge?.releaseWatch?.npmRegistryUrl,
+            githubApiBaseUrl:
+              incomingBridge?.releaseWatch?.githubApiBaseUrl ??
+              existingBridge?.releaseWatch?.githubApiBaseUrl,
+            customFeedUrl:
+              incomingBridge?.releaseWatch?.customFeedUrl ??
+              existingBridge?.releaseWatch?.customFeedUrl,
+            channel:
+              incomingBridge?.releaseWatch?.channel ??
+              existingBridge?.releaseWatch?.channel ??
+              'latest',
+            pollIntervalMs:
+              incomingBridge?.releaseWatch?.pollIntervalMs ??
+              existingBridge?.releaseWatch?.pollIntervalMs ??
+              300_000,
+            includePrereleases:
+              incomingBridge?.releaseWatch?.includePrereleases ??
+              existingBridge?.releaseWatch?.includePrereleases ??
+              false,
+            allowPrivateHosts:
+              incomingBridge?.releaseWatch?.allowPrivateHosts ??
+              existingBridge?.releaseWatch?.allowPrivateHosts
+          }
         },
         persistence: {
           directory: config?.persistence?.directory ?? existing?.persistence?.directory,
@@ -441,7 +498,7 @@ export class StreamStore {
       this.init();
     }
 
-    return this.withStreamLock(() => {
+    const appended = this.withStreamLock(() => {
       const head = this.resolveAuthoritativeHeadLocked();
       const nextSeq = head.lastSeq + 1;
       const id = generateUlid();
@@ -521,6 +578,18 @@ export class StreamStore {
 
       return fullEvent;
     });
+
+    if (this.appendListeners.size > 0) {
+      for (const listener of Array.from(this.appendListeners)) {
+        try {
+          listener(appended);
+        } catch {
+          // Subscriber errors must never disrupt atomic event persistence
+        }
+      }
+    }
+
+    return appended;
   }
 
   public computeEventHash(event: Omit<StreamEvent, 'hash'>): string {

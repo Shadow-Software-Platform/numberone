@@ -1,6 +1,6 @@
 # Number One (`n1`) — Complete Code & API Reference Manual
 
-This document provides the exhaustive module-by-module, class-by-class, interface-by-interface, function-by-function, CLI subcommand, MCP protocol, and stream event schema reference for **Number One (`n1`) v1.1.0**.
+This document provides the exhaustive module-by-module, class-by-class, interface-by-interface, function-by-function, CLI subcommand, MCP protocol, and stream event schema reference for **Number One (`n1`) v1.2.0**.
 
 ---
 

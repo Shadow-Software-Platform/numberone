@@ -561,7 +561,7 @@
       category: 'On-Premises',
       configFile: '/opt/numberone + SHA-256 Manifest',
       summary: 'Zero-network offline deployment bundling compiled dist/ and vendored zod across an air-gap diode.',
-      snippet: '# Verify SHA-256 digest & install into /opt/numberone\nsha256sum -c numberone-1.1.0-airgap-bundle.tar.gz.sha256\nsudo mkdir -p /opt/numberone\nsudo tar -xzf numberone-1.1.0-airgap-bundle.tar.gz -C /opt/numberone\nsudo ln -sf /opt/numberone/dist/cli.js /usr/local/bin/n1\nn1 --version'
+      snippet: '# Verify SHA-256 digest & install into /opt/numberone\nsha256sum -c numberone-1.2.0-airgap-bundle.tar.gz.sha256\nsudo mkdir -p /opt/numberone\nsudo tar -xzf numberone-1.2.0-airgap-bundle.tar.gz -C /opt/numberone\nsudo ln -sf /opt/numberone/dist/cli.js /usr/local/bin/n1\nn1 --version'
     },
     {
       id: 'onprem-docker',
@@ -569,7 +569,7 @@
       category: 'On-Premises',
       configFile: 'Dockerfile (--read-only --cap-drop=ALL --network=none)',
       summary: 'Runs under UID/GID mapping, read-only rootfs, zero Linux capabilities, tini PID 1, and zero network egress.',
-      snippet: 'docker run --rm --network=none \\\n  --user "$(id -u):$(id -g)" \\\n  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \\\n  --cap-drop=ALL --security-opt=no-new-privileges \\\n  -v "$(pwd):/workspace" \\\n  numberone:1.1.0 party --workspace /workspace --topic "Enclave readiness"'
+      snippet: 'docker run --rm --network=none \\\n  --user "$(id -u):$(id -g)" \\\n  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \\\n  --cap-drop=ALL --security-opt=no-new-privileges \\\n  -v "$(pwd):/workspace" \\\n  numberone:1.2.0 party --workspace /workspace --topic "Enclave readiness"'
     },
     {
       id: 'onprem-ghes-jira',

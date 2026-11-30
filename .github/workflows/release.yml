@@ -158,7 +158,7 @@ jobs:
           test "$("$SMOKE_DIR/node_modules/.bin/n1" --version)" = "$PKG_VERSION"
           test "$("$SMOKE_DIR/node_modules/.bin/numberone" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1" --help >/dev/null
-          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); for (const k of ['NumberOneAgent', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }")
+          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); for (const k of ['NumberOneAgent', 'StreamBridge', 'BridgeClient', 'ReleaseUpdateMonitor', 'checkForNumberOneUpdates', 'announceNumberOneRelease', 'applyNumberOneUpdate', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }")
           npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts "$PACK_DIR/$TGZ"
 
   publish-npm:
@@ -201,13 +201,37 @@ jobs:
           '
 
       - name: Clean Install, Build & Pack Canonical Release Tarball
+        env:
+          PKG_NAME: ${{ needs.verify.outputs.package_name }}
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
           npm ci --ignore-scripts
           npm run build
           mkdir -p release-artifacts
           TGZ="$(npm pack --pack-destination release-artifacts | tail -n 1)"
-          (cd release-artifacts && sha256sum "$TGZ" > SHA256SUMS.txt)
+          TGZ_SHA256="$(sha256sum "release-artifacts/$TGZ" | awk '{print $1}')"
+          TGZ_NAME="$TGZ" TGZ_SHA256="$TGZ_SHA256" node -e '
+            const fs = require("node:fs");
+            const manifest = {
+              schemaVersion: 1,
+              packageName: process.env.PKG_NAME,
+              version: process.env.PKG_VERSION,
+              releaseTag: process.env.RELEASE_TAG,
+              npmTag: process.env.NPM_TAG,
+              isPrerelease: process.env.IS_PRERELEASE === "true",
+              checksumSha256: process.env.TGZ_SHA256,
+              releaseUrl: `https://github.com/${process.env.REPO_SLUG}/releases/tag/${process.env.RELEASE_TAG}`,
+              tarballUrl: `https://github.com/${process.env.REPO_SLUG}/releases/download/${process.env.RELEASE_TAG}/${process.env.TGZ_NAME}`,
+              releasedAt: new Date().toISOString()
+            };
+            fs.writeFileSync("release-artifacts/release-manifest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          '
+          (cd release-artifacts && sha256sum "$TGZ" release-manifest.json > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
 
       - name: Upload Canonical Release Artifacts

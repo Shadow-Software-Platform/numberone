@@ -1,6 +1,15 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { OfficerRole } from '../core/types.js';
+import { removeHarnessPresence, writeHarnessPresence } from '../bridge/presence.js';
+import {
+  getInstalledNumberOneVersion,
+  getInstalledPackageName,
+  isNewerVersion
+} from '../bridge/semver.js';
+import { buildBridgeEnvelope } from '../bridge/stream-bridge.js';
+import { StreamTailWatcher } from '../bridge/stream-tailer.js';
+import { BRIDGE_TOPICS, BridgeTopic, PropagatedReleaseInfo } from '../bridge/types.js';
+import { OfficerRole, StreamEvent } from '../core/types.js';
+import { generateUlid } from '../core/ulid.js';
 import { KnowledgeUpdateProposal } from '../crew/types.js';
 import { redactSecrets } from '../utils/redactor.js';
 import { NumberOneAgent } from './number-one.js';
@@ -19,9 +28,28 @@ interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+export interface JsonRpcNotification {
+  jsonrpc: '2.0';
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+const MCP_LOG_LEVEL_RANK: Record<string, number> = {
+  debug: 0,
+  info: 1,
+  notice: 2,
+  warning: 3,
+  error: 4,
+  critical: 5,
+  alert: 6,
+  emergency: 7
+};
+
+const VALID_BRIDGE_TOPIC_SET = new Set<string>(BRIDGE_TOPICS);
+
 /**
  * Non-privileged stream event types that an L4 AI session over MCP may record directly.
- * Privileged SoR / Officer / Execution / Directive mutations MUST flow through their
+ * Privileged SoR / Officer / Execution / Directive / Release mutations MUST flow through their
  * dedicated validated engines or local operator CLI — never forged raw via MCP.
  */
 const MCP_ALLOWED_RECORD_TYPES = new Set<string>([
@@ -61,20 +89,7 @@ function validateMcpWhitepaperConfigPath(raw: unknown): string | undefined {
   return normalized;
 }
 
-function loadPackageVersion(): string {
-  try {
-    const raw = fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8');
-    const parsed = JSON.parse(raw) as { version?: unknown };
-    if (typeof parsed.version === 'string' && parsed.version.trim()) {
-      return parsed.version.trim();
-    }
-  } catch {
-    // fallback
-  }
-  return '1.1.0';
-}
-
-const SERVER_VERSION = loadPackageVersion();
+const SERVER_VERSION = getInstalledNumberOneVersion();
 
 const MCP_TOOLS = [
   {
@@ -287,6 +302,42 @@ const MCP_TOOLS = [
         recordAuditEvent: { type: 'boolean' }
       }
     }
+  },
+  {
+    name: 'get_bridge_status',
+    description:
+      'Returns live Number One Bridge status including connected harnesses, propagation sequence position, live feed paths, and latest available Number One release.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'poll_bridge_updates',
+    description:
+      'Retrieves real-time propagated Lessons Learned, Number One release updates, and directives appended after sinceSeq for harnesses catching up or polling alongside MCP subscriptions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sinceSeq: { type: 'number' },
+        topics: {
+          type: 'array',
+          items: { type: 'string', enum: ['lessons', 'updates', 'directives', 'stream'] }
+        },
+        tags: { type: 'array', items: { type: 'string' } },
+        pathPrefixes: { type: 'array', items: { type: 'string' } },
+        limit: { type: 'number' }
+      }
+    }
+  },
+  {
+    name: 'check_numberone_updates',
+    description:
+      'Checks configured official Number One release channels for newly released versions and propagates verified updates to all connected harnesses (L4 boundary: custom untrusted URLs and package installation are disallowed over MCP).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channel: { type: 'string', enum: ['latest', 'next', 'beta', 'rc'] },
+        recordEvent: { type: 'boolean' }
+      }
+    }
   }
 ];
 
@@ -312,7 +363,19 @@ const MCP_RESOURCES = [
   {
     uri: 'numberone://lessons',
     name: 'Institutional Memory Lessons',
-    description: 'Captured lessons learned and dead-ends avoided',
+    description: 'Captured lessons learned and dead-ends avoided (supports real-time resources/subscribe)',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'numberone://updates',
+    name: 'Number One Release Updates',
+    description: 'Live Number One installed version, latest available release, and upgrade instructions (supports real-time resources/subscribe)',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'numberone://bridge-status',
+    name: 'Number One Real-Time Bridge Status',
+    description: 'Connected harnesses, live propagation counters, socket/SSE endpoints, and release watch state',
     mimeType: 'application/json'
   },
   {
@@ -323,21 +386,154 @@ const MCP_RESOURCES = [
   }
 ];
 
+const SUBSCRIBABLE_RESOURCE_URIS = new Set<string>([
+  'numberone://brief',
+  'numberone://state',
+  'numberone://lessons',
+  'numberone://updates',
+  'numberone://bridge-status'
+]);
+
 /**
- * Harness-agnostic Model Context Protocol (MCP) JSON-RPC 2.0 server.
+ * Harness-agnostic Model Context Protocol (MCP) JSON-RPC 2.0 server with real-time Bridge propagation.
  * Any MCP-compatible harness (Claude Code, Cursor, Windsurf, Antigravity, Copilot, Zed, etc.)
- * can attach directly to Number One over stdio.
+ * can attach directly to Number One over stdio and immediately receive newly produced lessons
+ * and Number One release updates via `notifications/resources/updated` and `notifications/message`.
  *
  * Security & Transport Guarantees:
  *  - Pre-newline raw Buffer framing enforces `maxLineBytes` BEFORE UTF-8 string allocation
  *  - Stdin pause/resume backpressure and EPIPE-safe stdout writes
- *  - Strict L4 privilege boundary: blocks raw forging of SoR/officer/directive/exec events
+ *  - Strict L4 privilege boundary: blocks raw forging of SoR/officer/directive/exec/release events
  */
 export class NumberOneMcpServer {
   private readonly agent: NumberOneAgent;
+  private readonly clientId: string;
+  private readonly connectedAt: string;
+  private readonly subscribedUris = new Set<string>();
+
+  private clientHarness = 'mcp';
+  private logNotificationsEnabled = false;
+  private logLevelRank = MCP_LOG_LEVEL_RANK.info!;
+  private lastDeliveredSeq = 0;
+  private notificationSink: ((notif: JsonRpcNotification) => void) | null = null;
+  private tailer: StreamTailWatcher | null = null;
 
   constructor(agent: NumberOneAgent) {
     this.agent = agent;
+    this.clientId = `mcp-${generateUlid()}`;
+    this.connectedAt = new Date().toISOString();
+    this.lastDeliveredSeq = agent.store.isInitialized() ? agent.store.getHead().lastSeq : 0;
+  }
+
+  /**
+   * Attaches a live StreamTailWatcher to the workspace event store so lessons and Number One
+   * updates produced by ANY process or harness are pushed over MCP in real time.
+   */
+  public startBridgeRelay(
+    sendNotification: (notif: JsonRpcNotification) => void,
+    pollIntervalMs = 100
+  ): void {
+    this.stopBridgeRelay();
+    this.notificationSink = sendNotification;
+    this.lastDeliveredSeq = this.agent.store.isInitialized()
+      ? this.agent.store.getHead().lastSeq
+      : 0;
+    this.refreshPresence();
+
+    this.tailer = new StreamTailWatcher(this.agent.store, {
+      startFromSeq: this.lastDeliveredSeq,
+      pollIntervalMs,
+      persistent: false,
+      verifyEventHash: true,
+      onEvent: (ev) => this.handleLiveStreamEvent(ev)
+    });
+    this.tailer.start();
+  }
+
+  public stopBridgeRelay(): void {
+    if (this.tailer) {
+      this.tailer.stop();
+      this.tailer = null;
+    }
+    this.notificationSink = null;
+    removeHarnessPresence(this.agent.store, this.clientId);
+  }
+
+  private refreshPresence(): void {
+    if (!this.agent.store.isInitialized()) return;
+    try {
+      const topics: BridgeTopic[] = ['lessons', 'updates'];
+      if (this.subscribedUris.has('numberone://brief') || this.subscribedUris.has('numberone://state')) {
+        topics.push('directives');
+      }
+      writeHarnessPresence(this.agent.store, {
+        clientId: this.clientId,
+        harness: this.clientHarness,
+        transport: 'mcp',
+        topics,
+        lastDeliveredSeq: this.lastDeliveredSeq,
+        connectedAt: this.connectedAt
+      });
+    } catch {
+      // Non-fatal presence update
+    }
+  }
+
+  private handleLiveStreamEvent(event: StreamEvent): void {
+    if (!this.notificationSink) return;
+    const cfg = this.agent.store.readConfig();
+    const state = this.agent.getState();
+    const envelope = buildBridgeEnvelope(event, {
+      bridgeId: `mcp-relay-${this.clientId}`,
+      workspaceId: cfg?.workspaceId ?? 'unknown',
+      workspaceName: cfg?.workspaceName ?? path.basename(this.agent.workspaceRoot),
+      state
+    });
+
+    if (envelope.topic === 'stream') return;
+
+    this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, envelope.seq);
+    this.refreshPresence();
+
+    const affectedUris: string[] = [];
+    if (envelope.topic === 'lessons') {
+      affectedUris.push('numberone://lessons', 'numberone://brief', 'numberone://state');
+    } else if (envelope.topic === 'updates') {
+      affectedUris.push(
+        'numberone://updates',
+        'numberone://brief',
+        'numberone://bridge-status',
+        'numberone://state'
+      );
+    } else if (envelope.topic === 'directives') {
+      affectedUris.push('numberone://brief', 'numberone://state');
+    }
+
+    for (const uri of affectedUris) {
+      if (this.subscribedUris.has(uri)) {
+        this.notificationSink({
+          jsonrpc: '2.0',
+          method: 'notifications/resources/updated',
+          params: { uri }
+        });
+      }
+    }
+
+    if (
+      this.logNotificationsEnabled &&
+      (envelope.topic === 'lessons' || envelope.topic === 'updates') &&
+      MCP_LOG_LEVEL_RANK.notice! >= this.logLevelRank
+    ) {
+      this.notificationSink({
+        jsonrpc: '2.0',
+        method: 'notifications/message',
+        params: {
+          level: 'notice',
+          logger: 'numberone.bridge',
+          data: envelope
+        }
+      });
+    }
   }
 
   public async handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
@@ -355,6 +551,10 @@ export class NumberOneMcpServer {
       req.method === 'notifications/initialized' ||
       req.method.startsWith('notifications/');
     if (isNotification) {
+      if (req.method === 'notifications/initialized') {
+        this.logNotificationsEnabled = true;
+        this.refreshPresence();
+      }
       return null;
     }
 
@@ -362,7 +562,12 @@ export class NumberOneMcpServer {
 
     try {
       switch (req.method) {
-        case 'initialize':
+        case 'initialize': {
+          const clientInfo = req.params?.clientInfo as { name?: unknown } | undefined;
+          if (typeof clientInfo?.name === 'string' && clientInfo.name.trim()) {
+            this.clientHarness = redactSecrets(clientInfo.name.trim()).slice(0, 128);
+          }
+          this.refreshPresence();
           return {
             jsonrpc: '2.0',
             id,
@@ -370,7 +575,8 @@ export class NumberOneMcpServer {
               protocolVersion: '2024-11-05',
               capabilities: {
                 tools: {},
-                resources: {}
+                resources: { subscribe: true },
+                logging: {}
               },
               serverInfo: {
                 name: 'numberone',
@@ -378,9 +584,22 @@ export class NumberOneMcpServer {
               }
             }
           };
+        }
 
         case 'ping':
           return { jsonrpc: '2.0', id, result: {} };
+
+        case 'logging/setLevel': {
+          const level = String(req.params?.level ?? '').toLowerCase();
+          if (!Object.prototype.hasOwnProperty.call(MCP_LOG_LEVEL_RANK, level)) {
+            throw new Error(
+              `Invalid logging level "${level}". Allowed: ${Object.keys(MCP_LOG_LEVEL_RANK).join(', ')}`
+            );
+          }
+          this.logLevelRank = MCP_LOG_LEVEL_RANK[level]!;
+          this.logNotificationsEnabled = true;
+          return { jsonrpc: '2.0', id, result: {} };
+        }
 
         case 'tools/list':
           return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
@@ -406,6 +625,26 @@ export class NumberOneMcpServer {
 
         case 'resources/list':
           return { jsonrpc: '2.0', id, result: { resources: MCP_RESOURCES } };
+
+        case 'resources/subscribe': {
+          const uri = String(req.params?.uri ?? '');
+          if (!SUBSCRIBABLE_RESOURCE_URIS.has(uri)) {
+            throw new Error(
+              `Resource URI "${uri}" does not support subscriptions. Subscribable URIs: ${Array.from(SUBSCRIBABLE_RESOURCE_URIS).join(', ')}`
+            );
+          }
+          this.subscribedUris.add(uri);
+          this.logNotificationsEnabled = true;
+          this.refreshPresence();
+          return { jsonrpc: '2.0', id, result: {} };
+        }
+
+        case 'resources/unsubscribe': {
+          const uri = String(req.params?.uri ?? '');
+          this.subscribedUris.delete(uri);
+          this.refreshPresence();
+          return { jsonrpc: '2.0', id, result: {} };
+        }
 
         case 'resources/read': {
           const uri = String(req.params?.uri ?? '');
@@ -456,6 +695,41 @@ export class NumberOneMcpServer {
     if (uri === 'numberone://lessons') {
       const state = this.agent.getState();
       return { uri, mimeType: 'application/json', text: JSON.stringify(Object.values(state.lessons), null, 2) };
+    }
+    if (uri === 'numberone://updates') {
+      const state = this.agent.getState();
+      const currentVersion = getInstalledNumberOneVersion();
+      const latestRelease: PropagatedReleaseInfo | null = state.latestRelease
+        ? {
+            ...state.latestRelease,
+            currentVersion,
+            updateAvailable: isNewerVersion(state.latestRelease.version, currentVersion, {
+              includePrereleases: state.latestRelease.isPrerelease
+            })
+          }
+        : null;
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(
+          {
+            packageName: getInstalledPackageName(),
+            currentVersion,
+            updateAvailable: Boolean(latestRelease?.updateAvailable),
+            latestRelease,
+            releases: Object.values(state.releases ?? {})
+          },
+          null,
+          2
+        )
+      };
+    }
+    if (uri === 'numberone://bridge-status') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(this.agent.getBridgeStatus(), null, 2)
+      };
     }
     if (uri === 'numberone://whitepaper-status') {
       const status = this.agent.verifyWhitepaper();
@@ -641,6 +915,54 @@ export class NumberOneMcpServer {
           harness: 'mcp'
         });
 
+      case 'get_bridge_status':
+        return this.agent.getBridgeStatus();
+
+      case 'poll_bridge_updates': {
+        const sinceSeq =
+          typeof args.sinceSeq === 'number' && Number.isFinite(args.sinceSeq)
+            ? Math.max(0, Math.floor(args.sinceSeq))
+            : 0;
+        const topics = Array.isArray(args.topics)
+          ? (args.topics as unknown[]).filter(
+              (t): t is BridgeTopic => typeof t === 'string' && VALID_BRIDGE_TOPIC_SET.has(t)
+            )
+          : undefined;
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
+            ? Math.min(200, Math.floor(args.limit))
+            : 50;
+        const envelopes = this.agent.getBridgeFeed({
+          sinceSeq,
+          topics: topics && topics.length > 0 ? topics : undefined,
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          pathPrefixes: Array.isArray(args.pathPrefixes)
+            ? (args.pathPrefixes as string[])
+            : undefined,
+          limit
+        });
+        return {
+          streamHeadSeq: this.agent.store.getHead().lastSeq,
+          count: envelopes.length,
+          envelopes
+        };
+      }
+
+      case 'check_numberone_updates': {
+        // Security (L4 trust boundary): NEVER accept arbitrary customFeedUrl/npmRegistryUrl
+        // or allowPrivateHosts from untrusted MCP tool arguments!
+        const rawChan = args.channel;
+        const channel: 'latest' | 'next' | 'beta' | 'rc' | undefined =
+          rawChan === 'latest' || rawChan === 'next' || rawChan === 'beta' || rawChan === 'rc'
+            ? rawChan
+            : undefined;
+        return await this.agent.checkForUpdates({
+          channel,
+          recordEvent: args.recordEvent !== false,
+          harness: this.clientHarness
+        });
+      }
+
       default:
         throw new Error(`Unknown MCP tool: ${name}`);
     }
@@ -649,7 +971,7 @@ export class NumberOneMcpServer {
   /**
    * Starts serialized newline-delimited JSON-RPC 2.0 MCP transport on stdin/stdout
    * with raw-Buffer pre-allocation frame limits, stdin backpressure, EPIPE safety,
-   * and graceful shutdown returning a Promise that resolves once all in-flight calls drain.
+   * real-time Bridge propagation of lessons & Number One updates, and graceful shutdown.
    */
   public startStdio(maxLineBytes = 2_000_000): Promise<void> {
     return new Promise<void>((resolve) => {
@@ -662,7 +984,7 @@ export class NumberOneMcpServer {
       let stdoutBroken = false;
       let queue = Promise.resolve();
 
-      const safeWrite = (payload: JsonRpcResponse): void => {
+      const safeWrite = (payload: JsonRpcResponse | JsonRpcNotification): void => {
         if (stdoutBroken) return;
         try {
           process.stdout.write(JSON.stringify(payload) + '\n');
@@ -670,6 +992,9 @@ export class NumberOneMcpServer {
           stdoutBroken = true;
         }
       };
+
+      // Attach live real-time Bridge stream tailer to push lessons & Number One updates immediately
+      this.startBridgeRelay((notif) => safeWrite(notif));
 
       const onStdoutError = (err: NodeJS.ErrnoException) => {
         if (
@@ -780,6 +1105,7 @@ export class NumberOneMcpServer {
       const finish = () => {
         if (closing) return;
         closing = true;
+        this.stopBridgeRelay();
         process.stdin.removeListener('data', onData);
         process.stdin.removeListener('end', onEnd);
         process.stdin.removeListener('close', finish);

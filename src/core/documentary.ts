@@ -68,7 +68,9 @@ export function buildWorkspaceDocumentary(
       ev.type === 'crew.consensus' ||
       ev.type === 'officer.knowledge.updated' ||
       ev.type === 'git.commit' ||
-      ev.type === 'whitepaper.synced'
+      ev.type === 'whitepaper.synced' ||
+      ev.type === 'release.published' ||
+      ev.type === 'release.applied'
     ) {
       current!.highlights.push(`[#${ev.seq} ${ev.type}] ${ev.summary}`);
     }

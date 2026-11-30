@@ -43,22 +43,22 @@ cp -R dist package.json package-lock.json LICENSE NOTICE README.md SECURITY.md "
 npm --prefix "$OFFLINE_STAGE" ci --omit=dev --ignore-scripts
 
 # 3. Package tarball + cryptographic checksum for air-gap transfer
-tar -czf numberone-1.1.0-airgap-bundle.tar.gz -C "$OFFLINE_STAGE" .
-sha256sum numberone-1.1.0-airgap-bundle.tar.gz > numberone-1.1.0-airgap-bundle.tar.gz.sha256
+tar -czf numberone-1.2.0-airgap-bundle.tar.gz -C "$OFFLINE_STAGE" .
+sha256sum numberone-1.2.0-airgap-bundle.tar.gz > numberone-1.2.0-airgap-bundle.tar.gz.sha256
 rm -rf "$OFFLINE_STAGE"
 ```
 
 ### Installing Inside the Air-Gapped Host
 
-Transfer `numberone-1.1.0-airgap-bundle.tar.gz` and `.sha256` across your approved media/diode, verify integrity, and install into `/opt/numberone`:
+Transfer `numberone-1.2.0-airgap-bundle.tar.gz` and `.sha256` across your approved media/diode, verify integrity, and install into `/opt/numberone`:
 
 ```bash
 # 1. Verify cryptographic checksum before extraction
-sha256sum -c numberone-1.1.0-airgap-bundle.tar.gz.sha256
+sha256sum -c numberone-1.2.0-airgap-bundle.tar.gz.sha256
 
 # 2. Extract to /opt/numberone with root-owned read-only binaries
 sudo mkdir -p /opt/numberone
-sudo tar -xzf numberone-1.1.0-airgap-bundle.tar.gz -C /opt/numberone
+sudo tar -xzf numberone-1.2.0-airgap-bundle.tar.gz -C /opt/numberone
 sudo chown -R root:root /opt/numberone
 sudo chmod 0755 /opt/numberone/dist/cli.js
 
@@ -102,15 +102,15 @@ Number One ships with a hardened multi-stage [`Dockerfile`](../Dockerfile) pinne
 
 ```bash
 # On connected builder
-docker build -t registry.internal.corp.example/platform/numberone:1.1.0 .
-docker save registry.internal.corp.example/platform/numberone:1.1.0 | gzip > numberone-1.1.0-oci.tar.gz
-sha256sum numberone-1.1.0-oci.tar.gz > numberone-1.1.0-oci.tar.gz.sha256
+docker build -t registry.internal.corp.example/platform/numberone:1.2.0 .
+docker save registry.internal.corp.example/platform/numberone:1.2.0 | gzip > numberone-1.2.0-oci.tar.gz
+sha256sum numberone-1.2.0-oci.tar.gz > numberone-1.2.0-oci.tar.gz.sha256
 
 # On air-gapped target (Docker or Podman)
-sha256sum -c numberone-1.1.0-oci.tar.gz.sha256
-docker load < numberone-1.1.0-oci.tar.gz
+sha256sum -c numberone-1.2.0-oci.tar.gz.sha256
+docker load < numberone-1.2.0-oci.tar.gz
 # Or with rootless Podman:
-podman load < numberone-1.1.0-oci.tar.gz
+podman load < numberone-1.2.0-oci.tar.gz
 ```
 
 ### Running Under Strict Read-Only & Zero-Capability Constraints
@@ -127,7 +127,7 @@ docker run --rm \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   -v "$(pwd):/workspace" \
-  registry.internal.corp.example/platform/numberone:1.1.0 \
+  registry.internal.corp.example/platform/numberone:1.2.0 \
   attach /workspace
 
 # Run continuous foreground filesystem watcher daemon
@@ -141,7 +141,7 @@ docker run -d \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   -v "$(pwd):/workspace" \
-  registry.internal.corp.example/platform/numberone:1.1.0 \
+  registry.internal.corp.example/platform/numberone:1.2.0 \
   watch --foreground --workspace /workspace
 ```
 
@@ -220,7 +220,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: numberone-curator
-          image: registry.internal.corp.example/platform/numberone:1.1.0
+          image: registry.internal.corp.example/platform/numberone:1.2.0
           args: ["watch", "--foreground", "--workspace", "/workspace"]
           securityContext:
             allowPrivilegeEscalation: false

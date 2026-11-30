@@ -38,7 +38,8 @@ import {
 import {
   getInstalledNumberOneVersion,
   getInstalledPackageName,
-  isNewerVersion
+  isNewerVersion,
+  rebuildFromAlphabet
 } from './semver.js';
 import { StreamTailWatcher } from './stream-tailer.js';
 import {
@@ -63,7 +64,6 @@ const DEFAULT_SUBSCRIBED_TOPICS: BridgeTopic[] = ['lessons', 'updates'];
 const MAX_SOCKET_LINE_BYTES = 256 * 1024;
 const MAX_HTTP_BODY_BYTES = 64 * 1024;
 const MAX_CONCURRENT_CLIENTS = 128;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
 export interface StreamBridgeOptions {
   /** Enable Unix domain socket / named pipe IPC server (default true). */
@@ -1342,12 +1342,33 @@ export class StreamBridge {
     port: number;
     allowRemoteBind: boolean;
   }): Promise<void> {
-    const cleanHost = cfg.host.trim() || '127.0.0.1';
-    if (!LOOPBACK_HOSTS.has(cleanHost) && !cfg.allowRemoteBind) {
-      throw new Error(
-        `Refusing to bind Bridge HTTP server to non-loopback host "${cleanHost}" without explicit allowRemoteBind opt-in.`
+    const rawTrimmed = cfg.host.trim();
+    let cleanHost: string;
+    if (!rawTrimmed || rawTrimmed === '127.0.0.1') {
+      cleanHost = '127.0.0.1';
+    } else if (rawTrimmed === 'localhost') {
+      cleanHost = 'localhost';
+    } else if (rawTrimmed === '::1') {
+      cleanHost = '::1';
+    } else {
+      if (!cfg.allowRemoteBind) {
+        throw new Error(
+          `Refusing to bind Bridge HTTP server to non-loopback host "${rawTrimmed}" without explicit allowRemoteBind opt-in.`
+        );
+      }
+      const rebuilt = rebuildFromAlphabet(
+        rawTrimmed,
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-:',
+        253
       );
+      if (!rebuilt) {
+        throw new Error('Invalid Bridge HTTP bind host');
+      }
+      cleanHost = rebuilt;
     }
+
+    const listenPort =
+      Number.isInteger(cfg.port) && cfg.port >= 0 && cfg.port <= 65535 ? cfg.port : 0;
 
     const server = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res);
@@ -1365,7 +1386,7 @@ export class StreamBridge {
       };
       server.once('error', onErr);
       server.once('listening', onListen);
-      server.listen(cfg.port, cleanHost);
+      server.listen(listenPort, cleanHost);
     });
 
     if (!this.persistent) {
@@ -1373,7 +1394,8 @@ export class StreamBridge {
     }
 
     const addr = server.address();
-    const boundPort = typeof addr === 'object' && addr ? addr.port : cfg.port;
+    const rawBoundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+    const boundPort = Number.isInteger(rawBoundPort) && rawBoundPort > 0 ? rawBoundPort : listenPort;
     const hostUrl = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
     this.httpServer = server;
     this.activeHttpUrl = `http://${hostUrl}:${boundPort}`;
@@ -1626,11 +1648,7 @@ export class StreamBridge {
         const validated = ReleaseManifestSchema.safeParse(parsedBody);
         if (!validated.success) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(
-            JSON.stringify({
-              error: `Invalid release manifest: ${validated.error.issues[0]?.message ?? 'schema mismatch'}`
-            })
-          );
+          res.end(JSON.stringify({ error: 'Invalid release manifest' }));
           return;
         }
         const manifest = validated.data;
@@ -1657,17 +1675,14 @@ export class StreamBridge {
       }
 
       res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: `Not found: ${method} ${pathname}` }));
+      res.end(JSON.stringify({ error: 'Not found' }));
     } catch (err) {
+      this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       }
       if (!res.writableEnded) {
-        res.end(
-          JSON.stringify({
-            error: redactSecrets(err instanceof Error ? err.message : String(err))
-          })
-        );
+        res.end(JSON.stringify({ error: 'Internal bridge error' }));
       }
     }
   }

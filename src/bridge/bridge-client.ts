@@ -7,6 +7,7 @@ import { StreamStore } from '../core/stream-store.js';
 import { generateUlid } from '../core/ulid.js';
 import { validateHttpUrl } from '../utils/http.js';
 import { removeHarnessPresence, writeHarnessPresence } from './presence.js';
+import { rebuildFromAlphabet, stripTrailingSlashes } from './semver.js';
 import {
   buildBridgeEnvelope,
   matchesBridgeFilter,
@@ -20,6 +21,25 @@ import {
   BridgeWireServerMessage,
   PropagatedReleaseInfo
 } from './types.js';
+
+const SAFE_SSE_HOST_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-:[]';
+const SAFE_SSE_PATH_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._~-';
+
+function rebuildSafeSseHost(hostname: string): string | null {
+  if (hostname === '127.0.0.1') return '127.0.0.1';
+  if (hostname === 'localhost') return 'localhost';
+  if (hostname === '::1' || hostname === '[::1]') return '::1';
+  const stripped =
+    hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  return rebuildFromAlphabet(stripped, SAFE_SSE_HOST_ALPHABET, 253);
+}
+
+function rebuildSafeSsePath(pathname: string): string | null {
+  if (!pathname.startsWith('/')) return null;
+  return rebuildFromAlphabet(pathname, SAFE_SSE_PATH_ALPHABET, 256);
+}
 
 export type BridgeClientMode = 'auto' | 'socket' | 'sse' | 'direct';
 
@@ -422,31 +442,44 @@ export class BridgeClient {
     });
 
     if (!validated.pathname.endsWith('/events')) {
-      validated.pathname = `${validated.pathname.replace(/\/+$/, '')}/events`;
+      validated.pathname = `${stripTrailingSlashes(validated.pathname)}/events`;
     }
-    validated.searchParams.set('topics', this.topics.join(','));
-    validated.searchParams.set('harness', this.options.harness);
-    validated.searchParams.set('clientId', this.clientId);
+    const cleanHost = rebuildSafeSseHost(validated.hostname);
+    if (!cleanHost) {
+      throw new Error('Bridge SSE endpoint hostname failed strict allowlist validation');
+    }
+    const isHttps = validated.protocol === 'https:';
+    const rawPort = validated.port ? Number.parseInt(validated.port, 10) : isHttps ? 443 : 80;
+    if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+      throw new Error('Bridge SSE endpoint port failed strict validation');
+    }
+    const cleanPathBase = rebuildSafeSsePath(validated.pathname) ?? '/events';
+    const queryParams = new URLSearchParams();
+    queryParams.set('topics', this.topics.join(','));
+    queryParams.set('harness', this.options.harness);
+    queryParams.set('clientId', this.clientId);
     if (this.hasExplicitSinceSeq) {
-      validated.searchParams.set('sinceSeq', String(this.lastSeq));
+      queryParams.set('sinceSeq', String(this.lastSeq));
     }
     if (this.tagSet.size > 0) {
-      validated.searchParams.set('tags', Array.from(this.tagSet).join(','));
+      queryParams.set('tags', Array.from(this.tagSet).join(','));
     }
     if (this.pathPrefixes.length > 0) {
-      validated.searchParams.set('paths', this.pathPrefixes.join(','));
+      queryParams.set('paths', this.pathPrefixes.join(','));
     }
     if (this.options.excludeSelfHarness) {
-      validated.searchParams.set('excludeSelf', '1');
+      queryParams.set('excludeSelf', '1');
     }
-
-    const transportMod = validated.protocol === 'https:' ? https : http;
+    const requestPath = `${cleanPathBase}?${queryParams.toString()}`;
+    const transportMod = isHttps ? https : http;
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const req = transportMod.request(
-        validated,
         {
+          hostname: cleanHost,
+          port: rawPort,
+          path: requestPath,
           method: 'GET',
           headers: {
             Accept: 'text/event-stream',

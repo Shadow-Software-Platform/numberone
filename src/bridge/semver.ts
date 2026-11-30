@@ -25,6 +25,76 @@ export const NPM_PACKAGE_NAME_RX =
 
 const NUMERIC_IDENT_RX = /^(?:0|[1-9]\d*)$/;
 
+const SAFE_PKG_NAME_ALPHABET = '@abcdefghijklmnopqrstuvwxyz0123456789._/-';
+const SAFE_SEMVER_IDENT_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-';
+
+/**
+ * Strictly linear O(n) trailing-slash stripper (zero regex backtracking).
+ */
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
+ * Rebuilds a string strictly from a compile-time constant alphabet; returns null if any
+ * character is outside the allowlist or exceeds maxLen.
+ */
+export function rebuildFromAlphabet(
+  raw: string,
+  alphabet: string,
+  maxLen: number
+): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > maxLen) {
+    return null;
+  }
+  let clean = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const idx = alphabet.indexOf(raw[i]!);
+    if (idx === -1) return null;
+    clean += alphabet[idx]!;
+  }
+  return clean;
+}
+
+/**
+ * Filters a string down to characters from a compile-time constant alphabet (replacing
+ * disallowed characters with `replacement`, which must itself be a literal).
+ */
+export function filterToAlphabet(
+  raw: string,
+  alphabet: string,
+  maxLen: number,
+  replacement = ''
+): string {
+  if (typeof raw !== 'string') return '';
+  const limit = Math.min(raw.length, maxLen);
+  let clean = '';
+  for (let i = 0; i < limit; i += 1) {
+    const idx = alphabet.indexOf(raw[i]!);
+    if (idx !== -1) {
+      clean += alphabet[idx]!;
+    } else if (replacement) {
+      clean += replacement;
+    }
+  }
+  return clean;
+}
+
+/**
+ * Validates and cleanly reconstructs an npm package name from a constant allowlist alphabet.
+ */
+export function sanitizePackageName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!isValidPackageName(trimmed)) return null;
+  return rebuildFromAlphabet(trimmed, SAFE_PKG_NAME_ALPHABET, 214);
+}
+
 let cachedPackageMeta: { name: string; version: string } | null = null;
 
 export function getInstalledPackageMetadata(): { name: string; version: string } {
@@ -32,14 +102,9 @@ export function getInstalledPackageMetadata(): { name: string; version: string }
   try {
     const raw = fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8');
     const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown };
-    const name =
-      typeof parsed.name === 'string' && NPM_PACKAGE_NAME_RX.test(parsed.name.trim())
-        ? parsed.name.trim()
-        : '@shadow-software-platform/numberone';
-    const version =
-      typeof parsed.version === 'string' && SEMVER_RX.test(parsed.version.trim())
-        ? parsed.version.trim().replace(/^v/, '')
-        : '1.2.0';
+    const name = sanitizePackageName(parsed.name) ?? '@shadow-software-platform/numberone';
+    const parsedVer = typeof parsed.version === 'string' ? parseSemver(parsed.version) : null;
+    const version = parsedVer ? parsedVer.normalized : '1.2.0';
     cachedPackageMeta = { name, version };
     return cachedPackageMeta;
   } catch {
@@ -75,21 +140,33 @@ export function parseSemver(raw: string): ParsedSemver | null {
     return null;
   }
 
-  const prerelease = m[4] ? m[4].split('.') : [];
-  for (const ident of prerelease) {
-    // SemVer 2.0.0 forbids leading zeros on numeric prerelease identifiers
-    if (/^\d+$/.test(ident) && ident.length > 1 && ident.startsWith('0')) {
-      return null;
+  const prerelease: string[] = [];
+  if (m[4]) {
+    for (const ident of m[4].split('.')) {
+      // SemVer 2.0.0 forbids leading zeros on numeric prerelease identifiers
+      if (/^\d+$/.test(ident) && ident.length > 1 && ident.startsWith('0')) {
+        return null;
+      }
+      const cleanIdent = rebuildFromAlphabet(ident, SAFE_SEMVER_IDENT_ALPHABET, 64);
+      if (!cleanIdent) return null;
+      prerelease.push(cleanIdent);
     }
   }
-  const build = m[5] ? m[5].split('.') : [];
+  const build: string[] = [];
+  if (m[5]) {
+    for (const ident of m[5].split('.')) {
+      const cleanIdent = rebuildFromAlphabet(ident, SAFE_SEMVER_IDENT_ALPHABET, 64);
+      if (!cleanIdent) return null;
+      build.push(cleanIdent);
+    }
+  }
   const normalized =
     `${major}.${minor}.${patch}` +
     (prerelease.length > 0 ? `-${prerelease.join('.')}` : '') +
     (build.length > 0 ? `+${build.join('.')}` : '');
 
   return {
-    raw: trimmed,
+    raw: normalized,
     normalized,
     major,
     minor,

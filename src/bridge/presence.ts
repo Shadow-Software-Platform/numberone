@@ -10,9 +10,14 @@ import {
 } from '../utils/fs-helpers.js';
 import { isProcessAlive, readProcStartTicks } from '../utils/lock.js';
 import { redactSecrets } from '../utils/redactor.js';
+import { filterToAlphabet } from './semver.js';
 import { BridgeClientInfo, BridgeTopic, BridgeTopicSchema, BridgeTransportKind } from './types.js';
 
 const SAFE_CLIENT_ID_RX = /^[A-Za-z0-9._-]{1,96}$/;
+const SAFE_CLIENT_ID_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-';
+const SAFE_HARNESS_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/:- ';
 
 const PresenceFileSchema = z.object({
   clientId: z.string().min(1).max(96),
@@ -27,11 +32,48 @@ const PresenceFileSchema = z.object({
 });
 
 function sanitizeClientId(raw: string): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96);
+  const cleaned = filterToAlphabet(raw, SAFE_CLIENT_ID_ALPHABET, 96, '_');
   if (!cleaned || cleaned === '.' || cleaned === '..' || !SAFE_CLIENT_ID_RX.test(cleaned)) {
     return `client-${process.pid}-${Date.now()}`;
   }
   return cleaned;
+}
+
+function sanitizeHarnessName(raw: string): string {
+  const cleaned = filterToAlphabet(redactSecrets(raw), SAFE_HARNESS_ALPHABET, 128).trim();
+  return cleaned || 'unknown';
+}
+
+function normalizeTransport(raw: BridgeTransportKind): BridgeTransportKind {
+  switch (raw) {
+    case 'in-process':
+      return 'in-process';
+    case 'mcp':
+      return 'mcp';
+    case 'socket':
+      return 'socket';
+    case 'sse':
+      return 'sse';
+    case 'cli':
+      return 'cli';
+  }
+}
+
+function normalizeTopicsList(topics: BridgeTopic[]): BridgeTopic[] {
+  const out = new Set<BridgeTopic>();
+  for (const t of topics) {
+    if (t === 'lessons') out.add('lessons');
+    else if (t === 'updates') out.add('updates');
+    else if (t === 'directives') out.add('directives');
+    else if (t === 'stream') out.add('stream');
+  }
+  return Array.from(out);
+}
+
+function normalizeIsoTimestamp(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : fallback;
 }
 
 export function getBridgeClientsDir(store: StreamStore): string {
@@ -82,14 +124,14 @@ export function writeHarnessPresence(
   const safeId = sanitizeClientId(input.clientId);
   const info: BridgeClientInfo = {
     clientId: safeId,
-    harness: redactSecrets(input.harness).slice(0, 128) || 'unknown',
-    transport: input.transport,
+    harness: sanitizeHarnessName(input.harness),
+    transport: normalizeTransport(input.transport),
     pid: process.pid,
     procStartTicks: readProcStartTicks(process.pid),
-    connectedAt: input.connectedAt ?? now,
+    connectedAt: normalizeIsoTimestamp(input.connectedAt, now),
     lastSeenAt: now,
     lastDeliveredSeq: Math.max(0, Math.floor(input.lastDeliveredSeq ?? 0)),
-    topics: Array.from(new Set(input.topics))
+    topics: normalizeTopicsList(input.topics)
   };
   const filePath = resolveClientPresencePath(store, safeId);
   atomicWriteJsonSync(filePath, info, 0o600);

@@ -268,11 +268,11 @@ function printOutput(data: unknown, asJson: boolean): void {
 }
 
 function printError(message: string, asJson: boolean): void {
-  const safe = redactSecrets(message);
+  const safe = redactSecrets(message).replace(/[\r\n\u2028\u2029]/g, ' ');
   if (asJson) {
     process.stderr.write(JSON.stringify({ error: safe }) + '\n');
   } else {
-    console.error(safe);
+    process.stderr.write(safe + '\n');
   }
 }
 

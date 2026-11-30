@@ -13,11 +13,15 @@ import {
 import { redactSecrets } from '../utils/redactor.js';
 import {
   compareSemver,
+  filterToAlphabet,
   getInstalledNumberOneVersion,
   getInstalledPackageName,
   isNewerVersion,
   isValidPackageName,
-  parseSemver
+  parseSemver,
+  rebuildFromAlphabet,
+  sanitizePackageName,
+  stripTrailingSlashes
 } from './semver.js';
 import {
   AnnounceReleaseInput,
@@ -36,6 +40,19 @@ export const DEFAULT_GITHUB_API_URL = 'https://api.github.com';
 export const DEFAULT_GITHUB_REPO = 'Shadow-Software-Platform/numberone';
 const SAFE_GITHUB_REPO_RX = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const SAFE_SHA256_OR_SRI_RX = /^(?:[a-f0-9]{40,128}|sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128})$/i;
+
+const SAFE_URL_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&\'()*+,;=%';
+const SAFE_CHECKSUM_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=-';
+const SAFE_TAG_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-';
+const SAFE_REPO_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-/';
+const SAFE_HARNESS_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/:- ';
+const SAFE_NOTES_ALPHABET =
+  ' \t\n!"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~—–…‘’“”•·→←✓✔';
 
 interface CandidateRelease {
   version: string;
@@ -65,17 +82,79 @@ function sanitizeOptionalUrl(raw: unknown, allowPrivateHosts: boolean): string |
       allowPrivateHosts,
       requireHttps: !allowPrivateHosts
     });
-    return parsed.toString();
+    return rebuildFromAlphabet(parsed.toString(), SAFE_URL_ALPHABET, 2048) ?? undefined;
   } catch {
     return undefined;
   }
+}
+
+function sanitizeEndpointUrl(
+  raw: unknown,
+  options: { allowPrivateHosts: boolean; requireHttps: boolean }
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = validateHttpUrl(trimmed, {
+    allowPrivateHosts: options.allowPrivateHosts,
+    requireHttps: options.requireHttps
+  });
+  return rebuildFromAlphabet(parsed.toString(), SAFE_URL_ALPHABET, 2048) ?? undefined;
 }
 
 function sanitizeOptionalChecksum(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed || !SAFE_SHA256_OR_SRI_RX.test(trimmed)) return undefined;
-  return trimmed;
+  return rebuildFromAlphabet(trimmed, SAFE_CHECKSUM_ALPHABET, 160) ?? undefined;
+}
+
+function sanitizeSafeTag(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  return rebuildFromAlphabet(trimmed, SAFE_TAG_ALPHABET, 96) ?? fallback;
+}
+
+function sanitizeGithubRepoSlug(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!SAFE_GITHUB_REPO_RX.test(trimmed)) return null;
+  return rebuildFromAlphabet(trimmed, SAFE_REPO_ALPHABET, 201);
+}
+
+function sanitizeReleaseNotes(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const redacted = redactSecrets(raw).slice(0, 4000);
+  const cleaned = filterToAlphabet(redacted, SAFE_NOTES_ALPHABET, 4000);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function sanitizeIsoDate(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? new Date(ts).toISOString() : fallback;
+}
+
+function normalizeReleaseSource(raw: unknown): ReleaseRecord['source'] {
+  switch (raw) {
+    case 'npm':
+      return 'npm';
+    case 'github':
+      return 'github';
+    case 'custom-feed':
+      return 'custom-feed';
+    case 'release-workflow':
+      return 'release-workflow';
+    default:
+      return 'manual';
+  }
+}
+
+function sanitizeHarnessLabel(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = filterToAlphabet(redactSecrets(raw), SAFE_HARNESS_ALPHABET, 128).trim();
+  return cleaned || fallback;
 }
 
 function buildInstallCommand(packageName: string, version: string): string {
@@ -107,16 +186,20 @@ async function fetchCustomFeedCandidate(
   options: { allowPrivateHosts: boolean; requireHttps: boolean; timeoutMs: number },
   etagCache?: Map<string, EtagCacheEntry>
 ): Promise<CandidateRelease | null> {
+  const cleanFeedUrl = sanitizeEndpointUrl(feedUrl, options);
+  if (!cleanFeedUrl) {
+    throw new Error('Invalid custom release feed URL');
+  }
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'User-Agent': `numberone-bridge/${getInstalledNumberOneVersion()}`
   };
-  const cached = etagCache?.get(feedUrl);
+  const cached = etagCache?.get(cleanFeedUrl);
   if (cached?.etag) {
     headers['If-None-Match'] = cached.etag;
   }
 
-  const res = await resilientFetch(feedUrl, {
+  const res = await resilientFetch(cleanFeedUrl, {
     method: 'GET',
     headers,
     timeoutMs: options.timeoutMs,
@@ -160,7 +243,7 @@ async function fetchCustomFeedCandidate(
 
   const etag = res.headers.get('etag');
   if (etag && etagCache) {
-    etagCache.set(feedUrl, { etag, candidate });
+    etagCache.set(cleanFeedUrl, { etag, candidate });
   }
   return candidate;
 }
@@ -207,8 +290,16 @@ async function fetchNpmCandidate(
   options: { allowPrivateHosts: boolean; requireHttps: boolean; timeoutMs: number },
   etagCache?: Map<string, EtagCacheEntry>
 ): Promise<CandidateRelease | null> {
-  const base = registryUrl.replace(/\/+$/, '');
-  const encodedPkg = encodeURIComponent(packageName).replace(/%40/g, '@');
+  const cleanRegistryUrl = sanitizeEndpointUrl(registryUrl, options);
+  if (!cleanRegistryUrl) {
+    throw new Error('Invalid npm registry URL');
+  }
+  const cleanPackageName = sanitizePackageName(packageName);
+  if (!cleanPackageName) {
+    throw new Error(`Invalid npm package name: "${packageName}"`);
+  }
+  const base = stripTrailingSlashes(cleanRegistryUrl);
+  const encodedPkg = encodeURIComponent(cleanPackageName).replace(/%40/g, '@');
   const distTagUrl = `${base}/${encodedPkg}/${encodeURIComponent(channel)}`;
 
   const headers: Record<string, string> = {
@@ -328,13 +419,18 @@ async function fetchGitHubReleaseCandidate(
   options: { allowPrivateHosts: boolean; requireHttps: boolean; timeoutMs: number },
   etagCache?: Map<string, EtagCacheEntry>
 ): Promise<CandidateRelease | null> {
-  if (!SAFE_GITHUB_REPO_RX.test(githubRepo)) {
+  const cleanRepo = sanitizeGithubRepoSlug(githubRepo);
+  if (!cleanRepo) {
     throw new Error(`Invalid GitHub repository slug: "${githubRepo}"`);
   }
-  const base = githubApiBaseUrl.replace(/\/+$/, '');
+  const cleanApiBase = sanitizeEndpointUrl(githubApiBaseUrl, options);
+  if (!cleanApiBase) {
+    throw new Error('Invalid GitHub API base URL');
+  }
+  const base = stripTrailingSlashes(cleanApiBase);
   const endpoint = includePrereleases
-    ? `${base}/repos/${githubRepo}/releases?per_page=10`
-    : `${base}/repos/${githubRepo}/releases/latest`;
+    ? `${base}/repos/${cleanRepo}/releases?per_page=10`
+    : `${base}/repos/${cleanRepo}/releases/latest`;
 
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
@@ -478,22 +574,28 @@ export function announceNumberOneRelease(
     throw new Error(`Invalid SemVer release version: "${input.version}"`);
   }
   const version = parsedVer.normalized;
-  const packageName = input.packageName?.trim() || getInstalledPackageName();
-  if (!isValidPackageName(packageName)) {
-    throw new Error(`Invalid npm package name: "${packageName}"`);
+  const packageName =
+    input.packageName !== undefined
+      ? sanitizePackageName(input.packageName)
+      : getInstalledPackageName();
+  if (!packageName) {
+    throw new Error(`Invalid npm package name: "${input.packageName}"`);
   }
 
   const currentVersion = getInstalledNumberOneVersion();
-  const isPrerelease = input.isPrerelease ?? parsedVer.isPrerelease;
-  const npmTag = input.npmTag?.trim() || (isPrerelease ? 'next' : 'latest');
-  const releaseTag = input.releaseTag?.trim() || `v${version}`;
-  const source: ReleaseRecord['source'] = input.source ?? 'manual';
+  const isPrerelease = Boolean(input.isPrerelease ?? parsedVer.isPrerelease);
+  const npmTag = sanitizeSafeTag(input.npmTag, isPrerelease ? 'next' : 'latest');
+  const releaseTag = sanitizeSafeTag(input.releaseTag, `v${version}`);
+  const source = normalizeReleaseSource(input.source);
   const allowPrivate = process.env.N1_ALLOW_PRIVATE_HOSTS === '1';
   const releaseUrl = sanitizeOptionalUrl(input.releaseUrl, allowPrivate);
   const tarballUrl = sanitizeOptionalUrl(input.tarballUrl, allowPrivate);
   const checksumSha256 = sanitizeOptionalChecksum(input.checksumSha256);
-  const releaseNotes = input.releaseNotes ? redactSecrets(input.releaseNotes).slice(0, 4000) : undefined;
+  const releaseNotes = sanitizeReleaseNotes(input.releaseNotes);
   const installCommand = buildInstallCommand(packageName, version);
+  const nowIso = new Date().toISOString();
+  const releasedAt = sanitizeIsoDate(input.releasedAt, nowIso);
+  const harness = sanitizeHarnessLabel(input.harness, 'bridge');
 
   if (store.isInitialized() && !input.force) {
     const state = replayEngine.getCurrentState();
@@ -514,7 +616,7 @@ export function announceNumberOneRelease(
       id: 'bridge',
       name: 'Bridge Officer (Release & Continuous Delivery)'
     },
-    harness: input.harness ?? 'bridge',
+    harness,
     summary: `Number One v${version} released (${npmTag}, installed: v${currentVersion})`,
     tags: Array.from(
       new Set([
@@ -538,7 +640,7 @@ export function announceNumberOneRelease(
       installCommand,
       releaseNotes,
       source,
-      releasedAt: input.releasedAt ?? new Date().toISOString()
+      releasedAt
     }
   });
 
@@ -555,7 +657,7 @@ export function announceNumberOneRelease(
     releaseNotes,
     source,
     announcedAt: event.timestamp,
-    releasedAt: input.releasedAt ?? event.timestamp,
+    releasedAt,
     eventId: event.id,
     seq: event.seq
   };
@@ -581,12 +683,15 @@ export async function checkForNumberOneUpdates(
   const checkedAt = new Date().toISOString();
   const cfg = store.readConfig()?.bridge?.releaseWatch;
   const currentVersion = options.currentVersionOverride ?? getInstalledNumberOneVersion();
-  const packageName = options.packageName ?? cfg?.packageName ?? getInstalledPackageName();
-  if (!isValidPackageName(packageName)) {
-    throw new Error(`Invalid packageName for Number One update check: "${packageName}"`);
+  const rawPackageName = options.packageName ?? cfg?.packageName ?? getInstalledPackageName();
+  const packageName = sanitizePackageName(rawPackageName);
+  if (!packageName) {
+    throw new Error(`Invalid packageName for Number One update check: "${rawPackageName}"`);
   }
 
-  const githubRepo = options.githubRepo ?? cfg?.githubRepo ?? DEFAULT_GITHUB_REPO;
+  const githubRepo =
+    sanitizeGithubRepoSlug(options.githubRepo ?? cfg?.githubRepo ?? DEFAULT_GITHUB_REPO) ??
+    DEFAULT_GITHUB_REPO;
   const channel: 'latest' | 'next' | 'beta' | 'rc' = isAllowedChannel(options.channel)
     ? options.channel
     : isAllowedChannel(cfg?.channel)

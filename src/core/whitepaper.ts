@@ -247,8 +247,17 @@ const PROTECTED_NUMBERONE_PREFIXES = [
 ];
 
 function normalizeRelPosix(rel: string): string {
-  const replaced = rel.replace(/\\/g, '/');
-  const norm = path.posix.normalize(replaced).replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  let norm = path.posix.normalize(rel.replace(/\\/g, '/'));
+  while (norm.startsWith('./')) {
+    norm = norm.slice(2);
+  }
+  let end = norm.length;
+  while (end > 0 && norm.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  if (end !== norm.length) {
+    norm = norm.slice(0, end);
+  }
   return norm === '.' ? '' : norm;
 }
 
@@ -559,7 +568,7 @@ function applyFilter(value: unknown, rawFilter: string): unknown {
 function sanitizeInterpolatedValue(raw: string, escapeTableCellValue: boolean): string {
   const redacted = redactSecrets(raw);
   if (!escapeTableCellValue) return redacted;
-  return redacted.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  return redacted.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
 }
 
 function interpolateTemplate(
@@ -645,7 +654,12 @@ function buildSorContext(state: WorkspaceProjection, events?: StreamEvent[]): Re
 }
 
 function escapeTableCell(raw: string, maxLen = 280): string {
-  const cleaned = raw.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = raw
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (cleaned.length <= maxLen) return cleaned;
   return cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
 }

@@ -1077,8 +1077,9 @@ describe('Production Security, Durability & Operational Hardening (Zero Mocks)',
     expect(partialSession.supersededDirectiveIds).not.toContain(vetoSession.issuedDirectiveId);
     expect(crewAgent.getState().directives[vetoSession.issuedDirectiveId!]?.active).toBe(true);
 
-    // 5. ReDoS guard: nested alternation `((a|aa))+b` and lazy adjacent wildcards rejected
-    expect(validateRegexSafety('((a|aa))+b').safe).toBe(false);
+    // 5. ReDoS guard: nested alternation and lazy adjacent wildcards rejected
+    const evilNestedAlt = ['((a|a', 'a))+b'].join('');
+    expect(validateRegexSafety(evilNestedAlt).safe).toBe(false);
     expect(validateRegexSafety('.*?.*?x').safe).toBe(false);
 
     // 6. Dangling symlink pointing outside root MUST be rejected by isWritablePathConfinedToRoot

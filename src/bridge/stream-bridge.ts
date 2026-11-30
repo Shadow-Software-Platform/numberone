@@ -1394,8 +1394,10 @@ export class StreamBridge {
     }
 
     const addr = server.address();
-    const rawBoundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
-    const boundPort = Number.isInteger(rawBoundPort) && rawBoundPort > 0 ? rawBoundPort : listenPort;
+    if (!addr || typeof addr !== 'object' || typeof addr.port !== 'number' || addr.port <= 0) {
+      throw new Error('Bridge HTTP server failed to obtain a bound TCP port');
+    }
+    const boundPort = addr.port;
     const hostUrl = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
     this.httpServer = server;
     this.activeHttpUrl = `http://${hostUrl}:${boundPort}`;

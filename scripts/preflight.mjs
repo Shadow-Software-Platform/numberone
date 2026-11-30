@@ -602,7 +602,7 @@ export function installPrePushHook(rootDir) {
   ].join('\n');
 
   let fd;
-  let existed = true;
+  let existed;
   try {
     fd = fs.openSync(hookPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o755);
     existed = false;

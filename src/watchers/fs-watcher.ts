@@ -281,6 +281,15 @@ export class WorkspaceFsWatcher {
   }
 
   public stop(flush = true): void {
+    this.running = false;
+    for (const watcher of this.dirWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.dirWatchers.clear();
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -292,15 +301,6 @@ export class WorkspaceFsWatcher {
         // best-effort final flush on shutdown
       }
     }
-    this.running = false;
-    for (const watcher of this.dirWatchers.values()) {
-      try {
-        watcher.close();
-      } catch {
-        // ignore
-      }
-    }
-    this.dirWatchers.clear();
   }
 
   private pruneDeletedDirWatcher(relDir: string): void {
@@ -341,7 +341,7 @@ export class WorkspaceFsWatcher {
 
     try {
       const watcher = fs.watch(absDir, { persistent: this.persistent }, (_eventType, filename) => {
-        if (!filename) return;
+        if (!this.running || !filename) return;
         const name = filename.toString();
         const childRel = relDir ? `${relDir}/${name}` : name;
         const normalized = childRel.replace(/\\/g, '/');
@@ -391,6 +391,7 @@ export class WorkspaceFsWatcher {
   }
 
   private schedulePath(relPath: string): void {
+    if (!this.running) return;
     this.pendingPaths.add(relPath);
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(() => {
@@ -406,69 +407,106 @@ export class WorkspaceFsWatcher {
     }, this.debounceMs);
   }
 
+  private isAbsentOrNonFile(relPath: string): boolean {
+    const abs = path.join(this.store.workspaceRoot, relPath);
+    try {
+      const st = fs.lstatSync(abs);
+      return !st.isFile() || st.isSymbolicLink();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return code === 'ENOENT' || code === 'ENOTDIR';
+    }
+  }
+
   public flushPending(): StreamEvent[] {
     const paths = Array.from(this.pendingPaths).sort();
     this.pendingPaths.clear();
     const emitted: StreamEvent[] = [];
+    const completedPaths = new Set<string>();
 
     const created = new Map<string, CachedFile>();
     const deleted = new Map<string, CachedFile>();
     const modified: Array<{ rel: string; prev: CachedFile; curr: CachedFile }> = [];
 
     for (const rel of paths) {
-      if (this.ignore.shouldIgnore(rel, false)) continue;
+      if (this.ignore.shouldIgnore(rel, false)) {
+        completedPaths.add(rel);
+        continue;
+      }
       const prev = this.snapshot.get(rel) ?? null;
       const curr = this.readFileState(rel);
 
       if (!prev && curr) {
         created.set(rel, curr);
       } else if (prev && !curr) {
-        deleted.set(rel, prev);
+        // Distinguish genuinely deleted files from files that grew past the 512 KB capture cap
+        if (this.isAbsentOrNonFile(rel)) {
+          deleted.set(rel, prev);
+        } else {
+          completedPaths.add(rel);
+        }
       } else if (prev && curr && prev.hash !== curr.hash) {
         modified.push({ rel, prev, curr });
+      } else {
+        completedPaths.add(rel);
       }
     }
 
-    for (const [oldPath, oldInfo] of Array.from(deleted.entries())) {
-      const match = Array.from(created.entries()).find(([, newInfo]) => newInfo.hash === oldInfo.hash);
-      if (match) {
-        const [newPath, newInfo] = match;
-        deleted.delete(oldPath);
-        created.delete(newPath);
-        const ev = this.emitRenameEvent(oldPath, newPath, newInfo, 'live-watch');
-        // Mutate snapshot ONLY after store.append() succeeded
-        this.deleteSnapshotEntry(oldPath);
-        this.setSnapshotEntry(newPath, newInfo);
+    try {
+      for (const [oldPath, oldInfo] of Array.from(deleted.entries())) {
+        const match = Array.from(created.entries()).find(([, newInfo]) => newInfo.hash === oldInfo.hash);
+        if (match) {
+          const [newPath, newInfo] = match;
+          deleted.delete(oldPath);
+          created.delete(newPath);
+          const ev = this.emitRenameEvent(oldPath, newPath, newInfo, 'live-watch');
+          // Mutate snapshot ONLY after store.append() succeeded
+          this.deleteSnapshotEntry(oldPath);
+          this.setSnapshotEntry(newPath, newInfo);
+          completedPaths.add(oldPath);
+          completedPaths.add(newPath);
+          emitted.push(ev);
+        }
+      }
+
+      for (const [rel, curr] of created.entries()) {
+        const ev = this.emitFileEvent('fs.created', rel, null, curr, 'live-watch');
+        this.setSnapshotEntry(rel, curr);
+        completedPaths.add(rel);
         emitted.push(ev);
       }
-    }
 
-    for (const [rel, curr] of created.entries()) {
-      const ev = this.emitFileEvent('fs.created', rel, null, curr, 'live-watch');
-      this.setSnapshotEntry(rel, curr);
-      emitted.push(ev);
-    }
+      for (const mod of modified) {
+        const ev = this.emitFileEvent('fs.modified', mod.rel, mod.prev, mod.curr, 'live-watch');
+        this.setSnapshotEntry(mod.rel, mod.curr);
+        completedPaths.add(mod.rel);
+        emitted.push(ev);
+      }
 
-    for (const mod of modified) {
-      const ev = this.emitFileEvent('fs.modified', mod.rel, mod.prev, mod.curr, 'live-watch');
-      this.setSnapshotEntry(mod.rel, mod.curr);
-      emitted.push(ev);
-    }
-
-    for (const [rel, prev] of deleted.entries()) {
-      const ev = this.store.append({
-        type: 'fs.deleted',
-        actor: { kind: 'watcher', id: 'fs-watcher', name: 'Workspace Watcher' },
-        harness: 'watcher',
-        sessionId: this.sessionId,
-        summary: `Deleted ${rel}`,
-        affectedPaths: [rel],
-        tags: ['fs', 'live-watch'],
-        payload: { path: rel, previousHash: prev.hash, previousSize: prev.size }
-      });
-      this.deleteSnapshotEntry(rel);
-      emitted.push(ev);
-      this.onEvent?.(ev);
+      for (const [rel, prev] of deleted.entries()) {
+        const ev = this.store.append({
+          type: 'fs.deleted',
+          actor: { kind: 'watcher', id: 'fs-watcher', name: 'Workspace Watcher' },
+          harness: 'watcher',
+          sessionId: this.sessionId,
+          summary: `Deleted ${rel}`,
+          affectedPaths: [rel],
+          tags: ['fs', 'live-watch'],
+          payload: { path: rel, previousHash: prev.hash, previousSize: prev.size }
+        });
+        this.deleteSnapshotEntry(rel);
+        completedPaths.add(rel);
+        emitted.push(ev);
+        this.onEvent?.(ev);
+      }
+    } catch (err) {
+      // Re-queue unprocessed paths so transient store errors never drop file events
+      for (const p of paths) {
+        if (!completedPaths.has(p)) {
+          this.pendingPaths.add(p);
+        }
+      }
+      throw err;
     }
 
     return emitted;

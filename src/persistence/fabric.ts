@@ -50,14 +50,43 @@ export class PersistenceFabric {
   public loadAdaptersFromConfig(config: NumberOneConfig | null): void {
     this.adapters.length = 0;
     if (!config) return;
+    const allowPrivateHostOptIn = process.env.N1_ALLOW_PRIVATE_HOSTS === '1';
     if (config.persistence.directory?.enabled) {
-      this.adapters.push(new DirectoryPersistenceAdapter(config.persistence.directory));
+      try {
+        this.adapters.push(new DirectoryPersistenceAdapter(config.persistence.directory));
+      } catch {
+        // Ignore malformed directory adapter config rather than crashing initialization
+      }
     }
     if (config.persistence.github?.enabled) {
-      this.adapters.push(new GitHubPersistenceAdapter(config.persistence.github));
+      try {
+        const ghCfg = config.persistence.github as typeof config.persistence.github & {
+          allowPrivateHosts?: unknown;
+        };
+        this.adapters.push(
+          new GitHubPersistenceAdapter({
+            ...ghCfg,
+            allowPrivateHosts: Boolean(ghCfg.allowPrivateHosts === true && allowPrivateHostOptIn)
+          })
+        );
+      } catch {
+        // Ignore malformed GitHub adapter config rather than crashing initialization
+      }
     }
     if (config.persistence.jira?.enabled) {
-      this.adapters.push(new JiraPersistenceAdapter(config.persistence.jira));
+      try {
+        const jiraCfg = config.persistence.jira as typeof config.persistence.jira & {
+          allowPrivateHosts?: unknown;
+        };
+        this.adapters.push(
+          new JiraPersistenceAdapter({
+            ...jiraCfg,
+            allowPrivateHosts: Boolean(jiraCfg.allowPrivateHosts === true && allowPrivateHostOptIn)
+          })
+        );
+      } catch {
+        // Ignore malformed Jira adapter config rather than crashing initialization
+      }
     }
   }
 
@@ -70,7 +99,7 @@ export class PersistenceFabric {
   }
 
   public readLedger(): SyncLedger {
-    return readJsonSafe<SyncLedger>(this.ledgerPath) ?? createEmptyLedger();
+    return readJsonSafe<SyncLedger>(this.ledgerPath, 20 * 1024 * 1024, this.store.syncDir) ?? createEmptyLedger();
   }
 
   private writeLedger(ledger: SyncLedger): void {
@@ -126,10 +155,9 @@ export class PersistenceFabric {
             if (!sawFailure) report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
             continue;
           }
-          const backendFallbackFields =
-            existingEntry?.fallbackOnlyFieldsByBackend?.[adapter.backend] ??
-            existingEntry?.fallbackOnlyFields ??
-            [];
+          const backendFallbackFields = existingEntry?.fallbackOnlyFieldsByBackend
+            ? (existingEntry.fallbackOnlyFieldsByBackend[adapter.backend] ?? [])
+            : (existingEntry?.fallbackOnlyFields ?? []);
           if (
             existingEntry &&
             backendFallbackFields.includes('fullEvent') &&
@@ -406,11 +434,17 @@ export class PersistenceFabric {
             continue;
           }
           checkedCount++;
-          const res = await adapter.verifyRemoteRef(ev, ref);
-          if (res.ok) {
-            validCount++;
-          } else {
-            driftErrors.push(res.reason ?? `Remote verification failed for ${ev.id}`);
+          try {
+            const res = await adapter.verifyRemoteRef(ev, ref);
+            if (res.ok) {
+              validCount++;
+            } else {
+              driftErrors.push(res.reason ?? `Remote verification failed for ${ev.id}`);
+            }
+          } catch (err) {
+            driftErrors.push(
+              `Remote verification threw for ${ev.id}: ${err instanceof Error ? err.message : String(err)}`
+            );
           }
         }
 

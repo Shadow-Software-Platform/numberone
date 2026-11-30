@@ -432,13 +432,17 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(lock.name).toBe('@shadow-software-platform/numberone');
     expect(lock.packages?.['']?.name).toBe('@shadow-software-platform/numberone');
     expect(pkg.version).toMatch(/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/);
+    expect(lock.version).toBe(pkg.version);
+    expect(lock.packages?.['']?.version).toBe(pkg.version);
     expect(pkg.publishConfig).toEqual({ access: 'public' });
     expect(pkg.repository?.url).toBe('git+https://github.com/Shadow-Software-Platform/numberone.git');
     expect(pkg.bin).toEqual({
       numberone: 'dist/cli.js',
       n1: 'dist/cli.js'
     });
-    expect(pkg.files).toEqual(expect.arrayContaining(['dist', 'README.md', 'LICENSE', 'NOTICE']));
+    expect(pkg.files).toEqual(
+      expect.arrayContaining(['dist', '!dist/**/*.map', 'README.md', 'LICENSE', 'NOTICE'])
+    );
   });
 
   it('hardens .github/workflows/release.yml for OIDC Trusted Publishing, NPM_TOKEN bootstrap, dry-run dispatch, and zero script injection', () => {
@@ -486,5 +490,73 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(out).toContain('@shadow-software-platform/numberone@1.0.0');
     expect(out).toContain('@shadow-software-platform/numberone@1.0.1');
   });
+
+  it('classifies grouped single-package Dependabot minor/patch PRs (PR #17 shape) as READY_TO_MERGE', () => {
+    const payload = {
+      pkgJson: {
+        dependencies: { zod: '^4.6.7' },
+        devDependencies: { '@types/node': '^26.6.6', typescript: '^7.0.2' }
+      },
+      pr: {
+        number: 17,
+        title: 'build(deps-dev): bump @types/node',
+        body: [
+          'Bumps `@types/node` from 26.6.6 to 26.6.7.',
+          '```yaml',
+          'updated-dependencies:',
+          '- dependency-name: "@types/node"',
+          '  dependency-version: 26.6.7',
+          '  dependency-type: direct:development',
+          '  update-type: version-update:semver-patch',
+          '```'
+        ].join('\n'),
+        authorLogin: 'dependabot[bot]',
+        isDraft: false,
+        headRefName: 'dependabot/npm_and_yarn/minor-and-patch-8abf7ca31e',
+        mergeable: 'MERGEABLE',
+        files: ['package-lock.json'],
+        commits: VALID_COMMITS,
+        checks: VALID_CHECKS
+      }
+    };
+    const { status, result } = evalPolicyPayload(payload);
+    expect(status).toBe(0);
+    expect(result.policyEligible).toBe(true);
+    expect(result.status).toBe('READY_TO_MERGE');
+    expect(result.ecosystem).toBe('npm');
+  });
+
+  it('rejects job-only permissions, pull_request_target PR head checkouts, and ../ traversal in verify-workflows.mjs', () => {
+    const ws = createTempDir('n1-wf-hardening-');
+    writeFile(
+      ws,
+      '.github/workflows/bad.yml',
+      [
+        'name: Bad Workflow',
+        'on:',
+        '  pull_request_target:',
+        'jobs:',
+        '  test:',
+        '    runs-on: ubuntu-latest',
+        '    permissions:',
+        '      contents: read',
+        '    steps:',
+        '      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2',
+        '        with:',
+        '          ref: refs/pull/${{ github.event.pull_request.number }}/head',
+        '      - uses: org/repo/../../evil@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v1.0.0'
+      ].join('\n') + '\n'
+    );
+    const res = runNodeScript(VERIFY_SCRIPT, ['--root', ws, '--json']);
+    expect(res.status).toBe(1);
+    const report = JSON.parse(res.stdout);
+    expect(report.valid).toBe(false);
+    const codes = report.errors.map((e: { code: string }) => e.code);
+    expect(codes).toContain('missing-permissions');
+    expect(codes).toContain('unsafe-pull-request-target-checkout');
+    expect(codes).toContain('invalid-action-path');
+  });
 });
+
+
 

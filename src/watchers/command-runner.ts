@@ -217,6 +217,8 @@ export async function runWatchedCommand(
 
       let timeoutHandle: NodeJS.Timeout | null = null;
       let killHandle: NodeJS.Timeout | null = null;
+      let postExitPipeHandle: NodeJS.Timeout | null = null;
+      let settled = false;
       if (options.timeoutMs && options.timeoutMs > 0) {
         timeoutHandle = setTimeout(() => {
           timedOut = true;
@@ -230,29 +232,55 @@ export async function runWatchedCommand(
       const cleanup = () => {
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (killHandle) clearTimeout(killHandle);
+        if (postExitPipeHandle) clearTimeout(postExitPipeHandle);
         process.removeListener('SIGINT', onParentSigInt);
         process.removeListener('SIGTERM', onParentSigTerm);
       };
 
+      const finish = (code: number | null, sig: string | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ exitCode: code, signal: sig });
+      };
+
+      const safeWriteStream = (stream: NodeJS.WriteStream, chunk: Buffer) => {
+        try {
+          if (!stream.destroyed && stream.writable) {
+            stream.write(chunk);
+          }
+        } catch {
+          // Ignore broken pipe (EPIPE) on parent passthrough streams
+        }
+      };
+
       child.stdout?.on('data', (chunk: Buffer) => {
         stdoutBuf.appendBuffer(chunk);
-        if (!options.silent) process.stdout.write(chunk);
+        if (!options.silent) safeWriteStream(process.stdout, chunk);
       });
 
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrBuf.appendBuffer(chunk);
-        if (!options.silent) process.stderr.write(chunk);
+        if (!options.silent) safeWriteStream(process.stderr, chunk);
+      });
+
+      child.on('exit', (code, sig) => {
+        // If a backgrounded grandchild keeps stdout/stderr FDs open, prevent infinite hang
+        postExitPipeHandle = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code, sig);
+        }, 500);
+        postExitPipeHandle.unref();
       });
 
       child.on('close', (code, sig) => {
-        cleanup();
-        resolve({ exitCode: code, signal: sig });
+        finish(code, sig);
       });
 
       child.on('error', (err) => {
-        cleanup();
         stderrBuf.appendText(`\nSpawn error: ${err.message}`);
-        resolve({ exitCode: 127, signal: null });
+        finish(127, null);
       });
     }
   );
@@ -388,7 +416,7 @@ export function generateShellHook(
       '}',
       '__n1_precmd() {',
       '  local ec=$?',
-      '  if [ "$__N1_CMD_ACTIVE" -eq 1 ] && [ "$ec" -ne 0 ] && [ -n "$__N1_LAST_CMD" ] && [ -d ".numberone" ]; then',
+      '  if [ "$__N1_CMD_ACTIVE" -eq 1 ] && [ "$ec" -ne 0 ] && [ -n "$__N1_LAST_CMD" ] && [ -f ".numberone/config.json" ]; then',
       `    N1_SHELL_CMD="$__N1_LAST_CMD" N1_SHELL_EXIT="$ec" N1_SHELL_NAME="zsh" ${safeInvocation} record-shell-failure >/dev/null 2>&1 || true`,
       '  fi',
       '  __N1_CMD_ACTIVE=0',
@@ -412,7 +440,7 @@ export function generateShellHook(
     '}',
     '__n1_prompt_command() {',
     '  local ec=$?',
-    '  if [ "$__N1_CMD_ACTIVE" -eq 1 ] && [ "$ec" -ne 0 ] && [ -n "$__N1_LAST_CMD" ] && [ -d ".numberone" ]; then',
+    '  if [ "$__N1_CMD_ACTIVE" -eq 1 ] && [ "$ec" -ne 0 ] && [ -n "$__N1_LAST_CMD" ] && [ -f ".numberone/config.json" ]; then',
     `    N1_SHELL_CMD="$__N1_LAST_CMD" N1_SHELL_EXIT="$ec" N1_SHELL_NAME="bash" ${safeInvocation} record-shell-failure >/dev/null 2>&1 || true`,
     '  fi',
     '  __N1_CMD_ACTIVE=0',

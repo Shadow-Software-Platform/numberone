@@ -1,5 +1,6 @@
 import { RemoteRecordRef, StreamEvent } from '../core/types.js';
 import {
+  isTrustedHostForAmbientToken,
   readResponseTextBounded,
   resilientFetch,
   resolveScopedEnvVar
@@ -195,12 +196,17 @@ export class JiraPersistenceAdapter implements PersistenceAdapter {
   }
 
   private resolveAuthHeader(): string | null {
+    const trustedHost = isTrustedHostForAmbientToken(this.baseUrl, [
+      (h) => h.endsWith('.atlassian.net')
+    ]);
     const email =
       this.config.email ??
-      resolveScopedEnvVar(this.config.emailEnvVar, ['JIRA_'], ['JIRA_EMAIL']);
+      (trustedHost ? resolveScopedEnvVar(this.config.emailEnvVar, ['JIRA_'], ['JIRA_EMAIL']) : null);
     const token =
       this.config.apiToken ??
-      resolveScopedEnvVar(this.config.apiTokenEnvVar, ['JIRA_'], ['JIRA_API_TOKEN']);
+      (trustedHost
+        ? resolveScopedEnvVar(this.config.apiTokenEnvVar, ['JIRA_'], ['JIRA_API_TOKEN'])
+        : null);
     if (!email || !token) return null;
     return `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}`;
   }
@@ -332,7 +338,8 @@ export class JiraPersistenceAdapter implements PersistenceAdapter {
     if (event.affectedPaths.length > 0) {
       lines.push(`Affected Paths: ${event.affectedPaths.join(', ')}`, '');
     }
-    lines.push(`Payload: ${JSON.stringify(event.payload, null, 2).slice(0, 4000)}`, '');
+    const redactedPayloadPreview = redactSecrets(JSON.stringify(event.payload, null, 2)).slice(0, 4000);
+    lines.push(`Payload: ${redactedPayloadPreview}`, '');
     if (event.blobs.length > 0 || fallbackFields.length > 0) {
       lines.push(
         `Fallback Store Pointers (.numberone): ${event.blobs.map((b) => `${b.key}=${b.uri}`).join(', ') || 'none'}`,
@@ -386,6 +393,9 @@ export class JiraPersistenceAdapter implements PersistenceAdapter {
         event.type === 'chat.thinking')
     ) {
       const issueKey = existingEntityRef.externalKey.split('#')[0]!;
+      if (!SAFE_JIRA_ISSUE_KEY_RX.test(issueKey)) {
+        throw new Error(`Invalid Jira issue key in sync ledger: "${issueKey}"`);
+      }
       const comment = await this.request<{ id: string }>(
         'POST',
         `/rest/api/3/issue/${encodeURIComponent(issueKey)}/comment`,
@@ -444,10 +454,16 @@ export class JiraPersistenceAdapter implements PersistenceAdapter {
         type: event.type,
         hash: event.hash,
         prevHash: event.prevHash,
-        harness: event.harness,
-        sessionId: event.sessionId,
-        fallbackBlobs: event.blobs,
-        fallbackFields
+        harness: redactSecrets(event.harness),
+        sessionId: redactSecrets(event.sessionId),
+        fallbackBlobs: event.blobs.map((b) => ({
+          key: redactSecrets(b.key),
+          uri: b.uri,
+          sha256: b.sha256,
+          sizeBytes: b.sizeBytes,
+          contentType: b.contentType
+        })),
+        fallbackFields: fallbackFields.map((f) => redactSecrets(f))
       }
     ).catch(() => {});
 
@@ -460,7 +476,11 @@ export class JiraPersistenceAdapter implements PersistenceAdapter {
 
     if (event.causationId) {
       const parentRef = context.ledger.events[event.causationId]?.remotes.jira;
-      if (parentRef?.externalKey && !parentRef.externalKey.includes('#comment-')) {
+      if (
+        parentRef?.externalKey &&
+        !parentRef.externalKey.includes('#comment-') &&
+        SAFE_JIRA_ISSUE_KEY_RX.test(parentRef.externalKey)
+      ) {
         await this.request('POST', '/rest/api/3/issueLink', {
           type: { name: event.type === 'lesson.captured' ? 'Relates' : 'Causes' },
           inwardIssue: { key: parentRef.externalKey },

@@ -536,7 +536,7 @@ describe('Living Whitepaper Engine — Evidence Sync, Anti-Hallucination & Crypt
 
       const verifyRes = (await sendRpc(5, 'tools/call', {
         name: 'verify_whitepaper',
-        arguments: {}
+        arguments: { recordAuditEvent: true }
       })) as { result: { content: Array<{ text: string }> } };
       expect(JSON.parse(verifyRes.result.content[0]!.text).valid).toBe(true);
 
@@ -544,6 +544,21 @@ describe('Living Whitepaper Engine — Evidence Sync, Anti-Hallucination & Crypt
         uri: 'numberone://whitepaper-status'
       })) as { result: { contents: Array<{ text: string }> } };
       expect(JSON.parse(resRead.result.contents[0]!.text).valid).toBe(true);
+
+      // L4 MCP restrictions: overwrite: true MUST be rejected, and configPath outside .numberone/*.json MUST be rejected
+      const overwriteRes = (await sendRpc(7, 'tools/call', {
+        name: 'init_whitepaper',
+        arguments: { whitepaperPath: 'docs/WHITEPAPER.md', overwrite: true }
+      })) as { error?: { message: string } };
+      expect(overwriteRes.error).toBeDefined();
+      expect(overwriteRes.error!.message).toMatch(/overwrite/i);
+
+      const badCfgRes = (await sendRpc(8, 'tools/call', {
+        name: 'verify_whitepaper',
+        arguments: { configPath: 'docs/evil.json' }
+      })) as { error?: { message: string } };
+      expect(badCfgRes.error).toBeDefined();
+      expect(badCfgRes.error!.message).toMatch(/\.numberone/i);
     } finally {
       rl.close();
       child.stdin.end();
@@ -558,5 +573,183 @@ describe('Living Whitepaper Engine — Evidence Sync, Anti-Hallucination & Crypt
         });
       });
     }
+
+    // Confirm MCP sync/verify events were attributed to ai-agent (L4), not system
+    const agentAfterMcp = new NumberOneAgent(ws);
+    const wpEvents = agentAfterMcp.store
+      .readAllEvents()
+      .filter((e) => e.type === 'whitepaper.synced' || e.type === 'whitepaper.verified');
+    expect(wpEvents.length).toBeGreaterThanOrEqual(2);
+    for (const ev of wpEvents) {
+      expect(ev.actor.kind).toBe('ai-agent');
+    }
+  });
+
+  it('enforces whitepaper hardening: falsy-zero filters, sensitive file guards, protected targets, marker injection, table escaping/redaction, strict claims, and ledger schema/order/telemetry verification', () => {
+    const ws = createTempDir('n1-wp-hardening-');
+    const agent = new NumberOneAgent(ws);
+    agent.attach({ installHooks: false, installShims: false, backfillGitCommits: 0 });
+
+    const fakeGhp = 'ghp_' + 'abcdef1234567890abcdef1234567890abcd';
+    writeJson(path.join(ws, 'proofs/metrics.json'), {
+      bytes: 2097152,
+      kbytes: 4096,
+      score: 99.6,
+      nullVal: null,
+      emptyStr: '',
+      boolFalse: false,
+      noteWithPipeAndSecret: `col1 | col2\nline2 token=${fakeGhp}`
+    });
+    // Place sensitive files in sealed dir and root to verify auto-skip & rejection
+    fs.writeFileSync(path.join(ws, '.env'), `SECRET=${fakeGhp}\n`, 'utf8');
+    fs.writeFileSync(path.join(ws, 'proofs/.env'), `SECRET=${fakeGhp}\n`, 'utf8');
+    fs.writeFileSync(path.join(ws, 'proofs/credentials.json'), '{"secret":"nope"}\n', 'utf8');
+
+    const wpRel = 'docs/WHITEPAPER.md';
+    fs.mkdirSync(path.join(ws, 'docs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, wpRel),
+      [
+        '# Hardened Whitepaper',
+        '',
+        '<!-- N1_LIVING_BLOCK:FMT -->',
+        'old',
+        '<!-- /N1_LIVING_BLOCK:FMT -->',
+        '',
+        '<!-- N1_LIVING_BLOCK:TBL -->',
+        'old',
+        '<!-- /N1_LIVING_BLOCK:TBL -->',
+        ''
+      ].join('\n'),
+      'utf8'
+    );
+
+    const baseCfg: WhitepaperConfig = {
+      schemaVersion: 1,
+      whitepaperPath: wpRel,
+      markerPrefix: 'N1_LIVING_BLOCK',
+      receipts: { m: 'proofs/metrics.json' },
+      computed: {},
+      blocks: [
+        {
+          id: 'FMT',
+          kind: 'template',
+          lines: [
+            'Fixed0={{m.score | fixed:0}} MiB0={{m.bytes | mib:0}} KiB0={{m.kbytes | kib:0}}'
+          ]
+        },
+        {
+          id: 'TBL',
+          kind: 'receipt_table',
+          columns: [
+            { header: 'Name', align: 'left', template: '{{row.label}}' },
+            { header: 'Note', align: 'left', template: '{{rcpt.noteWithPipeAndSecret}}' }
+          ],
+          rows: [{ receipt: 'm', label: 'Metrics', staticFields: {} }]
+        }
+      ],
+      ledger: {
+        manifestPath: 'proofs/ledger_manifest.json',
+        schemaVersion: 'n1-ledger-v1',
+        sealedFiles: [wpRel],
+        sealedDirs: ['proofs'],
+        recursiveDirs: false,
+        excludePaths: [],
+        skipMissingOptionalFiles: false,
+        telemetry: {
+          score_int: '{{m.score | fixed:0}}'
+        }
+      },
+      claims: []
+    };
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), baseCfg);
+
+    // 1. Falsy-zero filters (`fixed:0`, `mib:0`, `kib:0`), table escaping (`|` & `\n`), secret redaction, and auto-skip of sensitive files in sealedDirs
+    const syncRes = agent.syncWhitepaper();
+    expect(syncRes.synced).toBe(true);
+    const wpContent = fs.readFileSync(path.join(ws, wpRel), 'utf8');
+    expect(wpContent).toContain('Fixed0=100 MiB0=2 KiB0=4');
+    expect(wpContent).not.toContain(fakeGhp);
+    expect(wpContent).toContain('col1 \\| col2 line2 token=[REDACTED:');
+
+    const ledgerPath = path.join(ws, 'proofs/ledger_manifest.json');
+    const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as {
+      schema_version: string;
+      files: Array<{ path: string; sha256: string; bytes: number }>;
+      audit_telemetry: Record<string, unknown>;
+      root_sha256: string;
+    };
+    expect(ledger.files.map((f) => f.path)).not.toContain('proofs/.env');
+    expect(ledger.files.map((f) => f.path)).not.toContain('proofs/credentials.json');
+    expect(agent.verifyWhitepaper().valid).toBe(true);
+
+    // 2. Tamper ledger schema_version, file ordering, and audit_telemetry -> verify MUST catch each
+    const origLedgerText = fs.readFileSync(ledgerPath, 'utf8');
+    writeJson(ledgerPath, { ...ledger, schema_version: 'tampered-v99' });
+    expect(agent.verifyWhitepaper().valid).toBe(false);
+
+    writeJson(ledgerPath, { ...ledger, files: [...ledger.files].reverse() });
+    expect(agent.verifyWhitepaper().valid).toBe(false);
+
+    writeJson(ledgerPath, { ...ledger, audit_telemetry: { score_int: '999' } });
+    expect(agent.verifyWhitepaper().valid).toBe(false);
+
+    fs.writeFileSync(ledgerPath, origLedgerText, 'utf8');
+    expect(agent.verifyWhitepaper().valid).toBe(true);
+
+    // 3. Strict typed claim assertions: null / "" / false MUST NOT coerce to 0 on eq/lte
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), {
+      ...baseCfg,
+      claims: [
+        { id: 'null-eq-0', description: 'null != 0', source: 'm.nullVal', op: 'eq', expected: 0 },
+        { id: 'empty-lte-0', description: 'empty != 0', source: 'm.emptyStr', op: 'lte', expected: 0 },
+        { id: 'false-lte-0', description: 'false != 0', source: 'm.boolFalse', op: 'lte', expected: 0 }
+      ]
+    });
+    const strictClaimRes = agent.syncWhitepaper({ dryRun: true });
+    expect(strictClaimRes.synced).toBe(false);
+    expect(strictClaimRes.failedClaims.map((c) => c.id).sort()).toEqual([
+      'empty-lte-0',
+      'false-lte-0',
+      'null-eq-0'
+    ]);
+
+    // 4. Sensitive file rejection in explicit receipts & sealedFiles
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), {
+      ...baseCfg,
+      receipts: { envLeak: '.env' }
+    });
+    expect(() => agent.syncWhitepaper({ dryRun: true })).toThrow(/sensitive/i);
+
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), {
+      ...baseCfg,
+      ledger: { ...baseCfg.ledger!, sealedFiles: [wpRel, '.env'] }
+    });
+    expect(() => agent.syncWhitepaper({ dryRun: true })).toThrow(/sensitive/i);
+
+    // 5. Protected write target rejection (.git/ and .numberone/config.json)
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), {
+      ...baseCfg,
+      whitepaperPath: '.numberone/config.json'
+    });
+    expect(() => agent.syncWhitepaper({ dryRun: true })).toThrow(/protected|refusing/i);
+
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), {
+      ...baseCfg,
+      ledger: { ...baseCfg.ledger!, manifestPath: '.git/HEAD' }
+    });
+    expect(() => agent.syncWhitepaper({ dryRun: true })).toThrow(/protected|refusing/i);
+
+    // 6. Living-block marker injection in rendered receipt content MUST be rejected
+    writeJson(path.join(ws, 'proofs/inject.json'), {
+      evil: 'harmless <!-- /N1_LIVING_BLOCK:FMT --> injected'
+    });
+    writeJson(path.join(ws, '.numberone/whitepaper.json'), {
+      ...baseCfg,
+      receipts: { inj: 'proofs/inject.json' },
+      blocks: [{ id: 'FMT', kind: 'template', lines: ['{{inj.evil}}'] }]
+    });
+    expect(() => agent.syncWhitepaper({ dryRun: true })).toThrow(/marker/i);
   });
 });
+

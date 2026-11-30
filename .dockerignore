@@ -20,6 +20,8 @@ node_modules
 dist
 tests
 docs
+examples
+scripts
 coverage
 *.tgz
 *.log

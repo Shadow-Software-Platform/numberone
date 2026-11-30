@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { sha256Hex } from './hash.js';
+import { canonicalJson, sha256Hex } from './hash.js';
 import { StreamEvent, WorkspaceProjection } from './types.js';
 import {
   atomicWriteFileSync,
@@ -12,7 +12,7 @@ import {
   readTextFileSafe,
   walkWorkspaceFiles
 } from '../utils/fs-helpers.js';
-import { isSafeRecordKey } from '../utils/redactor.js';
+import { isSafeRecordKey, isSensitiveSecretFile, redactSecrets } from '../utils/redactor.js';
 
 export const WHITEPAPER_CONFIG_REL_PATH = '.numberone/whitepaper.json';
 export const DEFAULT_MARKER_PREFIX = 'N1_LIVING_BLOCK';
@@ -230,24 +230,85 @@ interface EvaluationContext {
   sor: Record<string, string | number | boolean | null>;
 }
 
+const MAX_EXPR_DEPTH = 16;
+
+const PROTECTED_NUMBERONE_EXACT = new Set([
+  '.numberone/config.json',
+  '.numberone/daemon.pid',
+  '.numberone/daemon.log',
+  '.numberone/.daemon.lock'
+]);
+
+const PROTECTED_NUMBERONE_PREFIXES = [
+  '.numberone/stream/',
+  '.numberone/projections/',
+  '.numberone/sync/',
+  '.numberone/locks/'
+];
+
 function normalizeRelPosix(rel: string): string {
-  return rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  const replaced = rel.replace(/\\/g, '/');
+  const norm = path.posix.normalize(replaced).replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  return norm === '.' ? '' : norm;
 }
 
 function assertSafeRelativeWorkspacePath(workspaceRoot: string, relPath: string, label: string): string {
   if (!relPath || relPath.includes('\0')) {
     throw new Error(`Invalid ${label}: empty or contains null byte.`);
   }
-  if (path.isAbsolute(relPath)) {
+  if (
+    path.isAbsolute(relPath) ||
+    relPath.startsWith('/') ||
+    relPath.startsWith('\\') ||
+    /^[A-Za-z]:/.test(relPath)
+  ) {
     throw new Error(`Invalid ${label} "${relPath}": must be a workspace-relative path (CWE-22).`);
   }
-  const normalized = normalizeRelPosix(relPath);
-  const segments = normalized.split('/');
-  if (segments.some((s) => s === '..')) {
+  const rawSegments = relPath.replace(/\\/g, '/').split('/');
+  if (rawSegments.some((s) => s === '..')) {
     throw new Error(`Rejected ${label} "${relPath}": path traversal ("..") is forbidden (CWE-22).`);
   }
-  const abs = path.resolve(workspaceRoot, relPath);
+  const normalized = normalizeRelPosix(relPath);
+  if (!normalized || normalized === '..' || normalized.startsWith('../')) {
+    throw new Error(`Rejected ${label} "${relPath}": path resolves outside workspace root (CWE-22).`);
+  }
+  const abs = path.resolve(workspaceRoot, normalized);
   return abs;
+}
+
+function assertNonProtectedWriteTarget(
+  relPath: string,
+  label: string,
+  targetKind: 'config' | 'whitepaper' | 'ledger'
+): void {
+  const norm = normalizeRelPosix(relPath);
+  const lower = norm.toLowerCase();
+
+  if (lower === '.git' || lower.startsWith('.git/')) {
+    throw new Error(`Security violation (CWE-22): refusing to write ${label} inside .git/ ("${relPath}").`);
+  }
+  if (isSensitiveSecretFile(norm)) {
+    throw new Error(`Security violation (CWE-200): refusing to write ${label} to sensitive secret file "${relPath}".`);
+  }
+  if (targetKind === 'whitepaper' || targetKind === 'ledger') {
+    if (lower === '.numberone' || lower.startsWith('.numberone/')) {
+      throw new Error(
+        `Security violation (CWE-22): refusing to write ${label} inside .numberone/ SoR directory ("${relPath}").`
+      );
+    }
+  } else if (targetKind === 'config') {
+    if (
+      PROTECTED_NUMBERONE_EXACT.has(lower) ||
+      PROTECTED_NUMBERONE_PREFIXES.some((prefix) => lower.startsWith(prefix)) ||
+      lower === '.numberone/stream' ||
+      lower === '.numberone/projections' ||
+      lower === '.numberone/sync'
+    ) {
+      throw new Error(
+        `Security violation (CWE-22): refusing to overwrite protected Number One internal state "${relPath}".`
+      );
+    }
+  }
 }
 
 function resolveConfinedReadPath(workspaceRoot: string, relPath: string, label: string): string {
@@ -261,8 +322,14 @@ function resolveConfinedReadPath(workspaceRoot: string, relPath: string, label: 
   return abs;
 }
 
-function resolveConfinedWritePath(workspaceRoot: string, relPath: string, label: string): string {
+function resolveConfinedWritePath(
+  workspaceRoot: string,
+  relPath: string,
+  label: string,
+  targetKind: 'config' | 'whitepaper' | 'ledger'
+): string {
   const abs = assertSafeRelativeWorkspacePath(workspaceRoot, relPath, label);
+  assertNonProtectedWriteTarget(relPath, label, targetKind);
   if (!isWritablePathConfinedToRoot(workspaceRoot, abs)) {
     throw new Error(`Security violation (CWE-22/CWE-59): writable ${label} "${relPath}" escapes workspace root or traverses symlink.`);
   }
@@ -280,6 +347,14 @@ function formatCommas(num: number): string {
     out += raw[i]!;
   }
   return neg ? `-${out}` : out;
+}
+
+function parseBoundedInt(arg: string, fallback: number, min: number, max: number): number {
+  if (arg === '') return fallback;
+  if (!/^-?\d+$/.test(arg)) return fallback;
+  const parsed = Number.parseInt(arg, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
 }
 
 /**
@@ -337,8 +412,12 @@ export function resolveDotPath(root: unknown, dotPath: string): unknown {
 function resolveExpression(
   expr: string,
   ctx: EvaluationContext,
-  rowScope?: { receipt: unknown; row: Record<string, string> }
+  rowScope?: { receipt: unknown; row: Record<string, string> },
+  depth = 0
 ): unknown {
+  if (depth > MAX_EXPR_DEPTH) {
+    throw new Error(`Living-whitepaper expression recursion exceeded max depth (${MAX_EXPR_DEPTH}).`);
+  }
   const trimmed = expr.trim();
   if (!trimmed) return '';
 
@@ -351,11 +430,11 @@ function resolveExpression(
       .filter(Boolean);
     let acc = 0;
     for (const t of terms) {
-      const val = resolveExpression(t, ctx, rowScope);
+      const val = resolveExpression(t, ctx, rowScope, depth + 1);
       const n = typeof val === 'number' ? val : Number(val);
       if (Number.isFinite(n)) acc += n;
     }
-    return acc;
+    return Number.isFinite(acc) ? (Object.is(acc, -0) ? 0 : acc) : 0;
   }
 
   // Safe declarative coalesce shorthand: `coalesce:expr1,expr2,...`
@@ -366,7 +445,7 @@ function resolveExpression(
       .map((s) => s.trim())
       .filter(Boolean);
     for (const t of terms) {
-      const val = resolveExpression(t, ctx, rowScope);
+      const val = resolveExpression(t, ctx, rowScope, depth + 1);
       if (val !== undefined && val !== null && val !== '') {
         return val;
       }
@@ -445,23 +524,23 @@ function applyFilter(value: unknown, rawFilter: string): unknown {
       return formatCommas(Number.isFinite(n) ? n : 0);
     }
     case 'fixed': {
-      const digits = Math.max(0, Math.min(10, Number.parseInt(arg || '2', 10) || 2));
+      const digits = parseBoundedInt(arg, 2, 0, 10);
       const n = typeof value === 'number' ? value : Number(value ?? 0);
       return (Number.isFinite(n) ? n : 0).toFixed(digits);
     }
     case 'mib': {
-      const digits = Math.max(0, Math.min(10, Number.parseInt(arg || '2', 10) || 2));
+      const digits = parseBoundedInt(arg, 2, 0, 10);
       const n = typeof value === 'number' ? value : Number(value ?? 0);
       return ((Number.isFinite(n) ? n : 0) / (1024 * 1024)).toFixed(digits);
     }
     case 'kib': {
-      const digits = Math.max(0, Math.min(10, Number.parseInt(arg || '2', 10) || 2));
+      const digits = parseBoundedInt(arg, 2, 0, 10);
       const n = typeof value === 'number' ? value : Number(value ?? 0);
       return ((Number.isFinite(n) ? n : 0) / 1024).toFixed(digits);
     }
     case 'sha':
     case 'prefix': {
-      const len = Math.max(1, Math.min(128, Number.parseInt(arg || '16', 10) || 16));
+      const len = parseBoundedInt(arg, 16, 1, 128);
       return String(value ?? '').slice(0, len);
     }
     case 'upper':
@@ -477,10 +556,17 @@ function applyFilter(value: unknown, rawFilter: string): unknown {
   }
 }
 
+function sanitizeInterpolatedValue(raw: string, escapeTableCellValue: boolean): string {
+  const redacted = redactSecrets(raw);
+  if (!escapeTableCellValue) return redacted;
+  return redacted.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 function interpolateTemplate(
   template: string,
   ctx: EvaluationContext,
-  rowScope?: { receipt: unknown; row: Record<string, string> }
+  rowScope?: { receipt: unknown; row: Record<string, string> },
+  escapeTableCellValue = false
 ): string {
   return template.replace(/\{\{([^{}]+)\}\}/g, (_match, rawExpr: string) => {
     const segments = rawExpr.split('|').map((s) => s.trim());
@@ -490,7 +576,7 @@ function interpolateTemplate(
       value = applyFilter(value, segments[i]!);
     }
     if (value === undefined || value === null) return '';
-    return String(value);
+    return sanitizeInterpolatedValue(String(value), escapeTableCellValue);
   });
 }
 
@@ -682,7 +768,7 @@ function renderReceiptTableBlock(
     }
 
     const rowScope = { receipt: ctx.receipts[row.receipt], row: rowMap };
-    const cells = spec.columns.map((col) => interpolateTemplate(col.template, ctx, rowScope));
+    const cells = spec.columns.map((col) => interpolateTemplate(col.template, ctx, rowScope, true));
     lines.push(`| ${cells.join(' | ')} |`);
   }
 
@@ -699,7 +785,7 @@ function renderLivingBlock(
     case 'template': {
       if (spec.whenPresent) {
         if (!isSafeRecordKey(spec.whenPresent) || !Object.prototype.hasOwnProperty.call(ctx.receipts, spec.whenPresent)) {
-          return (spec.fallbackMarkdown ?? `_Pending receipt \`${spec.whenPresent}\`._`).trimEnd();
+          return redactSecrets((spec.fallbackMarkdown ?? `_Pending receipt \`${spec.whenPresent}\`._`).trimEnd());
         }
       }
       return spec.lines.map((line) => interpolateTemplate(line, ctx)).join('\n').trimEnd();
@@ -745,6 +831,12 @@ export function replaceLivingBlockInDocument(
   const eol = doc.includes('\r\n') ? '\r\n' : '\n';
   const normalizedBody = eol === '\r\n' ? body.replace(/\r?\n/g, '\r\n') : body.replace(/\r\n/g, '\n');
 
+  if (normalizedBody.includes(startMarker) || normalizedBody.includes(endMarker)) {
+    throw new Error(
+      `Security violation: rendered living block "${blockId}" contains embedded block marker token.`
+    );
+  }
+
   const afterStart = startIdx + startMarker.length;
   const updated = doc.slice(0, afterStart) + eol + normalizedBody + eol + doc.slice(endIdx);
   return {
@@ -753,6 +845,11 @@ export function replaceLivingBlockInDocument(
     startMarker,
     endMarker
   };
+}
+
+function finiteOrZero(n: number): number {
+  if (!Number.isFinite(n) || Object.is(n, -0)) return 0;
+  return n;
 }
 
 function loadEvaluationContext(
@@ -772,6 +869,13 @@ function loadEvaluationContext(
     const relPath = typeof binding === 'string' ? binding : binding.path;
     const isOptional = typeof binding === 'string' ? false : Boolean(binding.optional);
     const abs = assertSafeRelativeWorkspacePath(workspaceRoot, relPath, `receipt "${alias}"`);
+    const normRel = normalizeRelPosix(relPath);
+
+    if (isSensitiveSecretFile(normRel)) {
+      throw new Error(
+        `Security violation (CWE-200): refusing to load sensitive secret file "${relPath}" as proof receipt "${alias}".`
+      );
+    }
 
     if (!fs.existsSync(abs)) {
       if (isOptional) continue;
@@ -794,7 +898,7 @@ function loadEvaluationContext(
       );
     }
     receipts[alias] = parsed;
-    receiptPaths[alias] = normalizeRelPosix(relPath);
+    receiptPaths[alias] = normRel;
     loadedAliases.push(alias);
   }
 
@@ -814,23 +918,23 @@ function loadEvaluationContext(
       case 'sum': {
         let acc = 0;
         for (const src of spec.sources) acc += toNumeric(src, ctx);
-        computed[metricName] = acc;
+        computed[metricName] = finiteOrZero(acc);
         break;
       }
       case 'sub': {
-        computed[metricName] = toNumeric(spec.left, ctx) - toNumeric(spec.right, ctx);
+        computed[metricName] = finiteOrZero(toNumeric(spec.left, ctx) - toNumeric(spec.right, ctx));
         break;
       }
       case 'mul': {
         let acc = 1;
         for (const src of spec.sources) acc *= toNumeric(src, ctx);
-        computed[metricName] = acc;
+        computed[metricName] = finiteOrZero(acc);
         break;
       }
       case 'div': {
         const num = toNumeric(spec.numerator, ctx);
         const den = toNumeric(spec.denominator, ctx);
-        computed[metricName] = den === 0 ? 0 : num / den;
+        computed[metricName] = den === 0 ? 0 : finiteOrZero(num / den);
         break;
       }
       case 'count': {
@@ -856,6 +960,9 @@ function collectSealedRelativePaths(workspaceRoot: string, ledger: z.infer<typeo
     const abs = assertSafeRelativeWorkspacePath(workspaceRoot, rel, `sealed file "${rel}"`);
     const norm = normalizeRelPosix(rel);
     if (excluded.has(norm)) continue;
+    if (isSensitiveSecretFile(norm)) {
+      throw new Error(`Security violation (CWE-200): refusing to seal sensitive secret file "${rel}".`);
+    }
     if (!fs.existsSync(abs)) {
       if (ledger.skipMissingOptionalFiles) continue;
       throw new Error(`Missing required sealed file "${rel}".`);
@@ -882,10 +989,13 @@ function collectSealedRelativePaths(workspaceRoot: string, ledger: z.infer<typeo
     }
 
     if (ledger.recursiveDirs) {
-      const files = walkWorkspaceFiles(absDir, () => false, MAX_SEALED_FILES);
+      // Request MAX_SEALED_FILES + 1 so exceeding the limit fails closed instead of silently truncating
+      const files = walkWorkspaceFiles(absDir, () => false, MAX_SEALED_FILES + 1);
       for (const sub of files) {
         const fullRel = normalizeRelPosix(`${dirRel}/${sub}`);
-        if (!excluded.has(fullRel)) {
+        if (excluded.has(fullRel) || isSensitiveSecretFile(fullRel)) continue;
+        const fullAbs = path.join(absDir, sub);
+        if (isPathConfinedToRoot(workspaceRoot, fullAbs)) {
           set.add(fullRel);
         }
       }
@@ -894,11 +1004,10 @@ function collectSealedRelativePaths(workspaceRoot: string, ledger: z.infer<typeo
       for (const entry of entries) {
         if (entry.isSymbolicLink() || !entry.isFile()) continue;
         const fullRel = normalizeRelPosix(`${dirRel}/${entry.name}`);
-        if (!excluded.has(fullRel)) {
-          const fullAbs = path.join(absDir, entry.name);
-          if (isPathConfinedToRoot(workspaceRoot, fullAbs)) {
-            set.add(fullRel);
-          }
+        if (excluded.has(fullRel) || isSensitiveSecretFile(fullRel)) continue;
+        const fullAbs = path.join(absDir, entry.name);
+        if (isPathConfinedToRoot(workspaceRoot, fullAbs)) {
+          set.add(fullRel);
         }
       }
     }
@@ -961,20 +1070,45 @@ function buildLedgerManifest(
         const singleMatch = /^\{\{([^{}|]+)\}\}$/.exec(raw.trim());
         if (singleMatch) {
           const val = resolveExpression(singleMatch[1]!, ctx);
-          if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string') {
+          if (typeof val === 'number' || typeof val === 'boolean') {
             evaluatedTelemetry[k] = val;
             continue;
           }
+          if (typeof val === 'string') {
+            evaluatedTelemetry[k] = redactSecrets(val);
+            continue;
+          }
         }
-        evaluatedTelemetry[k] = interpolateTemplate(raw, ctx);
+        evaluatedTelemetry[k] = redactSecrets(interpolateTemplate(raw, ctx));
       } else {
-        evaluatedTelemetry[k] = raw;
+        evaluatedTelemetry[k] = typeof raw === 'string' ? redactSecrets(raw) : raw;
       }
     }
     manifest.audit_telemetry = evaluatedTelemetry;
   }
 
   return manifest;
+}
+
+function parseStrictFiniteNumber(val: unknown): number | null {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (!t) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function parseStrictBoolean(val: unknown): boolean | null {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase();
+    if (lower === 'true') return true;
+    if (lower === 'false') return false;
+  }
+  return null;
 }
 
 function evaluateClaims(
@@ -995,24 +1129,45 @@ function evaluateClaims(
 
     switch (claim.op) {
       case 'eq':
-        passed =
-          typeof claim.expected === 'number'
-            ? Number(rawVal) === claim.expected
-            : typeof claim.expected === 'boolean'
-              ? Boolean(rawVal) === claim.expected
-              : actualStr === expectedStr;
+        if (claim.expected === undefined) {
+          passed = false;
+        } else if (typeof claim.expected === 'number') {
+          const actualNum = parseStrictFiniteNumber(rawVal);
+          passed = actualNum !== null && actualNum === claim.expected;
+        } else if (typeof claim.expected === 'boolean') {
+          const actualBool = parseStrictBoolean(rawVal);
+          passed = actualBool !== null && actualBool === claim.expected;
+        } else {
+          passed = rawVal !== undefined && rawVal !== null && actualStr === expectedStr;
+        }
         break;
       case 'neq':
-        passed = actualStr !== expectedStr;
+        if (claim.expected === undefined) {
+          passed = false;
+        } else if (typeof claim.expected === 'number') {
+          const actualNum = parseStrictFiniteNumber(rawVal);
+          passed = actualNum !== null && actualNum !== claim.expected;
+        } else if (typeof claim.expected === 'boolean') {
+          const actualBool = parseStrictBoolean(rawVal);
+          passed = actualBool !== null && actualBool !== claim.expected;
+        } else {
+          passed = rawVal !== undefined && rawVal !== null && actualStr !== expectedStr;
+        }
         break;
-      case 'gte':
-        passed = Number.isFinite(Number(rawVal)) && Number(rawVal) >= Number(claim.expected);
+      case 'gte': {
+        const actualNum = parseStrictFiniteNumber(rawVal);
+        const expNum = parseStrictFiniteNumber(claim.expected);
+        passed = actualNum !== null && expNum !== null && actualNum >= expNum;
         break;
-      case 'lte':
-        passed = Number.isFinite(Number(rawVal)) && Number(rawVal) <= Number(claim.expected);
+      }
+      case 'lte': {
+        const actualNum = parseStrictFiniteNumber(rawVal);
+        const expNum = parseStrictFiniteNumber(claim.expected);
+        passed = actualNum !== null && expNum !== null && actualNum <= expNum;
         break;
+      }
       case 'contains':
-        passed = actualStr.includes(expectedStr);
+        passed = claim.expected !== undefined && expectedStr.length > 0 && actualStr.includes(expectedStr);
         break;
       case 'in_document':
         expectedStr = `document contains "${actualStr}"`;
@@ -1058,12 +1213,13 @@ export function initWhitepaperConfig(
   options: WhitepaperInitOptions = {}
 ): WhitepaperInitResult {
   const configRel = options.configPath ?? WHITEPAPER_CONFIG_REL_PATH;
-  const absConfig = resolveConfinedWritePath(workspaceRoot, configRel, 'whitepaper config');
+  const absConfig = resolveConfinedWritePath(workspaceRoot, configRel, 'whitepaper config', 'config');
+  const normConfigRel = normalizeRelPosix(configRel);
 
   if (fs.existsSync(absConfig) && !options.overwrite) {
     const existing = loadWhitepaperConfig(workspaceRoot, configRel);
     return {
-      configPath: normalizeRelPosix(configRel),
+      configPath: normConfigRel,
       whitepaperPath: existing.whitepaperPath,
       discoveredReceipts: Object.values(existing.receipts).map((r) => (typeof r === 'string' ? r : r.path)),
       created: false,
@@ -1091,6 +1247,7 @@ export function initWhitepaperConfig(
       'docs/WHITEPAPER.md';
   }
   assertSafeRelativeWorkspacePath(workspaceRoot, whitepaperPath, 'whitepaperPath');
+  assertNonProtectedWriteTarget(whitepaperPath, 'whitepaperPath', 'whitepaper');
 
   const receipts: Record<string, string> = {};
   const discoveredReceipts: string[] = [];
@@ -1104,6 +1261,7 @@ export function initWhitepaperConfig(
 
     for (const relSub of proofJsonFiles) {
       const fullRel = normalizeRelPosix(`proofs/${relSub}`);
+      if (isSensitiveSecretFile(fullRel)) continue;
       const base = path
         .basename(relSub, '.json')
         .replace(/[^A-Za-z0-9_]+/g, '_')
@@ -1154,6 +1312,7 @@ export function initWhitepaperConfig(
 
   const ledgerManifestPath = options.ledgerManifestPath ?? 'proofs/ledger_manifest.json';
   assertSafeRelativeWorkspacePath(workspaceRoot, ledgerManifestPath, 'ledgerManifestPath');
+  assertNonProtectedWriteTarget(ledgerManifestPath, 'ledgerManifestPath', 'ledger');
 
   const config: WhitepaperConfig = WhitepaperConfigSchema.parse({
     schemaVersion: 1,
@@ -1175,9 +1334,10 @@ export function initWhitepaperConfig(
     claims: []
   });
 
-  atomicWriteJsonSync(absConfig, config, 0o644);
+  const configFileMode = normConfigRel.toLowerCase().startsWith('.numberone/') ? 0o600 : 0o644;
+  atomicWriteJsonSync(absConfig, config, configFileMode);
   return {
-    configPath: normalizeRelPosix(configRel),
+    configPath: normConfigRel,
     whitepaperPath: config.whitepaperPath,
     discoveredReceipts,
     created: true,
@@ -1194,7 +1354,9 @@ export function syncLivingWhitepaper(
   const config = loadWhitepaperConfig(workspaceRoot, options.configPath);
   const wpAbs = resolveConfinedReadPath(workspaceRoot, config.whitepaperPath, 'whitepaper');
   if (!options.dryRun) {
-    resolveConfinedWritePath(workspaceRoot, config.whitepaperPath, 'whitepaper');
+    resolveConfinedWritePath(workspaceRoot, config.whitepaperPath, 'whitepaper', 'whitepaper');
+  } else {
+    assertNonProtectedWriteTarget(config.whitepaperPath, 'whitepaper', 'whitepaper');
   }
 
   const origDoc = readTextFileSafe(wpAbs, MAX_WHITEPAPER_BYTES, workspaceRoot);
@@ -1231,7 +1393,7 @@ export function syncLivingWhitepaper(
 
   if (config.ledger) {
     ledgerManifestPath = normalizeRelPosix(config.ledger.manifestPath);
-    const ledgerAbs = resolveConfinedWritePath(workspaceRoot, ledgerManifestPath, 'ledger manifest');
+    const ledgerAbs = resolveConfinedWritePath(workspaceRoot, ledgerManifestPath, 'ledger manifest', 'ledger');
     const overrides =
       options.dryRun && docChanged
         ? new Map<string, Buffer>([[normalizeRelPosix(config.whitepaperPath), Buffer.from(currentDoc, 'utf8')]])
@@ -1340,11 +1502,22 @@ export function verifyLivingWhitepaper(
               : null;
 
           const diskMap = new Map<string, SealedFileEntry>();
-          if (Array.isArray(onDisk.files)) {
+          let duplicateOrMalformedEntries = false;
+          if (!Array.isArray(onDisk.files)) {
+            duplicateOrMalformedEntries = true;
+          } else {
             for (const entry of onDisk.files) {
-              if (entry && typeof entry.path === 'string') {
-                diskMap.set(entry.path, entry);
+              if (
+                !entry ||
+                typeof entry.path !== 'string' ||
+                typeof entry.sha256 !== 'string' ||
+                typeof entry.bytes !== 'number' ||
+                diskMap.has(entry.path)
+              ) {
+                duplicateOrMalformedEntries = true;
+                continue;
               }
+              diskMap.set(entry.path, entry);
             }
           }
 
@@ -1364,18 +1537,39 @@ export function verifyLivingWhitepaper(
             }
           }
 
+          const schemaMismatch = onDisk.schema_version !== recomputed.schema_version;
+          const countMismatch = onDisk.total_files_sealed !== recomputed.total_files_sealed;
+          const orderMismatch =
+            Array.isArray(onDisk.files) &&
+            onDisk.files.length === recomputed.files.length &&
+            onDisk.files.some((entry, idx) => entry?.path !== recomputed.files[idx]?.path);
+          const telemetryMismatch =
+            canonicalJson(onDisk.audit_telemetry ?? null) !== canonicalJson(recomputed.audit_telemetry ?? null);
+
           if (
             actualLedgerRootSha256 !== expectedLedgerRootSha256 ||
             tamperedFiles.length > 0 ||
             missingSealedFiles.length > 0 ||
-            extraSealedFiles.length > 0
+            extraSealedFiles.length > 0 ||
+            duplicateOrMalformedEntries ||
+            schemaMismatch ||
+            countMismatch ||
+            orderMismatch ||
+            telemetryMismatch
           ) {
             ledgerDrift = true;
+            const details: string[] = [];
+            if (tamperedFiles.length > 0) details.push(`tampered: ${tamperedFiles.join(', ')}`);
+            if (missingSealedFiles.length > 0) details.push(`missing: ${missingSealedFiles.join(', ')}`);
+            if (extraSealedFiles.length > 0) details.push(`unsealed: ${extraSealedFiles.join(', ')}`);
+            if (duplicateOrMalformedEntries) details.push('duplicate or malformed files entries');
+            if (schemaMismatch) details.push(`schema_version mismatch (${String(onDisk.schema_version)} != ${recomputed.schema_version})`);
+            if (countMismatch) details.push(`total_files_sealed mismatch (${String(onDisk.total_files_sealed)} != ${recomputed.total_files_sealed})`);
+            if (orderMismatch) details.push('non-canonical file order');
+            if (telemetryMismatch) details.push('audit_telemetry tampered/drifted');
             errors.push(
               `Ledger drift detected: on-disk root "${actualLedgerRootSha256 ?? 'null'}" != recomputed "${expectedLedgerRootSha256}"` +
-                (tamperedFiles.length > 0 ? ` (tampered: ${tamperedFiles.join(', ')})` : '') +
-                (missingSealedFiles.length > 0 ? ` (missing: ${missingSealedFiles.join(', ')})` : '') +
-                (extraSealedFiles.length > 0 ? ` (unsealed: ${extraSealedFiles.join(', ')})` : '')
+                (details.length > 0 ? ` (${details.join('; ')})` : '')
             );
           }
         }

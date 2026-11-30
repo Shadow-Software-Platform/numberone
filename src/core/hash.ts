@@ -1,16 +1,34 @@
 import { createHash } from 'node:crypto';
 
 const MAX_CANONICAL_DEPTH = 64;
+const MAX_CANONICAL_NODES = 100_000;
 
-function serializeCanonical(value: unknown, depth: number, inArray: boolean): string | undefined {
+interface CanonicalBudget {
+  visited: number;
+}
+
+function serializeCanonical(
+  value: unknown,
+  depth: number,
+  inArray: boolean,
+  key: string,
+  budget: CanonicalBudget
+): string | undefined {
   if (depth > MAX_CANONICAL_DEPTH) {
     throw new Error(`canonicalJson: maximum nesting depth (${MAX_CANONICAL_DEPTH}) exceeded`);
+  }
+  budget.visited += 1;
+  if (budget.visited > MAX_CANONICAL_NODES) {
+    throw new Error(`canonicalJson: maximum node budget (${MAX_CANONICAL_NODES}) exceeded`);
   }
 
   if (value !== null && typeof value === 'object') {
     const maybeToJson = (value as { toJSON?: unknown }).toJSON;
     if (typeof maybeToJson === 'function') {
-      return serializeCanonical(maybeToJson.call(value), depth + 1, inArray);
+      return serializeCanonical(maybeToJson.call(value, key), depth + 1, inArray, key, budget);
+    }
+    if (value instanceof Number || value instanceof String || value instanceof Boolean) {
+      value = value.valueOf();
     }
   }
 
@@ -31,7 +49,11 @@ function serializeCanonical(value: unknown, depth: number, inArray: boolean): st
   }
 
   if (Array.isArray(value)) {
-    const items = value.map((item) => serializeCanonical(item, depth + 1, true) ?? 'null');
+    // Use indexed loop (not .map) so sparse array holes serialize as `null`, matching JSON.stringify
+    const items: string[] = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      items[i] = serializeCanonical(value[i], depth + 1, true, String(i), budget) ?? 'null';
+    }
     return '[' + items.join(',') + ']';
   }
 
@@ -39,7 +61,7 @@ function serializeCanonical(value: unknown, depth: number, inArray: boolean): st
   const keys = Object.keys(obj).sort();
   const pairs: string[] = [];
   for (const k of keys) {
-    const serialized = serializeCanonical(obj[k], depth + 1, false);
+    const serialized = serializeCanonical(obj[k], depth + 1, false, k, budget);
     if (serialized !== undefined) {
       pairs.push(`${JSON.stringify(k)}:${serialized}`);
     }
@@ -52,7 +74,7 @@ function serializeCanonical(value: unknown, depth: number, inArray: boolean): st
  * Strictly matches JSON.stringify semantics so in-memory hashes always equal on-disk reload hashes.
  */
 export function canonicalJson(value: unknown): string {
-  const out = serializeCanonical(value, 0, false);
+  const out = serializeCanonical(value, 0, false, '', { visited: 0 });
   if (out === undefined) {
     throw new TypeError('canonicalJson: top-level value is not JSON-serializable');
   }

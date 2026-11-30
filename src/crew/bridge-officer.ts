@@ -134,16 +134,20 @@ export class BridgeOfficer extends BaseBridgeOfficer {
       }
 
       const isGithubWorkflow = /^\.github\/workflows\//i.test(cf);
+      const commentStrippedYaml = rawContent
+        .split(/\r?\n/)
+        .filter((line) => !line.trim().startsWith('#'))
+        .join('\n');
       const triggersOnPushOrPr =
         !isGithubWorkflow ||
-        /\b(push|pull_request)\s*:/i.test(rawContent) ||
-        /^\s*on\s*:\s*(?:push|pull_request)\b/im.test(rawContent) ||
-        /^\s*on\s*:\s*\[[^\]]*\b(?:push|pull_request)\b/im.test(rawContent);
+        /\b(push|pull_request)\s*:/i.test(commentStrippedYaml) ||
+        /^\s*on\s*:\s*(?:push|pull_request)\b/im.test(commentStrippedYaml) ||
+        /^\s*on\s*:\s*\[[^\]]*\b(?:push|pull_request)\b/im.test(commentStrippedYaml);
       const isTagOnlyPush =
         isGithubWorkflow &&
-        !/\bpull_request\b/i.test(rawContent) &&
-        /\bpush\s*:\s*[\r\n]+\s+tags\s*:/i.test(rawContent) &&
-        !/\bbranches\s*:/i.test(rawContent);
+        !/\bpull_request\b/i.test(commentStrippedYaml) &&
+        /\bpush\s*:\s*[\r\n]+\s+tags\s*:/i.test(commentStrippedYaml) &&
+        !/\bbranches\s*:/i.test(commentStrippedYaml);
 
       if (triggersOnPushOrPr && !isTagOnlyPush) {
         autoCiFiles.push(cf);

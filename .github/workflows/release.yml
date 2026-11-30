@@ -67,6 +67,13 @@ jobs:
           set -euo pipefail
           PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name")"
           PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          LOCK_ROOT_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package-lock.json','utf8')).version")"
+          LOCK_PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package-lock.json','utf8')).packages[''].version")"
+
+          if [ "$LOCK_ROOT_VERSION" != "$PKG_VERSION" ] || [ "$LOCK_PKG_VERSION" != "$PKG_VERSION" ]; then
+            echo "package-lock.json version mismatch (root=${LOCK_ROOT_VERSION}, packages['']=${LOCK_PKG_VERSION}, package.json=${PKG_VERSION})" >&2
+            exit 1
+          fi
 
           if ! printf '%s' "$PKG_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "Invalid semver in package.json: $PKG_VERSION" >&2
@@ -142,12 +149,16 @@ jobs:
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR"' EXIT
           TGZ="$(npm pack --pack-destination "$PACK_DIR" | tail -n 1)"
+          if tar -tzf "$PACK_DIR/$TGZ" | grep -Eq '\.map$'; then
+            echo "Unexpected .map files included in packed npm tarball" >&2
+            exit 1
+          fi
           (cd "$PACK_DIR" && sha256sum "$TGZ" > SHA256SUMS.txt)
           npm --prefix "$SMOKE_DIR" install --omit=dev --ignore-scripts "$PACK_DIR/$TGZ"
           test "$("$SMOKE_DIR/node_modules/.bin/n1" --version)" = "$PKG_VERSION"
           test "$("$SMOKE_DIR/node_modules/.bin/numberone" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1" --help >/dev/null
-          PKG_ENTRY="$SMOKE_DIR/node_modules/$PKG_NAME/dist/index.js" node -e "import(process.env.PKG_ENTRY).then(m => { if (!m.NumberOneAgent) process.exit(1); })"
+          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); for (const k of ['NumberOneAgent', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }")
           npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
 
   publish-npm:
@@ -189,11 +200,22 @@ jobs:
             }
           '
 
-      - name: Clean Install & Build
+      - name: Clean Install, Build & Pack Canonical Release Tarball
         run: |
           set -euo pipefail
           npm ci --ignore-scripts
           npm run build
+          mkdir -p release-artifacts
+          TGZ="$(npm pack --pack-destination release-artifacts | tail -n 1)"
+          (cd release-artifacts && sha256sum "$TGZ" > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Upload Canonical Release Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+          retention-days: 7
 
       - name: Publish to npm with SLSA Provenance (OIDC Trusted Publishing or NPM_TOKEN Bootstrap)
         env:
@@ -203,9 +225,15 @@ jobs:
           NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
         run: |
           set -euo pipefail
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+          if LIVE_VER="$(npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org 2>/dev/null)" && [ "$LIVE_VER" = "$PKG_VERSION" ]; then
             echo "::notice::${PKG_NAME}@${PKG_VERSION} is already published on npm; skipping duplicate publish."
             exit 0
+          fi
+
+          TGZ_PATH="$(find release-artifacts -maxdepth 1 -name '*.tgz' | head -n 1)"
+          if [ -z "$TGZ_PATH" ] || [ ! -f "$TGZ_PATH" ]; then
+            echo "Canonical packed tarball missing under release-artifacts/" >&2
+            exit 1
           fi
 
           if [ -n "${NPM_BOOTSTRAP_TOKEN:-}" ]; then
@@ -214,11 +242,11 @@ jobs:
             trap 'rm -f "$TMP_NPMRC"' EXIT
             chmod 600 "$TMP_NPMRC"
             printf '//registry.npmjs.org/:_authToken=%s\nregistry=https://registry.npmjs.org/\n' "${NPM_BOOTSTRAP_TOKEN}" > "$TMP_NPMRC"
-            NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts
+            NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts "$TGZ_PATH"
           else
             echo "NPM_TOKEN not set; authenticating via npm OIDC Trusted Publishing with SLSA provenance."
             unset NODE_AUTH_TOKEN NPM_TOKEN
-            npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts
+            npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts "$TGZ_PATH"
           fi
 
       - name: Verify Package Live on npm Registry
@@ -252,19 +280,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Download Canonical Release Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version: '22.22.x'
-          package-manager-cache: false
+          name: release-artifacts
+          path: release-artifacts
 
-      - name: Build, Pack Release Tarball & SHA-256 Checksums
+      - name: Verify Release Artifact Checksums
         run: |
           set -euo pipefail
-          npm ci --ignore-scripts
-          npm run build
-          mkdir -p release-artifacts
-          TGZ="$(npm pack --pack-destination release-artifacts | tail -n 1)"
-          (cd release-artifacts && sha256sum "$TGZ" > SHA256SUMS.txt)
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
 
       - name: Create or Update GitHub Release
         env:

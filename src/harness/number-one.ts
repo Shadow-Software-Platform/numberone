@@ -221,6 +221,7 @@ export class NumberOneAgent {
     tags?: string[];
     severity?: 'low' | 'medium' | 'high' | 'critical';
     verified?: boolean;
+    actor?: AppendEventInput['actor'];
     harness?: string;
     sessionId?: string;
     causationId?: string;
@@ -228,7 +229,7 @@ export class NumberOneAgent {
     const lessonId = `lesson-${generateUlid()}`;
     return this.store.append({
       type: 'lesson.captured',
-      actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+      actor: input.actor ?? { kind: 'numberone', id: 'numberone', name: 'Number One' },
       harness: input.harness ?? 'cli',
       sessionId: input.sessionId,
       causationId: input.causationId,
@@ -490,7 +491,11 @@ export class NumberOneAgent {
   }
 
   public syncWhitepaper(
-    options: WhitepaperSyncOptions & { recordEvent?: boolean; harness?: string } = {}
+    options: WhitepaperSyncOptions & {
+      recordEvent?: boolean;
+      harness?: string;
+      actor?: AppendEventInput['actor'];
+    } = {}
   ): WhitepaperSyncResult {
     const state = this.getState();
     const events = this.store.isInitialized() ? this.store.query() : [];
@@ -501,7 +506,7 @@ export class NumberOneAgent {
       if (res.ledgerManifestPath) affected.push(res.ledgerManifestPath);
       this.store.append({
         type: 'whitepaper.synced',
-        actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+        actor: options.actor ?? { kind: 'numberone', id: 'numberone', name: 'Number One' },
         harness: options.harness ?? 'cli',
         summary: `Synced living whitepaper ${res.whitepaperPath} (${res.blocksEvaluated.length} block(s), ${res.sealedFileCount} sealed file(s))`,
         affectedPaths: affected,
@@ -523,7 +528,12 @@ export class NumberOneAgent {
   }
 
   public verifyWhitepaper(
-    options: { configPath?: string; recordAuditEvent?: boolean; harness?: string } = {}
+    options: {
+      configPath?: string;
+      recordAuditEvent?: boolean;
+      harness?: string;
+      actor?: AppendEventInput['actor'];
+    } = {}
   ): WhitepaperVerifyResult {
     const state = this.getState();
     const events = this.store.isInitialized() ? this.store.query() : [];
@@ -536,7 +546,7 @@ export class NumberOneAgent {
       if (res.ledgerManifestPath) affected.push(res.ledgerManifestPath);
       this.store.append({
         type: 'whitepaper.verified',
-        actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+        actor: options.actor ?? { kind: 'numberone', id: 'numberone', name: 'Number One' },
         harness: options.harness ?? 'cli',
         summary: res.valid
           ? `Verified living whitepaper ${res.whitepaperPath}: 0 drift (${res.sealedFileCount} sealed file(s))`

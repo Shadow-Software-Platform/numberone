@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { OfficerRole } from '../core/types.js';
 import { KnowledgeUpdateProposal } from '../crew/types.js';
 import { redactSecrets } from '../utils/redactor.js';
@@ -32,6 +33,34 @@ const MCP_ALLOWED_RECORD_TYPES = new Set<string>([
   'decision.recorded'
 ]);
 
+function validateMcpWhitepaperConfigPath(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.includes('\0') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[A-Za-z]:/.test(trimmed)
+  ) {
+    throw new Error(`MCP whitepaper configPath must be a workspace-relative .numberone/*.json path: "${trimmed}"`);
+  }
+  const normalized = path.posix
+    .normalize(trimmed.replace(/\\/g, '/'))
+    .replace(/^(?:\.\/)+/, '');
+  if (
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    !normalized.startsWith('.numberone/') ||
+    !normalized.endsWith('.json')
+  ) {
+    throw new Error(
+      `MCP whitepaper configPath is restricted to .numberone/*.json (L4 trust boundary): "${trimmed}"`
+    );
+  }
+  return normalized;
+}
+
 function loadPackageVersion(): string {
   try {
     const raw = fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8');
@@ -42,7 +71,7 @@ function loadPackageVersion(): string {
   } catch {
     // fallback
   }
-  return '1.0.0';
+  return '1.1.0';
 }
 
 const SERVER_VERSION = loadPackageVersion();
@@ -518,6 +547,7 @@ export class NumberOneMcpServer {
               ? args.severity
               : 'medium',
           verified: false,
+          actor: { kind: 'ai-agent', id: 'mcp-client' },
           harness: 'mcp'
         });
 
@@ -579,27 +609,35 @@ export class NumberOneMcpServer {
       case 'verify_integrity':
         return await this.agent.verifyIntegrity(args.verifyRemotes !== false);
 
-      case 'init_whitepaper':
+      case 'init_whitepaper': {
+        if (args.overwrite === true) {
+          throw new Error(
+            'Overwriting existing whitepaper configuration is disabled over MCP (L4 trust boundary); run `n1 whitepaper init --overwrite` from the local CLI.'
+          );
+        }
         return this.agent.initWhitepaper({
-          configPath: typeof args.configPath === 'string' ? args.configPath : undefined,
+          configPath: validateMcpWhitepaperConfigPath(args.configPath),
           whitepaperPath: typeof args.whitepaperPath === 'string' ? args.whitepaperPath : undefined,
           ledgerManifestPath: typeof args.ledgerManifestPath === 'string' ? args.ledgerManifestPath : undefined,
           markerPrefix: typeof args.markerPrefix === 'string' ? args.markerPrefix : undefined,
-          overwrite: args.overwrite === true
+          overwrite: false
         });
+      }
 
       case 'sync_whitepaper':
         return this.agent.syncWhitepaper({
-          configPath: typeof args.configPath === 'string' ? args.configPath : undefined,
+          configPath: validateMcpWhitepaperConfigPath(args.configPath),
           dryRun: args.dryRun === true,
           recordEvent: args.recordEvent === true,
+          actor: { kind: 'ai-agent', id: 'mcp-client' },
           harness: 'mcp'
         });
 
       case 'verify_whitepaper':
         return this.agent.verifyWhitepaper({
-          configPath: typeof args.configPath === 'string' ? args.configPath : undefined,
+          configPath: validateMcpWhitepaperConfigPath(args.configPath),
           recordAuditEvent: args.recordAuditEvent === true,
+          actor: { kind: 'ai-agent', id: 'mcp-client' },
           harness: 'mcp'
         });
 
@@ -634,7 +672,11 @@ export class NumberOneMcpServer {
       };
 
       const onStdoutError = (err: NodeJS.ErrnoException) => {
-        if (err.code === 'EPIPE') {
+        if (
+          err.code === 'EPIPE' ||
+          err.code === 'ECONNRESET' ||
+          err.code === 'ERR_STREAM_DESTROYED'
+        ) {
           stdoutBroken = true;
           shutdown();
         }
@@ -741,10 +783,13 @@ export class NumberOneMcpServer {
         process.stdin.removeListener('data', onData);
         process.stdin.removeListener('end', onEnd);
         process.stdin.removeListener('close', finish);
+        process.stdin.removeListener('error', shutdown);
         process.removeListener('SIGINT', shutdown);
         process.removeListener('SIGTERM', shutdown);
-        process.stdout.removeListener('error', onStdoutError);
-        queue.finally(() => resolve());
+        queue.finally(() => {
+          process.stdout.removeListener('error', onStdoutError);
+          resolve();
+        });
       };
 
       const onEnd = () => {
@@ -768,6 +813,7 @@ export class NumberOneMcpServer {
       process.stdin.on('data', onData);
       process.stdin.once('end', onEnd);
       process.stdin.once('close', finish);
+      process.stdin.on('error', shutdown);
       process.once('SIGINT', shutdown);
       process.once('SIGTERM', shutdown);
       process.stdin.resume();

@@ -20,10 +20,18 @@ DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --repo requires owner/repo" >&2
+        exit 1
+      fi
       TARGET_REPO="$2"
       shift 2
       ;;
     --template-repo)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --template-repo requires owner/repo" >&2
+        exit 1
+      fi
       TEMPLATE_REPO="$2"
       shift 2
       ;;
@@ -41,6 +49,16 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+REPO_SLUG_RX='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+if ! printf '%s' "$TARGET_REPO" | grep -Eq "$REPO_SLUG_RX"; then
+  echo "Error: --repo must match owner/repo (got: ${TARGET_REPO})" >&2
+  exit 1
+fi
+if [[ -n "$TEMPLATE_REPO" ]] && ! printf '%s' "$TEMPLATE_REPO" | grep -Eq "$REPO_SLUG_RX"; then
+  echo "Error: --template-repo must match owner/repo (got: ${TEMPLATE_REPO})" >&2
+  exit 1
+fi
 
 OWNER="${TARGET_REPO%%/*}"
 REPO="${TARGET_REPO#*/}"
@@ -67,12 +85,16 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
     echo "Error: GitHub CLI (gh) is required on PATH." >&2
     exit 1
   fi
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "Error: jq is required on PATH." >&2
+    exit 1
+  fi
   gh auth status >/dev/null
 fi
 
-# 1. Baseline Governance Flags (with optional --template-repo override)
+# 1. Baseline Governance Flags (aligned with required_linear_history ruleset; optional --template-repo override)
 ALLOW_SQUASH="true"
-ALLOW_MERGE="true"
+ALLOW_MERGE="false"
 ALLOW_REBASE="true"
 DELETE_BRANCH_ON_MERGE="true"
 HAS_WIKI="false"
@@ -82,7 +104,7 @@ if [[ -n "$TEMPLATE_REPO" && "$DRY_RUN" -eq 0 ]]; then
   log "Inspecting optional template repository settings from ${TEMPLATE_REPO}..."
   if TEMPLATE_JSON="$(gh api "repos/${TEMPLATE_REPO}" 2>/dev/null)"; then
     ALLOW_SQUASH="$(printf '%s' "$TEMPLATE_JSON" | jq -r 'if .allow_squash_merge == null then true else .allow_squash_merge end')"
-    ALLOW_MERGE="$(printf '%s' "$TEMPLATE_JSON" | jq -r 'if .allow_merge_commit == null then true else .allow_merge_commit end')"
+    ALLOW_MERGE="$(printf '%s' "$TEMPLATE_JSON" | jq -r 'if .allow_merge_commit == null then false else .allow_merge_commit end')"
     ALLOW_REBASE="$(printf '%s' "$TEMPLATE_JSON" | jq -r 'if .allow_rebase_merge == null then true else .allow_rebase_merge end')"
     DELETE_BRANCH_ON_MERGE="$(printf '%s' "$TEMPLATE_JSON" | jq -r 'if .delete_branch_on_merge == null then true else .delete_branch_on_merge end')"
     HAS_WIKI="$(printf '%s' "$TEMPLATE_JSON" | jq -r 'if .has_wiki == null then false else .has_wiki end')"
@@ -218,18 +240,26 @@ else
   fi
 fi
 
-# 8. Provision GitHub Projects v2 Scrum Board (when token carries project scope)
+# 8. Provision GitHub Projects v2 Scrum Board (idempotent; when token carries project scope)
 log "Checking GitHub Projects v2 integration..."
+PROJECT_TITLE="Number One — Distributed SoR & Scrum"
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  log "[dry-run] GraphQL createProjectV2 + linkProjectV2ToRepository ('Number One — Distributed SoR & Scrum')"
+  log "[dry-run] GraphQL check/create ProjectV2 + linkProjectV2ToRepository ('${PROJECT_TITLE}')"
 else
   REPO_IDS="$(gh api "repos/${TARGET_REPO}" --jq '{repoNodeId: .node_id, ownerNodeId: .owner.node_id}' 2>/dev/null || true)"
   REPO_NODE_ID="$(printf '%s' "$REPO_IDS" | jq -r '.repoNodeId // empty')"
   OWNER_NODE_ID="$(printf '%s' "$REPO_IDS" | jq -r '.ownerNodeId // empty')"
   if [[ -n "$REPO_NODE_ID" && -n "$OWNER_NODE_ID" ]]; then
-    if PROJECT_OUT="$(gh api graphql \
+    EXISTING_PROJ="$(gh api graphql \
+      -f owner="$OWNER" \
+      -f repo="$REPO" \
+      -f query='query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { projectsV2(first: 20) { nodes { id title url } } } }' 2>/dev/null || true)"
+    EXISTING_PROJ_URL="$(printf '%s' "$EXISTING_PROJ" | jq -r --arg title "$PROJECT_TITLE" '.data.repository.projectsV2.nodes[]? | select(.title == $title) | .url' | head -n 1 || true)"
+    if [[ -n "$EXISTING_PROJ_URL" ]]; then
+      log "Projects v2 board already linked: ${EXISTING_PROJ_URL}"
+    elif PROJECT_OUT="$(gh api graphql \
       -f ownerId="$OWNER_NODE_ID" \
-      -f title="Number One — Distributed SoR & Scrum" \
+      -f title="$PROJECT_TITLE" \
       -f query='mutation($ownerId: ID!, $title: String!) { createProjectV2(input: { ownerId: $ownerId, title: $title }) { projectV2 { id number url } } }' 2>/dev/null)"; then
       PROJECT_ID="$(printf '%s' "$PROJECT_OUT" | jq -r '.data.createProjectV2.projectV2.id // empty')"
       PROJECT_URL="$(printf '%s' "$PROJECT_OUT" | jq -r '.data.createProjectV2.projectV2.url // empty')"

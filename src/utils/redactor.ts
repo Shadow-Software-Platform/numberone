@@ -16,8 +16,21 @@ const FORBIDDEN_RECORD_KEYS = new Set([
   'constructor',
   'toString',
   'valueOf',
-  'hasOwnProperty'
+  'hasOwnProperty',
+  'toJSON',
+  'toLocaleString',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__'
 ]);
+
+const SENSITIVE_OBJECT_KEY_RX =
+  /^(?:password|passwd|passphrase|secret|api[-_]?key|api[-_]?secret|access[-_]?key|private[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|client[-_]?secret|jwt[-_]?secret|authorization|bearer[-_]?token)$/i;
+
+const ENV_PLACEHOLDER_RX = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
 
 /**
  * Returns true if `key` is safe to use as a dynamic lookup/write key on plain objects.
@@ -29,11 +42,11 @@ export function isSafeRecordKey(key: string): boolean {
 // Matches both complete and truncated PEM / PGP private key blocks
 const PEM_BLOCK_RX = new RegExp(
   '-----BEGIN ' +
-    '(?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?' +
-    'PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END ' +
-    '(?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?' +
-    'PRIVATE KEY(?: BLOCK)?-----|$)',
-  'g'
+    '(?:RSA |EC |DSA |OPENSSH |ED25519 |SSH2 |PGP |ENCRYPTED )?' +
+    '(?:ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END ' +
+    '(?:RSA |EC |DSA |OPENSSH |ED25519 |SSH2 |PGP |ENCRYPTED )?' +
+    '(?:ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----|$)',
+  'gi'
 );
 
 const REDACTION_RULES: RedactionRule[] = [
@@ -54,7 +67,7 @@ const REDACTION_RULES: RedactionRule[] = [
   },
   {
     name: 'gitlab-token',
-    regex: /\b(?:glpat|gloas|glrt)-[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\b(?:glpat|gloas|glrt)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:GITLAB_TOKEN]'
   },
   {
@@ -64,32 +77,32 @@ const REDACTION_RULES: RedactionRule[] = [
   },
   {
     name: 'pypi-token',
-    regex: /\bpypi-[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\bpypi-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:PYPI_TOKEN]'
   },
   {
     name: 'anthropic-key',
-    regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\bsk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:ANTHROPIC_KEY]'
   },
   {
     name: 'openai-key',
-    regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:OPENAI_KEY]'
   },
   {
     name: 'google-api-key',
-    regex: /\bAIza[0-9A-Za-z_-]{35}\b/g,
+    regex: /\bAIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:GOOGLE_API_KEY]'
   },
   {
     name: 'google-oauth-token',
-    regex: /\bya29\.[0-9A-Za-z_-]{20,}\b/g,
+    regex: /\bya29\.[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:GOOGLE_OAUTH_TOKEN]'
   },
   {
     name: 'slack-token',
-    regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+    regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9-])/g,
     replace: () => '[REDACTED:SLACK_TOKEN]'
   },
   {
@@ -104,17 +117,17 @@ const REDACTION_RULES: RedactionRule[] = [
   },
   {
     name: 'bearer-or-basic-auth',
-    regex: /\b(Authorization['"]?[ \t]*[:=][ \t]*['"]?(?:Bearer|Basic)[ \t]+)([A-Za-z0-9._~+/=-]{8,})/gi,
+    regex: /\b(Authorization['"]?[ \t]*[:=][ \t]*['"]?(?:Bearer|Basic|Token|ApiKey)[ \t]+)([A-Za-z0-9._~+/=-]{8,})/gi,
     replace: (_m, prefix) => `${prefix}[REDACTED:AUTH_CREDENTIAL]`
   },
   {
     name: 'url-credentials',
-    regex: /\b((?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps|https?):\/\/[^/\s:@]*:)([^/\s@]+)(@)/gi,
+    regex: /\b((?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps|https?|wss?|ftps?|sftp|smtps?|ldaps?):\/\/[^/\s:@]*:)([^/\s@]+)(@)/gi,
     replace: (_m, prefix, _secret, at) => `${prefix}[REDACTED:URI_PASSWORD]${at}`
   },
   {
     name: 'jwt',
-    regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
     replace: () => '[REDACTED:JWT]'
   },
   {
@@ -125,7 +138,7 @@ const REDACTION_RULES: RedactionRule[] = [
     replace: (_m, prefix, val) => {
       if (
         val.startsWith('[REDACTED:') ||
-        val.startsWith('$') ||
+        ENV_PLACEHOLDER_RX.test(val) ||
         val === 'undefined' ||
         val === 'null' ||
         val === 'REDACTED'
@@ -148,7 +161,8 @@ function isAsciiAlphaNum(code: number): boolean {
 }
 
 function redactSlackWebhooks(input: string): string {
-  let cursor = input.indexOf(SLACK_WEBHOOK_PREFIX);
+  const lower = input.toLowerCase();
+  let cursor = lower.indexOf(SLACK_WEBHOOK_PREFIX);
   if (cursor === -1) return input;
 
   let out = '';
@@ -175,12 +189,12 @@ function redactSlackWebhooks(input: string): string {
         if (seg3Len > 0) {
           out += input.slice(lastEmit, cursor) + '[REDACTED:SLACK_WEBHOOK]';
           lastEmit = i;
-          cursor = input.indexOf(SLACK_WEBHOOK_PREFIX, i);
+          cursor = lower.indexOf(SLACK_WEBHOOK_PREFIX, i);
           continue;
         }
       }
     }
-    cursor = input.indexOf(SLACK_WEBHOOK_PREFIX, cursor + SLACK_WEBHOOK_PREFIX.length);
+    cursor = lower.indexOf(SLACK_WEBHOOK_PREFIX, cursor + SLACK_WEBHOOK_PREFIX.length);
   }
 
   return lastEmit === 0 ? input : out + input.slice(lastEmit);
@@ -200,14 +214,22 @@ const SENSITIVE_EXACT_BASENAMES = new Set([
   '.netrc',
   '.pgpass',
   '.git-credentials',
+  '.htpasswd',
+  '.bash_history',
+  '.zsh_history',
   'credentials.json'
 ]);
 
 const SAFE_ENV_TEMPLATE_BASENAMES = new Set(['.env.example', '.env.sample', '.env.template']);
 
-const SENSITIVE_FILE_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.tfvars'];
+const SENSITIVE_FILE_EXTENSIONS = ['.pem', '.key', '.p8', '.p12', '.pfx', '.jks', '.keystore', '.kdbx', '.tfvars'];
 
-const SENSITIVE_RELATIVE_SUFFIXES = ['.aws/credentials', '.kube/config', '.docker/config.json'];
+const SENSITIVE_RELATIVE_SUFFIXES = [
+  '.aws/credentials',
+  '.kube/config',
+  '.docker/config.json',
+  '.ssh/config'
+];
 
 /**
  * Returns true if the relative path is a known secret/credential file whose raw contents
@@ -215,12 +237,20 @@ const SENSITIVE_RELATIVE_SUFFIXES = ['.aws/credentials', '.kube/config', '.docke
  * Implemented in strictly linear O(n) time without backtracking regular expressions.
  */
 export function isSensitiveSecretFile(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  const normalized = relPath.replace(/\\/g, '/').replace(/^(\.\/)+/, '').toLowerCase();
   const lastSlash = normalized.lastIndexOf('/');
   const base = lastSlash === -1 ? normalized : normalized.slice(lastSlash + 1);
 
   if (SENSITIVE_EXACT_BASENAMES.has(base)) return true;
-  if (base.startsWith('.env.') && !SAFE_ENV_TEMPLATE_BASENAMES.has(base)) return true;
+  if (
+    (base.startsWith('.env.') || base.startsWith('.env-') || base.endsWith('.env')) &&
+    !SAFE_ENV_TEMPLATE_BASENAMES.has(base) &&
+    !base.endsWith('.example') &&
+    !base.endsWith('.sample') &&
+    !base.endsWith('.template')
+  ) {
+    return true;
+  }
   if (SENSITIVE_FILE_EXTENSIONS.some((ext) => base.endsWith(ext))) return true;
   if (
     base.endsWith('.json') &&
@@ -248,29 +278,63 @@ export function redactSecrets(input: string): string {
 /**
  * Recursively redacts all string values in an arbitrary JSON-compatible payload.
  * Enforces maxDepth cleanly (redacting beyond maxDepth instead of returning raw data),
- * preserves Date ISO values, guards against circular refs, and strips prototype-pollution keys.
+ * preserves Date ISO values, guards against circular refs (without corrupting shared DAGs),
+ * scrubs sensitive key-value pairs, strips functions/symbols/Buffer bytes, and strips prototype-pollution keys.
  */
 export function redactObjectDeep<T>(value: T, maxDepth = 12): T {
   const seen = new WeakSet<object>();
+  const MAX_VISITED = 50_000;
+  let visited = 0;
 
   function walk(node: unknown, depth: number): unknown {
+    visited += 1;
+    if (visited > MAX_VISITED) return '[REDACTED:MAX_NODES]';
     if (typeof node === 'string') return redactSecrets(node);
+    if (typeof node === 'function' || typeof node === 'symbol') return undefined;
     if (node === null || typeof node !== 'object') return node;
     if (node instanceof Date) return node.toISOString();
+    if (Buffer.isBuffer(node) || node instanceof Uint8Array) return '[REDACTED:BINARY_BUFFER]';
     if (depth >= maxDepth) return '[REDACTED:MAX_DEPTH]';
     if (seen.has(node)) return '[Circular]';
     seen.add(node);
 
-    if (Array.isArray(node)) {
-      return node.map((item) => walk(item, depth + 1));
-    }
+    try {
+      if (Array.isArray(node)) {
+        const outArr: unknown[] = new Array(node.length);
+        for (let i = 0; i < node.length; i++) {
+          const item = walk(node[i], depth + 1);
+          outArr[i] = item === undefined ? null : item;
+        }
+        return outArr;
+      }
 
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      if (!isSafeRecordKey(k)) continue;
-      out[k] = walk(v, depth + 1);
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (!isSafeRecordKey(k)) continue;
+        const safeKey = redactSecrets(k);
+        if (!isSafeRecordKey(safeKey)) continue;
+        if (typeof v === 'string' && SENSITIVE_OBJECT_KEY_RX.test(k)) {
+          if (
+            v.length === 0 ||
+            v.startsWith('[REDACTED:') ||
+            ENV_PLACEHOLDER_RX.test(v) ||
+            v === 'REDACTED'
+          ) {
+            out[safeKey] = v;
+          } else {
+            out[safeKey] = '[REDACTED:SECRET_VALUE]';
+          }
+          continue;
+        }
+        const cleaned = walk(v, depth + 1);
+        if (cleaned !== undefined) {
+          out[safeKey] = cleaned;
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(node);
     }
-    return out;
   }
 
   return walk(value, 0) as T;

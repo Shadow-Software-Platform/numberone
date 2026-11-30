@@ -9,6 +9,9 @@ RUN npm run build
 FROM node:22.22-alpine3.24@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS runtime
 LABEL org.opencontainers.image.title="Number One (n1)" \
       org.opencontainers.image.description="Harness-agnostic event-sourced authoritative workspace curator and System of Record" \
+      org.opencontainers.image.source="https://github.com/Shadow-Software-Platform/numberone" \
+      org.opencontainers.image.url="https://shadow-software-platform.github.io/numberone/" \
+      org.opencontainers.image.documentation="https://shadow-software-platform.github.io/numberone/" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 WORKDIR /app
 ENV NODE_ENV=production

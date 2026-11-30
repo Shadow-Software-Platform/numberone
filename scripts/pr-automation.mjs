@@ -48,6 +48,7 @@ export const REQUIRED_CHECK_NAMES = ['verify', 'Analyze (javascript-typescript)'
 export const DEFAULT_REPO = 'Shadow-Software-Platform/numberone';
 
 const DEPENDABOT_LOGINS = new Set(['dependabot[bot]', 'app/dependabot', 'dependabot']);
+const TRUSTED_COMMITTER_LOGINS = new Set(['dependabot[bot]', 'app/dependabot', 'dependabot', 'web-flow']);
 const ALLOWED_GHA_FILE_RX = /^\.github\/(?:workflows\/[^/]+\.ya?ml|actions\/.+|dependabot\.ya?ml)$/;
 const ALLOWED_NPM_FILES = new Set(['package.json', 'package-lock.json']);
 
@@ -59,16 +60,38 @@ function defaultGhExec(args) {
 }
 
 /**
- * Normalize semver update type strings from Dependabot metadata or PR title/versions.
- * Returns 'patch' | 'minor' | 'major' | 'unknown'.
+ * Parse highest semver update type from a Dependabot PR body's `updated-dependencies:` YAML block.
  */
-export function normalizeSemverUpdateType(rawUpdateType, title = '') {
+function parseUpdateTypeFromDependabotBody(body = '') {
+  if (!body || typeof body !== 'string') return null;
+  const rank = { patch: 1, minor: 2, major: 3 };
+  let highest = null;
+  const rx = /update-type\s*:\s*version-update:semver-(patch|minor|major)\b/gi;
+  let m;
+  while ((m = rx.exec(body)) !== null) {
+    const kind = m[1].toLowerCase();
+    if (!highest || rank[kind] > rank[highest]) {
+      highest = kind;
+    }
+  }
+  return highest;
+}
+
+/**
+ * Normalize semver update type strings from Dependabot metadata, PR body, branch name, or title.
+ * Returns 'patch' | 'minor' | 'major' | 'grouped' | 'unknown'.
+ */
+export function normalizeSemverUpdateType(rawUpdateType, title = '', headRefName = '', body = '') {
   const lowered = String(rawUpdateType ?? '').trim().toLowerCase();
   if (lowered.includes('semver-patch') || lowered === 'patch') return 'patch';
   if (lowered.includes('semver-minor') || lowered === 'minor') return 'minor';
   if (lowered.includes('semver-major') || lowered === 'major') return 'major';
 
-  // Fallback: parse `from X.Y.Z to A.B.C` from Dependabot PR title
+  // Fallback 1: parse `updated-dependencies:` YAML metadata embedded in Dependabot PR body
+  const fromBody = parseUpdateTypeFromDependabotBody(body);
+  if (fromBody) return fromBody;
+
+  // Fallback 2: parse `from X.Y.Z to A.B.C` from Dependabot PR title
   const bumpMatch = /\bfrom\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?\s+to\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/i.exec(
     title
   );
@@ -84,8 +107,10 @@ export function normalizeSemverUpdateType(rawUpdateType, title = '') {
     if (newPat !== oldPat) return 'patch';
   }
 
-  // Grouped minor-and-patch PR title/branch heuristic
-  if (/\bminor-and-patch\b/i.test(title)) return 'minor';
+  // Fallback 3: grouped minor-and-patch PR title or Dependabot branch name (e.g. dependabot/npm_and_yarn/minor-and-patch-*)
+  if (/\bminor-and-patch\b/i.test(title) || /\/minor-and-patch(?:[-/]|$)/i.test(String(headRefName ?? ''))) {
+    return 'minor';
+  }
   // General Dependabot grouped PR (e.g. `bump the codeql-action group with 3 updates`)
   if (/\bbump the [^\s]+ group\b/i.test(title)) return 'grouped';
   return 'unknown';
@@ -121,7 +146,7 @@ export function inferNpmDependencyScope(rawDependencyType, dependencyNames = [],
     const devDeps = new Set(Object.keys(pkgJson.devDependencies ?? {}));
     const names = [...dependencyNames];
     if (names.length === 0) {
-      const m = /\bbump\s+(@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s+from\b/i.exec(title);
+      const m = /\bbump\s+(@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)(?:\s+from\b|\s*$)/i.exec(title);
       if (m?.[1]) names.push(m[1]);
     }
     if (names.length > 0) {
@@ -133,7 +158,8 @@ export function inferNpmDependencyScope(rawDependencyType, dependencyNames = [],
 }
 
 /**
- * Validate that every commit on the PR is authored by Dependabot and cryptographically signed.
+ * Validate that every commit on the PR is authored by Dependabot, committed by Dependabot/GitHub,
+ * and cryptographically signed.
  */
 export function verifyDependabotCommits(commits = []) {
   const issues = [];
@@ -150,6 +176,19 @@ export function verifyDependabotCommits(commits = []) {
       authorEmail === '49699333+dependabot[bot]@users.noreply.github.com';
     if (!isDependabotAuthor) {
       issues.push(`Commit ${oid} was authored by "${c.authorLogin || c.authorEmail || 'unknown'}", not dependabot[bot].`);
+    }
+    const committerLogin = String(c.committerLogin ?? '').toLowerCase();
+    const committerEmail = String(c.committerEmail ?? '').toLowerCase();
+    if (committerLogin || committerEmail) {
+      const isTrustedCommitter =
+        TRUSTED_COMMITTER_LOGINS.has(committerLogin) ||
+        committerEmail === 'noreply@github.com' ||
+        committerEmail === '49699333+dependabot[bot]@users.noreply.github.com';
+      if (!isTrustedCommitter) {
+        issues.push(
+          `Commit ${oid} was committed by "${c.committerLogin || c.committerEmail}", not dependabot[bot] or GitHub web-flow.`
+        );
+      }
     }
     if (!c.signatureValid) {
       issues.push(`Commit ${oid} does not have a verified GitHub commit signature (state=${c.signatureState ?? 'UNKNOWN'}).`);
@@ -218,7 +257,12 @@ export function evaluateDependabotPr(input, options = {}) {
     : [];
 
   const ecosystem = inferEcosystem(input.packageEcosystem, input.headRefName, files);
-  const updateType = normalizeSemverUpdateType(input.updateType, input.title);
+  const updateType = normalizeSemverUpdateType(
+    input.updateType,
+    input.title,
+    input.headRefName,
+    input.body
+  );
   const npmScope =
     ecosystem === 'npm'
       ? inferNpmDependencyScope(input.dependencyType, dependencyNames, input.title, pkgJson)
@@ -366,6 +410,7 @@ export function fetchPrDetailsGraphQL(repo, prNumber, ghExec = defaultGhExec) {
         pullRequest(number: $number) {
           number
           title
+          body
           url
           state
           isDraft
@@ -374,12 +419,13 @@ export function fetchPrDetailsGraphQL(repo, prNumber, ghExec = defaultGhExec) {
           mergeable
           mergeStateStatus
           author { login }
-          files(first: 100) { nodes { path } }
+          files(first: 100) { nodes { path changeType } }
           commits(first: 50) {
             nodes {
               commit {
                 oid
                 author { email user { login } }
+                committer { email user { login } }
                 signature { isValid state }
               }
             }
@@ -437,9 +483,11 @@ function normalizeGraphqlPr(pr) {
       });
     }
   }
+  const fileNodes = pr.files?.nodes ?? [];
   return {
     number: pr.number,
     title: pr.title,
+    body: typeof pr.body === 'string' ? pr.body : '',
     url: pr.url,
     state: pr.state,
     isDraft: Boolean(pr.isDraft),
@@ -448,11 +496,16 @@ function normalizeGraphqlPr(pr) {
     mergeable: pr.mergeable,
     mergeStateStatus: pr.mergeStateStatus,
     authorLogin: pr.author?.login ?? '',
-    files: (pr.files?.nodes ?? []).map((f) => f.path),
+    files: fileNodes.map((f) => f.path),
+    deletedFiles: fileNodes
+      .filter((f) => String(f.changeType ?? '').toUpperCase() === 'DELETED')
+      .map((f) => f.path),
     commits: (pr.commits?.nodes ?? []).map((n) => ({
       oid: n.commit.oid,
       authorLogin: n.commit.author?.user?.login ?? '',
       authorEmail: n.commit.author?.email ?? '',
+      committerLogin: n.commit.committer?.user?.login ?? '',
+      committerEmail: n.commit.committer?.email ?? '',
       signatureValid: Boolean(n.commit.signature?.isValid),
       signatureState: n.commit.signature?.state ?? 'UNSIGNED'
     })),
@@ -466,7 +519,10 @@ function normalizeGraphqlPr(pr) {
  * (zero checkout of untrusted PR code) and optionally verify remote tag-to-SHA provenance.
  */
 export function auditPrWorkflowFiles(repo, prData, verifyRemoteTags = false, ghExec = defaultGhExec) {
-  const workflowFiles = (prData.files ?? []).filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(f));
+  const deletedSet = new Set(Array.isArray(prData.deletedFiles) ? prData.deletedFiles : []);
+  const workflowFiles = (prData.files ?? []).filter(
+    (f) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(f) && !deletedSet.has(f)
+  );
   const workflowAudits = [];
   const remoteTagChecks = [];
   const seenTagLookups = new Map();
@@ -485,9 +541,9 @@ export function auditPrWorkflowFiles(repo, prData, verifyRemoteTags = false, ghE
 
     if (verifyRemoteTags) {
       for (const u of audit.uses) {
-        if (!u.isPinnedSha || !u.tagComment) continue;
+        if (!u.isPinnedSha || u.hasInvalidPathSegment) continue;
         const pinnedSha = u.ref.toLowerCase();
-        if (!EXACT_SEMVER_TAG_RX.test(u.tagComment)) {
+        if (!u.tagComment || !EXACT_SEMVER_TAG_RX.test(u.tagComment)) {
           const commitKey = `${u.repo}@${pinnedSha}`;
           let exists = seenCommitLookups.get(commitKey);
           if (exists === undefined) {
@@ -502,7 +558,7 @@ export function auditPrWorkflowFiles(repo, prData, verifyRemoteTags = false, ghE
             file: wfPath,
             action: u.action,
             repo: u.repo,
-            tag: u.tagComment,
+            tag: u.tagComment ?? '(sha-only)',
             pinnedSha,
             resolvedSha: exists ? pinnedSha : null,
             matched: exists,
@@ -611,8 +667,15 @@ export function formatTriageComment(result) {
   return lines.join('\n');
 }
 
+const BOT_COMMENT_LOGINS = new Set(['github-actions[bot]', 'github-actions', 'app/github-actions']);
+
 function upsertTriageComment(repo, prNumber, existingComments, body, ghExec = defaultGhExec) {
-  const existing = existingComments.find((c) => typeof c.body === 'string' && c.body.includes(TRIAGE_COMMENT_MARKER));
+  const existing = existingComments.find(
+    (c) =>
+      BOT_COMMENT_LOGINS.has(String(c.author?.login ?? '').toLowerCase()) &&
+      typeof c.body === 'string' &&
+      c.body.includes(TRIAGE_COMMENT_MARKER)
+  );
   if (existing?.databaseId) {
     ghExec(['api', '-X', 'PATCH', `repos/${repo}/issues/comments/${existing.databaseId}`, '-f', `body=${body}`]);
   } else {
@@ -646,12 +709,12 @@ function syncPolicyLabels(repo, prNumber, recommendedLabel, ghExec = defaultGhEx
  * Run local typecheck + build + Vitest + workflow integrity check on a PR head commit
  * in an isolated temporary git worktree (never mutates the caller's working tree).
  */
-function runLocalVerificationOnRef(headOid) {
+function runLocalVerificationOnRef(prNumber, headOid) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n1-pr-verify-'));
   try {
-    execFileSync('git', ['fetch', 'origin', headOid], { stdio: 'inherit' });
+    execFileSync('git', ['fetch', 'origin', `refs/pull/${prNumber}/head`], { stdio: 'inherit' });
     execFileSync('git', ['worktree', 'add', '--detach', tmpDir, headOid], { stdio: 'inherit' });
-    execFileSync('npm', ['ci'], { cwd: tmpDir, stdio: 'inherit' });
+    execFileSync('npm', ['ci', '--ignore-scripts'], { cwd: tmpDir, stdio: 'inherit' });
     execFileSync('npm', ['run', 'typecheck'], { cwd: tmpDir, stdio: 'inherit' });
     execFileSync('npm', ['run', 'build'], { cwd: tmpDir, stdio: 'inherit' });
     execFileSync('npm', ['test'], { cwd: tmpDir, stdio: 'inherit' });
@@ -787,7 +850,7 @@ function handleSweep(args) {
     if (apply && evaluation.status === 'READY_TO_MERGE') {
       if (args.localTest) {
         console.log(`[pr-automation] Running isolated local verification on PR #${prNumber} (${prData.headRefOid.slice(0, 10)})...`);
-        runLocalVerificationOnRef(prData.headRefOid);
+        runLocalVerificationOnRef(prNumber, prData.headRefOid);
       }
       const approvalNote = `Automated CODEOWNER verification passed via scripts/pr-automation.mjs (ecosystem=${evaluation.ecosystem}, update=${evaluation.updateType}, commits=${evaluation.commitCheck.commitCount} verified, checks=all green).`;
       defaultGhExec(['pr', 'review', String(prNumber), '-R', repo, '--approve', '--body', approvalNote]);

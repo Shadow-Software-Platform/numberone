@@ -2,7 +2,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StreamStore } from '../core/stream-store.js';
-import { atomicWriteJsonSync, ensureDir, readJsonSafe } from '../utils/fs-helpers.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSafe,
+  readTextFileSafe
+} from '../utils/fs-helpers.js';
 import { isProcessAlive, readProcStartTicks, withFileLockSync } from '../utils/lock.js';
 
 export interface DaemonPidRecord {
@@ -84,21 +89,21 @@ export class WatcherDaemonManager {
     if (json && typeof json.pid === 'number' && Number.isFinite(json.pid)) {
       return json;
     }
-    // Backward compatibility with legacy bare-integer pidfile
-    try {
-      if (!fs.existsSync(this.pidFile)) return null;
-      const raw = fs.readFileSync(this.pidFile, 'utf8').trim();
-      const pid = Number.parseInt(raw, 10);
-      if (Number.isFinite(pid)) {
-        return {
-          pid,
-          startedAt: '',
-          workspaceRoot: this.workspaceRoot,
-          cliEntryScript: ''
-        };
+    // Backward compatibility with legacy bare-integer pidfile (bounded, O_NOFOLLOW-safe)
+    const raw = readTextFileSafe(this.pidFile, 4096);
+    if (raw !== null) {
+      const trimmed = raw.trim();
+      if (/^\d{1,10}$/.test(trimmed)) {
+        const pid = Number.parseInt(trimmed, 10);
+        if (Number.isSafeInteger(pid) && pid > 0) {
+          return {
+            pid,
+            startedAt: '',
+            workspaceRoot: this.workspaceRoot,
+            cliEntryScript: ''
+          };
+        }
       }
-    } catch {
-      // ignore
     }
     return null;
   }
@@ -174,6 +179,9 @@ export class WatcherDaemonManager {
             stdio: ['ignore', outFd, outFd]
           }
         );
+        child.on('error', () => {
+          // Handled via missing childPid below; avoid unhandled 'error' crash
+        });
         child.unref();
         childPid = child.pid;
       } finally {

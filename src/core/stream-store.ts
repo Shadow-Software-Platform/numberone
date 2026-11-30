@@ -4,10 +4,12 @@ import { z } from 'zod';
 import { GENESIS_HASH, hashObject, sha256Hex } from './hash.js';
 import { generateUlid } from './ulid.js';
 import {
+  ActorSchema,
   AppendEventInput,
   BlobRef,
   NumberOneConfig,
   RemoteRecordRef,
+  RemoteRecordRefSchema,
   StreamEvent,
   StreamEventSchema
 } from './types.js';
@@ -20,7 +22,7 @@ import {
   readJsonSafe
 } from '../utils/fs-helpers.js';
 import { withFileLockSync } from '../utils/lock.js';
-import { redactObjectDeep, redactSecrets } from '../utils/redactor.js';
+import { isSafeRecordKey, redactObjectDeep, redactSecrets } from '../utils/redactor.js';
 
 export const StreamHeadSchema = z.object({
   schemaVersion: z.literal(1),
@@ -59,6 +61,7 @@ export interface StreamQuery {
 export const NUMBERONE_DIR = '.numberone';
 
 const EVENT_FILENAME_RX = /^(\d+)-([^/]+)\.json$/;
+const MAX_BLOB_BYTES = 50_000_000;
 
 function padSeq(seq: number): string {
   return String(seq).padStart(8, '0');
@@ -80,6 +83,12 @@ function isRedactableContentType(contentType: string): boolean {
     ct === 'application/xml' ||
     ct === 'application/yaml' ||
     ct === 'application/x-yaml' ||
+    ct === 'application/javascript' ||
+    ct === 'application/typescript' ||
+    ct === 'application/x-sh' ||
+    ct === 'application/toml' ||
+    ct === 'application/x-www-form-urlencoded' ||
+    ct === 'application/x-pem-file' ||
     ct.endsWith('+json') ||
     ct.endsWith('+xml')
   );
@@ -137,7 +146,7 @@ export class StreamStore {
   }
 
   private readHeadStrict(): StreamHead | null {
-    const raw = readJsonSafe<unknown>(this.headPath);
+    const raw = readJsonSafe<unknown>(this.headPath, 1_000_000, this.streamDir);
     if (!raw) return null;
     const parsed = StreamHeadSchema.safeParse(raw);
     return parsed.success ? parsed.data : null;
@@ -156,7 +165,8 @@ export class StreamStore {
    * Fail-closed head resolution:
    *  - Heals `head.json` ONLY when a prior crash wrote the exact next valid chained event
    *    (`lastEvent.seq === cachedHead.lastSeq + 1 && prevHash === cachedHead.lastHash && hash valid`)
-   *    or when `head.json` is absent and the tip event's self-hash is valid.
+   *    or when `head.json` is absent/partial and the tip event chains contiguously (`seq === files.length`)
+   *    from the preceding verified event (or `GENESIS_HASH` for seq 1).
    *  - Refuses (throws) on tip tampering, sequence gaps, truncation, or corrupt tip files.
    */
   private resolveAuthoritativeHeadLocked(): StreamHead {
@@ -239,7 +249,31 @@ export class StreamStore {
       return healed;
     }
 
-    // head.json was absent or partial: recover only if rawHead didn't exist with incompatible schema
+    // head.json was absent or partial: verify contiguous sequence & prevHash linkage before healing
+    if (lastEvent.seq !== files.length) {
+      throw new Error(
+        `Stream integrity violation: cannot recover head.json because tip seq=${lastEvent.seq} != event count ${files.length}.`
+      );
+    }
+    if (files.length === 1) {
+      if (lastEvent.prevHash !== GENESIS_HASH) {
+        throw new Error(
+          'Stream integrity violation: cannot recover head.json because seq=1 prevHash does not match GENESIS_HASH.'
+        );
+      }
+    } else {
+      const prevEvent = this.readEventFile(files[files.length - 2]!);
+      if (
+        prevEvent.seq !== lastEvent.seq - 1 ||
+        this.computeEventHash(prevEvent) !== prevEvent.hash ||
+        lastEvent.prevHash !== prevEvent.hash
+      ) {
+        throw new Error(
+          `Stream integrity violation: cannot recover head.json because tip seq=${lastEvent.seq} does not chain cleanly from seq=${prevEvent.seq}.`
+        );
+      }
+    }
+
     const recovered: StreamHead = {
       schemaVersion: 1,
       lastSeq: lastEvent.seq,
@@ -304,7 +338,7 @@ export class StreamStore {
   }
 
   public readConfig(): NumberOneConfig | null {
-    return readJsonSafe<NumberOneConfig>(this.configPath);
+    return readJsonSafe<NumberOneConfig>(this.configPath, 1_000_000, this.rootDir);
   }
 
   public writeConfig(config: NumberOneConfig): void {
@@ -359,13 +393,30 @@ export class StreamStore {
       buf = content;
     }
 
+    if (buf.length > MAX_BLOB_BYTES) {
+      throw new Error(`Blob "${key}" (${buf.length} bytes) exceeds maximum allowed blob size (${MAX_BLOB_BYTES} bytes).`);
+    }
+
     const hash = sha256Hex(buf);
     const blobPath = path.join(this.blobsDir, hash);
-    if (!fs.existsSync(blobPath)) {
+    let needsWrite = true;
+    try {
+      const st = fs.lstatSync(blobPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Security violation (CWE-59): refusing to use symlinked blob path ${blobPath}`);
+      }
+      if (st.isFile() && st.size === buf.length) {
+        needsWrite = false;
+      }
+    } catch (err: unknown) {
+      const code = err && typeof err === 'object' ? (err as { code?: string }).code : undefined;
+      if (code !== 'ENOENT') throw err;
+    }
+    if (needsWrite) {
       atomicWriteFileSync(blobPath, buf, 0o600);
     }
     return {
-      key,
+      key: redactSecrets(key),
       sha256: hash,
       uri: `n1://fallback/${hash}`,
       sizeBytes: buf.length,
@@ -373,7 +424,7 @@ export class StreamStore {
     };
   }
 
-  public readBlob(sha256: string, maxBytes = 50_000_000): Buffer | null {
+  public readBlob(sha256: string, maxBytes = MAX_BLOB_BYTES): Buffer | null {
     const clean = sha256.replace(/^n1:\/\/fallback\//, '');
     if (!/^[a-f0-9]{64}$/.test(clean)) return null;
     const blobPath = path.join(this.blobsDir, clean);
@@ -407,6 +458,14 @@ export class StreamStore {
         );
       }
 
+      // Normalize & strip unknown properties from actor via Zod BEFORE computing the SHA-256 hash
+      // so in-memory hashes ALWAYS equal on-disk reloaded hashes!
+      const parsedActor = ActorSchema.parse(input.actor);
+      const sanitizedActor = {
+        kind: parsedActor.kind,
+        id: redactSecrets(parsedActor.id),
+        ...(parsedActor.name !== undefined ? { name: redactSecrets(parsedActor.name) } : {})
+      };
       const sanitizedSummary = redactSecrets(input.summary);
       const sanitizedPayload = redactObjectDeep(input.payload ?? {});
 
@@ -416,13 +475,13 @@ export class StreamStore {
         seq: nextSeq,
         timestamp,
         type: input.type,
-        actor: input.actor,
-        harness: input.harness ?? 'cli',
-        sessionId: input.sessionId ?? `session-${id.slice(0, 10)}`,
+        actor: sanitizedActor,
+        harness: redactSecrets(input.harness ?? 'cli'),
+        sessionId: redactSecrets(input.sessionId ?? `session-${id.slice(0, 10)}`),
         causationId: input.causationId,
         correlationId: input.correlationId,
         summary: sanitizedSummary,
-        tags: Array.from(new Set(input.tags ?? [])).sort(),
+        tags: Array.from(new Set((input.tags ?? []).map((t) => redactSecrets(t)))).sort(),
         affectedPaths: Array.from(
           new Set((input.affectedPaths ?? []).map((p) => p.replace(/\\/g, '/')))
         ).sort(),
@@ -436,11 +495,16 @@ export class StreamStore {
         prevHash: head.lastHash
       };
 
-      const hash = this.computeEventHash(baseEvent);
-      const fullEvent: StreamEvent = StreamEventSchema.parse({
+      // Validate envelope structure prior to hashing so Zod stripping can never desync `hash`
+      const normalizedWithoutHash = StreamEventSchema.parse({
         ...baseEvent,
-        hash
+        hash: GENESIS_HASH
       });
+      const hash = this.computeEventHash(normalizedWithoutHash);
+      const fullEvent: StreamEvent = {
+        ...normalizedWithoutHash,
+        hash
+      };
 
       const filename = `${padSeq(nextSeq)}-${id}.json`;
       const filePath = path.join(this.eventsDir, filename);
@@ -488,8 +552,13 @@ export class StreamStore {
       .sort((a, b) => {
         const pa = parseEventFilename(a);
         const pb = parseEventFilename(b);
-        if (pa && pb && pa.seq !== pb.seq) return pa.seq - pb.seq;
-        return a.localeCompare(b);
+        if (pa && pb) {
+          if (pa.seq !== pb.seq) return pa.seq - pb.seq;
+          return a < b ? -1 : a > b ? 1 : 0;
+        }
+        if (pa && !pb) return -1;
+        if (!pa && pb) return 1;
+        return a < b ? -1 : a > b ? 1 : 0;
       });
   }
 
@@ -533,6 +602,9 @@ export class StreamStore {
    * opening or parsing files on disk so incremental replay and lookbacks stay fast at scale.
    */
   public query(filter: StreamQuery = {}): StreamEvent[] {
+    if (filter.limit !== undefined && (!Number.isFinite(filter.limit) || filter.limit <= 0)) {
+      return [];
+    }
     let files = this.listEventFiles();
 
     if (filter.sinceSeq !== undefined || filter.untilSeq !== undefined) {
@@ -600,13 +672,20 @@ export class StreamStore {
     backendKey: string,
     ref: RemoteRecordRef
   ): StreamEvent | null {
+    if (!isSafeRecordKey(backendKey)) {
+      throw new Error(`Rejected unsafe remote backend key "${backendKey}".`);
+    }
+    const validatedRef = RemoteRecordRefSchema.parse(ref);
     return this.withStreamLock(() => {
       const files = this.listEventFiles();
       const match = files.find((f) => parseEventFilename(f)?.id === eventId);
       if (!match) return null;
       const fullPath = path.join(this.eventsDir, match);
       const parsed = this.readEventFile(match);
-      parsed.storageManifest.remotes[backendKey] = ref;
+      if (this.computeEventHash(parsed) !== parsed.hash) {
+        throw new Error(`Stream integrity violation: refusing to attach remote ref to tampered event ${eventId}.`);
+      }
+      parsed.storageManifest.remotes[backendKey] = validatedRef;
       atomicWriteJsonSync(fullPath, parsed, 0o600);
       return parsed;
     });

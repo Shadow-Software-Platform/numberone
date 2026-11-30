@@ -69,10 +69,16 @@ export function evaluatePracticeMatcherOnVirtualFiles(
     const scoped = matcher.fileGlob
       ? files.filter((f) => matchesSimpleGlob(f.path, matcher.fileGlob!))
       : files;
-    if (
-      scoped.length === 0 ||
-      !scoped.some((f) => rx.test(f.content.slice(0, MAX_REGEX_INPUT_LENGTH)))
-    ) {
+    if (scoped.length === 0) {
+      return {
+        violated: false,
+        evidence: matcher.fileGlob
+          ? `No files matched glob "${matcher.fileGlob}"; requiredContentRegex not applicable.`
+          : `No files in scope for requiredContentRegex.`,
+        matchedPaths: []
+      };
+    }
+    if (!scoped.some((f) => rx.test(f.content.slice(0, MAX_REGEX_INPUT_LENGTH)))) {
       return {
         violated: true,
         evidence: `Required pattern /${matcher.requiredContentRegex}/ not found${matcher.fileGlob ? ` in ${matcher.fileGlob}` : ''}.`,

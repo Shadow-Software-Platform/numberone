@@ -47,6 +47,7 @@ export function extractActionUses(content, filePath = '') {
     const rawComment = (match[3] ?? '').trim();
     const tagMatch = TAG_COMMENT_RX.exec(rawComment);
     const parts = fullAction.split('/');
+    const hasInvalidPathSegment = parts.some((p) => p === '.' || p === '..');
     const repo = `${parts[0]}/${parts[1]}`;
     const subpath = parts.length > 2 ? parts.slice(2).join('/') : '';
     uses.push({
@@ -57,6 +58,7 @@ export function extractActionUses(content, filePath = '') {
       subpath,
       ref,
       isPinnedSha: SHA40_RX.test(ref),
+      hasInvalidPathSegment,
       tagComment: tagMatch ? tagMatch[1] : null,
       rawComment
     });
@@ -120,12 +122,12 @@ export function auditWorkflowContent(relPath, content) {
     errors.push({ file: relPath, code: 'missing-jobs', message: 'Missing top-level `jobs:` block.' });
   }
 
-  // 1. Explicit least-privilege permissions
-  if (!/^\s*permissions\s*:/m.test(content)) {
+  // 1. Explicit least-privilege top-level permissions
+  if (!/^permissions\s*:/m.test(content)) {
     errors.push({
       file: relPath,
       code: 'missing-permissions',
-      message: 'Missing explicit `permissions:` block.'
+      message: 'Missing explicit top-level `permissions:` block.'
     });
   } else if (/^\s*permissions\s*:\s*write-all\b/im.test(content)) {
     errors.push({
@@ -135,8 +137,16 @@ export function auditWorkflowContent(relPath, content) {
     });
   }
 
-  // 2. Immutable 40-char commit SHA pinning
+  // 2. Immutable 40-char commit SHA pinning & safe action path segments
   for (const u of uses) {
+    if (u.hasInvalidPathSegment) {
+      errors.push({
+        file: relPath,
+        line: u.line,
+        code: 'invalid-action-path',
+        message: `Action \`${u.action}@${u.ref}\` contains illegal '.' or '..' path traversal segment(s).`
+      });
+    }
     if (!u.isPinnedSha) {
       errors.push({
         file: relPath,
@@ -153,7 +163,10 @@ export function auditWorkflowContent(relPath, content) {
     /^\s*on\s*:\s*\[[^\]]*\bpull_request_target\b/m.test(content);
   if (hasPullRequestTarget) {
     const unsafeRefCheckout =
-      /\bref\s*:\s*['"]?\$\{\{\s*github\.(?:event\.pull_request\.head\.(?:sha|ref)|head_ref)\b/.test(
+      /\bref\s*:\s*['"]?\$\{\{\s*github\.(?:event\.pull_request\.(?:head\.(?:sha|ref)|merge_commit_sha)|head_ref)\b/.test(
+        content
+      ) ||
+      /\bref\s*:\s*['"]?refs\/pull\/\$\{\{\s*github\.event\.(?:pull_request\.number|number)\s*\}\}\/(?:head|merge)\b/.test(
         content
       );
     if (unsafeRefCheckout) {
@@ -161,7 +174,7 @@ export function auditWorkflowContent(relPath, content) {
         file: relPath,
         code: 'unsafe-pull-request-target-checkout',
         message:
-          'Workflow uses `pull_request_target` and checks out untrusted PR head code, risking secret/token exfiltration.'
+          'Workflow uses `pull_request_target` and checks out untrusted PR head/merge code, risking secret/token exfiltration.'
       });
     }
   }
@@ -355,7 +368,7 @@ export function verifyRepositoryWorkflows(options = {}) {
     const seenTags = new Map();
     const seenCommits = new Map();
     for (const u of allUses) {
-      if (!u.isPinnedSha) continue;
+      if (!u.isPinnedSha || u.hasInvalidPathSegment) continue;
       if (!u.tagComment) {
         warnings.push({
           file: u.file,

@@ -598,7 +598,7 @@ describe('Living Whitepaper Engine — Evidence Sync, Anti-Hallucination & Crypt
       nullVal: null,
       emptyStr: '',
       boolFalse: false,
-      noteWithPipeAndSecret: `col1 | col2\nline2 token=${fakeGhp}`
+      noteWithPipeAndSecret: `col1 \\| col2\nline2 token=${fakeGhp}`
     });
     // Place sensitive files in sealed dir and root to verify auto-skip & rejection
     fs.writeFileSync(path.join(ws, '.env'), `SECRET=${fakeGhp}\n`, 'utf8');
@@ -670,7 +670,7 @@ describe('Living Whitepaper Engine — Evidence Sync, Anti-Hallucination & Crypt
     const wpContent = fs.readFileSync(path.join(ws, wpRel), 'utf8');
     expect(wpContent).toContain('Fixed0=100 MiB0=2 KiB0=4');
     expect(wpContent).not.toContain(fakeGhp);
-    expect(wpContent).toContain('col1 \\| col2 line2 token=[REDACTED:');
+    expect(wpContent).toContain('col1 \\\\\\| col2 line2 token=[REDACTED:');
 
     const ledgerPath = path.join(ws, 'proofs/ledger_manifest.json');
     const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as {

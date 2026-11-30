@@ -458,6 +458,7 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(wf).toContain('npm ci --ignore-scripts');
     expect(wf).toContain('npm publish --provenance --access public');
     expect(wf).toContain('npm publish --dry-run --access public');
+    expect(wf).toContain('find "$(pwd)/release-artifacts"');
     expect(wf).toContain('gh release create');
     expect(wf).not.toMatch(/registry-url\s*:/);
 

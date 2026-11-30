@@ -143,6 +143,17 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   return false;
 }
 
+function stripBracketsAndTrailingDots(raw: string): string {
+  let s = raw;
+  if (s.startsWith('[')) s = s.slice(1);
+  if (s.endsWith(']')) s = s.slice(0, -1);
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 46 /* '.' */) {
+    end -= 1;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
 export function validateHttpUrl(
   rawUrl: string,
   options: { allowPrivateHosts?: boolean; requireHttps?: boolean } = {}
@@ -168,7 +179,7 @@ export function validateHttpUrl(
   }
 
   // Strip IPv6 brackets and trailing FQDN dots (e.g. `localhost.`, `metadata.google.internal.`)
-  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  const host = stripBracketsAndTrailingDots(parsed.hostname).toLowerCase();
   if (!host) {
     throw new Error('Invalid URL: empty host');
   }
@@ -188,7 +199,7 @@ export function validateHttpUrl(
 }
 
 async function assertResolvedHostPublic(hostname: string): Promise<void> {
-  const clean = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const clean = stripBracketsAndTrailingDots(hostname);
   if (net.isIP(clean) || clean.includes('%')) {
     if (isPrivateOrReservedIp(clean)) {
       throw new Error(`Blocked SSRF IP target "${clean}"`);
@@ -246,14 +257,14 @@ export function isTrustedHostForAmbientToken(
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+    const host = stripBracketsAndTrailingDots(parsed.hostname).toLowerCase();
     if (!host) return false;
     if (officialHostPredicates.some((fn) => fn(host))) return true;
     const extraRaw = process.env.N1_TRUSTED_API_HOSTS ?? '';
     if (!extraRaw.trim()) return false;
     const allowedHosts = extraRaw
       .split(',')
-      .map((s) => s.trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase())
+      .map((s) => stripBracketsAndTrailingDots(s.trim()).toLowerCase())
       .filter(Boolean);
     return allowedHosts.includes(host);
   } catch {

@@ -272,7 +272,7 @@ export function discoverNumberOneWorkspaces(options: {
     if (found.length >= maxWorkspaces) return false;
     const resolved = path.resolve(candidate);
     if (!isInitializedWorkspaceDir(resolved)) return false;
-    let canonical = resolved;
+    let canonical: string;
     try {
       canonical = fs.realpathSync(resolved);
     } catch {

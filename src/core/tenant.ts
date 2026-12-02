@@ -656,11 +656,16 @@ export function detectGitStreamMetadata(workspaceRoot: string): GitStreamMetadat
   };
 }
 
-function detectHomeDir(): string {
+function tryResolveProfileDir(overrideDir?: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = overrideDir?.trim() || env.N1_PROFILE_DIR?.trim();
+  if (raw) {
+    return path.resolve(raw);
+  }
   try {
-    return os.homedir();
+    const home = os.homedir();
+    return home ? path.join(home, '.numberone') : null;
   } catch {
-    return os.tmpdir();
+    return null;
   }
 }
 
@@ -669,11 +674,13 @@ function detectHomeDir(): string {
  * overridable via `N1_PROFILE_DIR` or explicit `overrideDir`).
  */
 export function resolveProfileDir(overrideDir?: string, env: NodeJS.ProcessEnv = process.env): string {
-  const raw = overrideDir?.trim() || env.N1_PROFILE_DIR?.trim();
-  if (raw) {
-    return path.resolve(raw);
+  const resolved = tryResolveProfileDir(overrideDir, env);
+  if (!resolved) {
+    throw new Error(
+      'Unable to resolve user home directory for Number One profile. Set N1_PROFILE_DIR to an explicit private directory.'
+    );
   }
-  return path.join(detectHomeDir(), '.numberone');
+  return resolved;
 }
 
 export function getUserProfilePath(overrideDir?: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -695,7 +702,10 @@ export function readUserTenantProfile(
   overrideDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): UserTenantProfile {
-  const dir = resolveProfileDir(overrideDir, env);
+  const dir = tryResolveProfileDir(overrideDir, env);
+  if (!dir) {
+    return createEmptyUserProfile();
+  }
   const profilePath = path.join(dir, 'profile.json');
   const raw = readJsonSafe<unknown>(profilePath, 512_000, dir);
   if (!raw) {
@@ -957,8 +967,9 @@ export function listProfileTenants(
   const tenants = Object.values(profile.tenants).sort((a, b) =>
     a.tenant.slug.localeCompare(b.tenant.slug)
   );
+  const resolvedDir = tryResolveProfileDir(overrideDir, env);
   return {
-    profilePath: getUserProfilePath(overrideDir, env),
+    profilePath: resolvedDir ? path.join(resolvedDir, 'profile.json') : '(unset — set N1_PROFILE_DIR)',
     defaultTenant: profile.defaultTenant,
     defaultOwnerId: profile.defaultOwnerId,
     defaultBridgeUrl: profile.defaultBridgeUrl,

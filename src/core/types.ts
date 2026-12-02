@@ -368,6 +368,26 @@ export interface BridgeConfig {
   };
 }
 
+export interface PromptTraceRecord {
+  id: string;
+  eventId: string;
+  seq: number;
+  timestamp: string;
+  harness: string;
+  sessionId: string;
+  actor: Actor;
+  model?: string;
+  latencyMs?: number;
+  input: string;
+  inference: string;
+  output: string;
+  inputBlobHash?: string;
+  inferenceBlobHash?: string;
+  outputBlobHash?: string;
+  affectedPaths: string[];
+  tags: string[];
+}
+
 export interface WorkspaceProjection {
   projectionVersion: number;
   snapshotDigest?: string;
@@ -410,6 +430,7 @@ export interface WorkspaceProjection {
     thought: string;
     tags: string[];
   }>;
+  promptTraces: PromptTraceRecord[];
   officers: Record<OfficerRole, OfficerStateProjection>;
   partySessions: Record<string, PartySessionSummary>;
   releases: Record<string, ReleaseRecord>;

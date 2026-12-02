@@ -310,6 +310,8 @@ INSTITUTIONAL MEMORY & AUTHORITY COMMANDS:
   consult --intent "..." Query lessons learned, failed attempts, and active directives
   arbitrate --action ... Submit a proposed plan/action for authoritative Number One verdict
   think "<thought>"      Record intermediate AI/human thinking into the stream
+  prompt --input ...     Store prompt input, inference (thinking), and output for Bridge consumption
+  prompts [--limit N]    List stored prompt traces (input, inference, output) from the stream
   dead-end --approach .. Record a failed approach so it is never retried across sessions
   lesson --title ...     Capture a durable Lesson Learned
   decision --title ...   Record an Architecture/Process Decision (ADR)
@@ -665,6 +667,58 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         tags: flagList(flags, 'tags')
       });
       printOutput(ev, asJson);
+      return 0;
+    }
+
+    case 'prompt': {
+      const promptInput = flagStr(flags, 'input') ?? positionals[0] ?? '';
+      const promptInference = flagStr(flags, 'inference') ?? flagStr(flags, 'thinking') ?? '';
+      const promptOutput = flagStr(flags, 'output') ?? positionals[1] ?? '';
+      if (!promptInput && !promptInference && !promptOutput) {
+        printError(
+          'Usage: n1 prompt --input "<prompt>" [--inference "<thinking>"] --output "<response>" [--model "<model>"] [--harness "<harness>"]',
+          asJson
+        );
+        return 1;
+      }
+      const latencyRaw = flagStr(flags, 'latency-ms');
+      const latencyMs = latencyRaw !== undefined ? Number.parseInt(latencyRaw, 10) : undefined;
+      const ev = agent.recordPrompt({
+        input: promptInput,
+        inference: promptInference || undefined,
+        output: promptOutput,
+        model: flagStr(flags, 'model'),
+        latencyMs: latencyMs !== undefined && Number.isFinite(latencyMs) ? latencyMs : undefined,
+        harness: flagStr(flags, 'harness') ?? 'cli',
+        sessionId: flagStr(flags, 'session'),
+        promptId: flagStr(flags, 'prompt-id'),
+        affectedPaths: flagList(flags, 'paths'),
+        tags: flagList(flags, 'tags')
+      });
+      printOutput(ev, asJson);
+      return 0;
+    }
+
+    case 'prompts': {
+      const limitRaw = flagStr(flags, 'limit');
+      const limit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : 20;
+      const traces = agent.getPromptTraces({
+        limit: Number.isFinite(limit) && limit > 0 ? limit : 20,
+        harness: flagStr(flags, 'harness'),
+        sessionId: flagStr(flags, 'session')
+      });
+      if (asJson) {
+        printOutput({ count: traces.length, prompts: traces }, true);
+      } else if (traces.length === 0) {
+        console.log('No prompt traces recorded yet.');
+      } else {
+        for (const t of traces) {
+          console.log(`[#${t.seq}] ${t.harness}${t.model ? ` (${t.model})` : ''} · ${t.timestamp}`);
+          if (t.input) console.log(`  Input:     ${t.input.replace(/\s+/g, ' ').slice(0, 180)}`);
+          if (t.inference) console.log(`  Inference: ${t.inference.replace(/\s+/g, ' ').slice(0, 180)}`);
+          if (t.output) console.log(`  Output:    ${t.output.replace(/\s+/g, ' ').slice(0, 180)}`);
+        }
+      }
       return 0;
     }
 

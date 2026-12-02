@@ -54,10 +54,12 @@ import {
   AppendEventInput,
   NumberOneConfig,
   OfficerRole,
+  PromptTraceRecord,
   StreamEvent,
   WorkspaceProjection
 } from '../core/types.js';
 import { generateUlid } from '../core/ulid.js';
+import { redactSecrets } from '../utils/redactor.js';
 import { KnowledgeEvolutionEngine } from '../crew/evolution-engine.js';
 import { createDefaultCrewRoster, PartyModeOrchestrator } from '../crew/party-mode.js';
 import {
@@ -221,6 +223,119 @@ export class NumberOneAgent {
       tags: ['thinking', ...(input.tags ?? [])],
       payload: { thought: input.thought }
     });
+  }
+
+  /**
+   * Records a complete prompt execution trace (input, inference/thinking, and output)
+   * as an immutable, SHA-256 hash-chained `chat.turn` stream event (with secret redaction
+   * and fallback blobs for large bodies) so local & remote Bridges can consume it in real time.
+   */
+  public recordPrompt(params: {
+    input: string;
+    inference?: string;
+    thinking?: string;
+    output: string;
+    model?: string;
+    latencyMs?: number;
+    harness?: string;
+    sessionId?: string;
+    promptId?: string;
+    actor?: AppendEventInput['actor'];
+    affectedPaths?: string[];
+    tags?: string[];
+    causationId?: string;
+    correlationId?: string;
+    timestamp?: string;
+  }): StreamEvent {
+    const cleanInput = redactSecrets(String(params.input ?? '').trim());
+    const cleanInference = redactSecrets(String(params.inference ?? params.thinking ?? '').trim());
+    const cleanOutput = redactSecrets(String(params.output ?? '').trim());
+
+    if (!cleanInput && !cleanInference && !cleanOutput) {
+      throw new Error('recordPrompt requires at least one non-empty field (input, inference/thinking, or output).');
+    }
+
+    const MAX_INLINE_CHARS = 4000;
+    const promptId = params.promptId?.trim() || `prm_${generateUlid()}`;
+    const harness = params.harness?.trim() || 'cli';
+    const model = params.model?.trim() || undefined;
+    const latencyMs =
+      typeof params.latencyMs === 'number' && Number.isFinite(params.latencyMs) && params.latencyMs >= 0
+        ? Math.round(params.latencyMs)
+        : undefined;
+
+    const fallbackBlobs: NonNullable<AppendEventInput['fallbackBlobs']> = [];
+    if (cleanInput.length > MAX_INLINE_CHARS) {
+      fallbackBlobs.push({
+        key: 'promptInput',
+        content: cleanInput,
+        contentType: 'text/plain; charset=utf-8'
+      });
+    }
+    if (cleanInference.length > MAX_INLINE_CHARS) {
+      fallbackBlobs.push({
+        key: 'promptInference',
+        content: cleanInference,
+        contentType: 'text/plain; charset=utf-8'
+      });
+    }
+    if (cleanOutput.length > MAX_INLINE_CHARS) {
+      fallbackBlobs.push({
+        key: 'promptOutput',
+        content: cleanOutput,
+        contentType: 'text/plain; charset=utf-8'
+      });
+    }
+
+    const summaryBase = (cleanInput || cleanOutput || cleanInference).replace(/\s+/g, ' ');
+    const summary = `Prompt [${harness}]: ${summaryBase.slice(0, 140)}`;
+    const tagSet = new Set<string>(['prompt', 'chat', harness]);
+    if (cleanInference) tagSet.add('thinking');
+    for (const t of params.tags ?? []) {
+      if (t && t.trim()) tagSet.add(t.trim());
+    }
+
+    return this.store.append({
+      type: 'chat.turn',
+      actor: params.actor ?? { kind: 'ai-agent', id: harness, name: model ?? harness },
+      harness,
+      sessionId: params.sessionId,
+      causationId: params.causationId,
+      correlationId: params.correlationId ?? promptId,
+      timestamp: params.timestamp,
+      summary,
+      affectedPaths: params.affectedPaths,
+      tags: Array.from(tagSet),
+      payload: {
+        promptId,
+        role: 'prompt-exchange',
+        input: cleanInput.slice(0, MAX_INLINE_CHARS),
+        inference: cleanInference.slice(0, MAX_INLINE_CHARS),
+        output: cleanOutput.slice(0, MAX_INLINE_CHARS),
+        ...(model ? { model } : {}),
+        ...(latencyMs !== undefined ? { latencyMs } : {})
+      },
+      fallbackBlobs
+    });
+  }
+
+  public getPromptTraces(options?: {
+    limit?: number;
+    harness?: string;
+    sessionId?: string;
+  }): PromptTraceRecord[] {
+    const state = this.getState();
+    let traces = Array.isArray(state.promptTraces) ? state.promptTraces : [];
+    if (options?.harness) {
+      traces = traces.filter((t) => t.harness === options.harness);
+    }
+    if (options?.sessionId) {
+      traces = traces.filter((t) => t.sessionId === options.sessionId);
+    }
+    if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
+      return traces.slice(-Math.floor(options.limit));
+    }
+    return traces;
   }
 
   public recordFailedAttempt(input: {
@@ -635,6 +750,7 @@ export class NumberOneAgent {
     const lessonCount = state ? Object.keys(state.lessons).length : 0;
     const releaseCount = state ? Object.keys(state.releases ?? {}).length : 0;
     const directiveCount = state ? Object.keys(state.directives).length : 0;
+    const promptCount = state && Array.isArray(state.promptTraces) ? state.promptTraces.length : 0;
 
     return {
       running: Boolean(liveEndpoint || daemonStatus?.running),
@@ -646,10 +762,11 @@ export class NumberOneAgent {
       packageName,
       lastPropagatedSeq: headSeq,
       streamHeadSeq: headSeq,
-      totalMessagesPropagated: lessonCount + releaseCount + directiveCount,
+      totalMessagesPropagated: lessonCount + releaseCount + directiveCount + promptCount,
       lessonsPropagated: lessonCount,
       updatesPropagated: releaseCount,
       directivesPropagated: directiveCount,
+      promptsPropagated: promptCount,
       connectedHarnesses,
       socketPath: liveEndpoint?.socketPath ?? null,
       httpUrl: liveEndpoint?.httpUrl ?? null,

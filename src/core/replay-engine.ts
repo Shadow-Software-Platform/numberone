@@ -15,6 +15,7 @@ import {
   LessonRecord,
   OfficerRole,
   OfficerStateProjection,
+  PromptTraceRecord,
   ReleaseRecord,
   StreamEvent,
   WorkspaceProjection
@@ -34,9 +35,10 @@ const OFFICER_DEFAULT_KPIS: Record<OfficerRole, string> = {
   bridge: 'continuous_delivery_score'
 };
 
-export const PROJECTION_VERSION = 4;
+export const PROJECTION_VERSION = 5;
 
 const MAX_THINKING_RECORDS = 250;
+const MAX_PROMPT_TRACES = 250;
 const MAX_FAILED_ATTEMPTS = 250;
 const MAX_RESOLVED_CRASHES = 250;
 const MAX_KPI_HISTORY = 250;
@@ -98,6 +100,7 @@ export function createInitialProjection(workspaceRoot: string, rebuiltAt?: strin
     recentExecutions: [],
     failedAttempts: [],
     intermediateThinking: [],
+    promptTraces: [],
     officers: {
       engineering: createEmptyOfficerProjection('engineering'),
       security: createEmptyOfficerProjection('security'),
@@ -124,6 +127,7 @@ function hydrateCachedProjection(raw: WorkspaceProjection): WorkspaceProjection 
     decisions: hydrateNullRecord(raw.decisions),
     directives: hydrateNullRecord(raw.directives),
     issues: hydrateNullRecord(raw.issues),
+    promptTraces: Array.isArray(raw.promptTraces) ? raw.promptTraces : [],
     partySessions: hydrateNullRecord(raw.partySessions),
     releases: hydrateNullRecord(raw.releases),
     latestRelease: raw.latestRelease ?? null,
@@ -388,6 +392,48 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
       });
       if (state.failedAttempts.length > MAX_FAILED_ATTEMPTS) {
         state.failedAttempts.splice(0, state.failedAttempts.length - MAX_FAILED_ATTEMPTS);
+      }
+      break;
+    }
+
+    case 'chat.turn': {
+      const inputText = asString(p.input, asString(p.prompt)).trim();
+      const inferenceText = asString(p.inference, asString(p.thinking, asString(p.thought))).trim();
+      const outputText = asString(p.output, asString(p.response)).trim();
+      if (inputText || inferenceText || outputText) {
+        const promptId = asString(p.promptId, event.id);
+        const model = asString(p.model).trim() || undefined;
+        const latencyMs =
+          typeof p.latencyMs === 'number' && Number.isFinite(p.latencyMs) && p.latencyMs >= 0
+            ? Math.round(p.latencyMs)
+            : undefined;
+        const inputBlobHash = event.blobs.find((b) => b.key === 'promptInput')?.sha256;
+        const inferenceBlobHash = event.blobs.find((b) => b.key === 'promptInference')?.sha256;
+        const outputBlobHash = event.blobs.find((b) => b.key === 'promptOutput')?.sha256;
+
+        const record: PromptTraceRecord = {
+          id: promptId,
+          eventId: event.id,
+          seq: event.seq,
+          timestamp: event.timestamp,
+          harness: event.harness,
+          sessionId: event.sessionId,
+          actor: event.actor,
+          ...(model ? { model } : {}),
+          ...(latencyMs !== undefined ? { latencyMs } : {}),
+          input: inputText.slice(0, 4000),
+          inference: inferenceText.slice(0, 4000),
+          output: outputText.slice(0, 4000),
+          ...(inputBlobHash ? { inputBlobHash } : {}),
+          ...(inferenceBlobHash ? { inferenceBlobHash } : {}),
+          ...(outputBlobHash ? { outputBlobHash } : {}),
+          affectedPaths: event.affectedPaths,
+          tags: event.tags
+        };
+        state.promptTraces.push(record);
+        if (state.promptTraces.length > MAX_PROMPT_TRACES) {
+          state.promptTraces.splice(0, state.promptTraces.length - MAX_PROMPT_TRACES);
+        }
       }
       break;
     }

@@ -160,6 +160,28 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: 'record_prompt',
+    description:
+      'Stores a complete prompt execution trace (input, inference/thinking, and output) in the event-sourced Number One stream and publishes it over the Bridge for real-time consumption.',
+    inputSchema: {
+      type: 'object',
+      required: ['input', 'output'],
+      properties: {
+        input: { type: 'string' },
+        inference: { type: 'string' },
+        thinking: { type: 'string' },
+        output: { type: 'string' },
+        model: { type: 'string' },
+        latencyMs: { type: 'number' },
+        harness: { type: 'string' },
+        sessionId: { type: 'string' },
+        promptId: { type: 'string' },
+        affectedPaths: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } }
+      }
+    }
+  },
+  {
     name: 'capture_lesson',
     description: 'Records a durable Lesson Learned including root cause, failed approaches to avoid, and prevention rule.',
     inputSchema: {
@@ -367,6 +389,12 @@ const MCP_RESOURCES = [
     mimeType: 'application/json'
   },
   {
+    uri: 'numberone://prompts',
+    name: 'Prompt Traces (Input, Inference & Output)',
+    description: 'Stored prompt execution traces with input, inference (thinking), and output (supports real-time resources/subscribe)',
+    mimeType: 'application/json'
+  },
+  {
     uri: 'numberone://updates',
     name: 'Number One Release Updates',
     description: 'Live Number One installed version, latest available release, and upgrade instructions (supports real-time resources/subscribe)',
@@ -390,6 +418,7 @@ const SUBSCRIBABLE_RESOURCE_URIS = new Set<string>([
   'numberone://brief',
   'numberone://state',
   'numberone://lessons',
+  'numberone://prompts',
   'numberone://updates',
   'numberone://bridge-status'
 ]);
@@ -466,6 +495,9 @@ export class NumberOneMcpServer {
       if (this.subscribedUris.has('numberone://brief') || this.subscribedUris.has('numberone://state')) {
         topics.push('directives');
       }
+      if (this.subscribedUris.has('numberone://prompts') || this.subscribedUris.has('numberone://state')) {
+        topics.push('prompts');
+      }
       writeHarnessPresence(this.agent.store, {
         clientId: this.clientId,
         harness: this.clientHarness,
@@ -507,6 +539,8 @@ export class NumberOneMcpServer {
       );
     } else if (envelope.topic === 'directives') {
       affectedUris.push('numberone://brief', 'numberone://state');
+    } else if (envelope.topic === 'prompts') {
+      affectedUris.push('numberone://prompts', 'numberone://bridge-status', 'numberone://state');
     }
 
     for (const uri of affectedUris) {
@@ -521,7 +555,9 @@ export class NumberOneMcpServer {
 
     if (
       this.logNotificationsEnabled &&
-      (envelope.topic === 'lessons' || envelope.topic === 'updates') &&
+      (envelope.topic === 'lessons' ||
+        envelope.topic === 'updates' ||
+        (envelope.topic === 'prompts' && this.subscribedUris.has('numberone://prompts'))) &&
       MCP_LOG_LEVEL_RANK.notice! >= this.logLevelRank
     ) {
       this.notificationSink({
@@ -696,6 +732,9 @@ export class NumberOneMcpServer {
       const state = this.agent.getState();
       return { uri, mimeType: 'application/json', text: JSON.stringify(Object.values(state.lessons), null, 2) };
     }
+    if (uri === 'numberone://prompts') {
+      return { uri, mimeType: 'application/json', text: JSON.stringify(this.agent.getPromptTraces(), null, 2) };
+    }
     if (uri === 'numberone://updates') {
       const state = this.agent.getState();
       const currentVersion = getInstalledNumberOneVersion();
@@ -799,6 +838,24 @@ export class NumberOneMcpServer {
           payload: (args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
             ? args.payload
             : {}) as Record<string, unknown>
+        });
+      }
+
+      case 'record_prompt': {
+        const harness = typeof args.harness === 'string' && args.harness.trim() ? args.harness.trim() : this.clientHarness;
+        return this.agent.recordPrompt({
+          input: typeof args.input === 'string' ? args.input : '',
+          inference: typeof args.inference === 'string' ? args.inference : undefined,
+          thinking: typeof args.thinking === 'string' ? args.thinking : undefined,
+          output: typeof args.output === 'string' ? args.output : '',
+          model: typeof args.model === 'string' ? args.model : undefined,
+          latencyMs: typeof args.latencyMs === 'number' ? args.latencyMs : undefined,
+          harness,
+          sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
+          promptId: typeof args.promptId === 'string' ? args.promptId : undefined,
+          actor: { kind: 'ai-agent', id: harness },
+          affectedPaths: Array.isArray(args.affectedPaths) ? (args.affectedPaths as string[]) : [],
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : []
         });
       }
 

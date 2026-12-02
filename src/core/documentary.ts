@@ -95,6 +95,8 @@ export function buildWorkspaceDocumentary(
     `- **Decisions Recorded**: ${Object.keys(state.decisions).length}`,
     `- **Authoritative Directives**: ${Object.values(state.directives).filter((d) => d.active).length} active / ${Object.keys(state.directives).length} total`,
     `- **Crashes Recorded**: ${state.crashes.length} (${state.crashes.filter((c) => c.resolvedByEventId).length} resolved)`,
+    `- **Tracked Agents**: ${Object.keys(state.agents ?? {}).length} (${Object.values(state.agents ?? {}).filter((a) => a.status === 'running' || a.status === 'starting').length} active)`,
+    `- **Tracked Task Streams**: ${Object.keys(state.taskStreams ?? {}).length} (${Object.values(state.taskStreams ?? {}).filter((t) => t.status === 'running' || t.status === 'queued').length} active)`,
     `- **Party Mode Sessions**: ${Object.keys(state.partySessions).length}`,
     ''
   ];

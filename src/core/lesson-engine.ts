@@ -132,7 +132,8 @@ export class LessonEngine {
             lesson.rootCause,
             lesson.resolution,
             lesson.preventionRule,
-            ...lesson.failedApproaches
+            ...lesson.failedApproaches,
+            ...lesson.tags
           ].join(' ')
         );
         let shared = 0;

@@ -74,6 +74,7 @@ import {
   writeBridgeBootstrapManifest
 } from '../core/tenant.js';
 import {
+  AgentRecord,
   AppendEventInput,
   BridgeBootstrapManifest,
   CategoryDefinition,
@@ -81,6 +82,8 @@ import {
   OfficerRole,
   StreamEvent,
   StreamRegistrationConfig,
+  SubprocessEnrichmentPack,
+  TaskStreamRecord,
   TenantDefinition,
   WorkspaceProjection
 } from '../core/types.js';
@@ -112,6 +115,26 @@ import {
   ingestTranscriptFile
 } from '../watchers/transcript-ingestor.js';
 import { installHarnessShims, ShimInstallResult } from './shims.js';
+import {
+  buildSubprocessEnrichment,
+  dispatchHarnessHook,
+  emitTaskStreamEvent,
+  EmitTaskStreamEventOptions,
+  EmitTaskStreamEventResult,
+  EnrichmentBuildOptions,
+  generateHarnessEnvExports,
+  HarnessHookDispatchInput,
+  HarnessHookDispatchResult,
+  installClaudeHarnessHooks,
+  materializeEnrichmentBundle,
+  MaterializedEnrichmentFiles,
+  registerAgentAndTaskStream,
+  RegisterAgentTaskOptions,
+  RegisterAgentTaskResult,
+  spawnEnrichedSubprocess,
+  SubprocessRunResult,
+  SubprocessSpawnOptions
+} from './subprocess-bridge.js';
 
 export interface AttachOptions {
   workspaceName?: string;
@@ -809,6 +832,14 @@ export class NumberOneAgent {
     const lessonCount = state ? Object.keys(state.lessons).length : 0;
     const releaseCount = state ? Object.keys(state.releases ?? {}).length : 0;
     const directiveCount = state ? Object.keys(state.directives).length : 0;
+    const allAgents = state ? Object.values(state.agents ?? {}) : [];
+    const allTasks = state ? Object.values(state.taskStreams ?? {}) : [];
+    const activeAgentsCount = allAgents.filter(
+      (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+    ).length;
+    const activeTaskStreamsCount = allTasks.filter(
+      (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+    ).length;
 
     return {
       running: Boolean(liveEndpoint || daemonStatus?.running),
@@ -824,10 +855,15 @@ export class NumberOneAgent {
       manifestPath: getBridgeManifestPath(this.store),
       lastPropagatedSeq: headSeq,
       streamHeadSeq: headSeq,
-      totalMessagesPropagated: lessonCount + releaseCount + directiveCount,
+      totalMessagesPropagated:
+        lessonCount + releaseCount + directiveCount + allAgents.length + allTasks.length,
       lessonsPropagated: lessonCount,
       updatesPropagated: releaseCount,
       directivesPropagated: directiveCount,
+      agentsPropagated: allAgents.length,
+      tasksPropagated: allTasks.length,
+      activeAgentsCount,
+      activeTaskStreamsCount,
       connectedHarnesses,
       socketPath: liveEndpoint?.socketPath ?? null,
       httpUrl: liveEndpoint?.httpUrl ?? null,
@@ -1264,5 +1300,168 @@ export class NumberOneAgent {
       ...options,
       workspaces: hasExplicitScope ? options.workspaces : [this.workspaceRoot]
     });
+  }
+
+  /**
+   * Builds a deterministic Number One enrichment bundle (authoritative brief, directives,
+   * relevant lessons, dead ends, active agents/task streams, topology, Bridge coordinates,
+   * and inherited parent-child lineage) for any starting subprocess, subagent, or chat.
+   */
+  public getEnrichmentContext(options: EnrichmentBuildOptions = {}): SubprocessEnrichmentPack {
+    return buildSubprocessEnrichment(this.store, this.replayEngine, options);
+  }
+
+  /**
+   * Compiles and atomically materializes an owner-only (`0o600`) enrichment bundle under
+   * `.numberone/bridge/context/` for consumption by starting subprocesses or chats.
+   */
+  public materializeEnrichment(options: EnrichmentBuildOptions = {}): {
+    pack: SubprocessEnrichmentPack;
+    materialized: MaterializedEnrichmentFiles;
+  } {
+    const pack = buildSubprocessEnrichment(this.store, this.replayEngine, options);
+    const materialized = materializeEnrichmentBundle(this.store, pack);
+    return { pack, materialized };
+  }
+
+  /**
+   * Registers a starting agent, subagent, chat, or subprocess and opens its correlated
+   * task stream with Number One enrichment data and live Bridge visibility.
+   */
+  public registerAgent(options: RegisterAgentTaskOptions = {}): RegisterAgentTaskResult {
+    return registerAgentAndTaskStream(this.store, this.replayEngine, options);
+  }
+
+  /**
+   * Emits a progress, output, status, or completion event into a task stream and propagates
+   * seamlessly to local and (when configured) remote NumberOne Bridge.
+   */
+  public async emitTaskStreamEvent(
+    options: EmitTaskStreamEventOptions
+  ): Promise<EmitTaskStreamEventResult> {
+    return emitTaskStreamEvent(this.store, this.replayEngine, options);
+  }
+
+  /**
+   * Completes (or fails/cancels) an active task stream and updates its owning agent status.
+   */
+  public async completeTaskStream(
+    taskStreamId: string,
+    options: Omit<EmitTaskStreamEventOptions, 'taskStreamId' | 'summary'> & { summary?: string } = {}
+  ): Promise<EmitTaskStreamEventResult> {
+    const status = options.status ?? 'completed';
+    const phase =
+      options.phase ??
+      (status === 'completed' ? 'complete' : status === 'crashed' ? 'crash' : 'fail');
+    return emitTaskStreamEvent(this.store, this.replayEngine, {
+      ...options,
+      taskStreamId,
+      phase,
+      status,
+      progressPct: options.progressPct ?? (status === 'completed' ? 100 : undefined),
+      summary: options.summary ?? `Task stream ${taskStreamId} ${status}`
+    });
+  }
+
+  /**
+   * Lists tracked agents in this workspace (optionally filtered by active/status/harness/parent).
+   */
+  public listAgents(
+    filter: {
+      status?: 'active' | AgentRecord['status'];
+      harness?: string;
+      parentAgentId?: string;
+      limit?: number;
+    } = {}
+  ): AgentRecord[] {
+    const state = this.getState();
+    let list = Object.values(state.agents ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
+    if (filter.status === 'active') {
+      list = list.filter((a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle');
+    } else if (filter.status) {
+      list = list.filter((a) => a.status === filter.status);
+    }
+    if (filter.harness) {
+      list = list.filter((a) => a.harness === filter.harness);
+    }
+    if (filter.parentAgentId) {
+      list = list.filter((a) => a.parentAgentId === filter.parentAgentId);
+    }
+    if (filter.limit && filter.limit > 0) {
+      return list.slice(-filter.limit);
+    }
+    return list;
+  }
+
+  /**
+   * Lists tracked task streams in this workspace (optionally filtered by active/status/agent/parent).
+   */
+  public listTaskStreams(
+    filter: {
+      status?: 'active' | TaskStreamRecord['status'];
+      agentId?: string;
+      parentTaskStreamId?: string;
+      harness?: string;
+      limit?: number;
+    } = {}
+  ): TaskStreamRecord[] {
+    const state = this.getState();
+    let list = Object.values(state.taskStreams ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
+    if (filter.status === 'active') {
+      list = list.filter((t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked');
+    } else if (filter.status) {
+      list = list.filter((t) => t.status === filter.status);
+    }
+    if (filter.agentId) {
+      list = list.filter((t) => t.agentId === filter.agentId);
+    }
+    if (filter.parentTaskStreamId) {
+      list = list.filter((t) => t.parentTaskStreamId === filter.parentTaskStreamId);
+    }
+    if (filter.harness) {
+      list = list.filter((t) => t.harness === filter.harness);
+    }
+    if (filter.limit && filter.limit > 0) {
+      return list.slice(-filter.limit);
+    }
+    return list;
+  }
+
+  /**
+   * Spawns any subprocess enriched with Number One data, tracked as an Agent + Task Stream
+   * with live output/progress streaming, parent-child lineage, and transparent Bridge production.
+   */
+  public async spawnSubprocess(options: SubprocessSpawnOptions): Promise<SubprocessRunResult> {
+    return spawnEnrichedSubprocess(this.store, this.replayEngine, options);
+  }
+
+  /**
+   * Dispatches a harness lifecycle hook (`session-start`, `subagent-start`, `subagent-stop`,
+   * `subprocess-start`, `subprocess-end`, `task-progress`, `task-completed`, etc.).
+   */
+  public async dispatchHook(input: HarnessHookDispatchInput): Promise<HarnessHookDispatchResult> {
+    return dispatchHarnessHook(this.store, this.replayEngine, input);
+  }
+
+  /**
+   * Generates shell `export` statements to transparently enrich subprocesses and optionally
+   * activate Node.js `child_process` preload interception (`NODE_OPTIONS=--import=...`).
+   */
+  public generateEnvExports(
+    options: EnrichmentBuildOptions & {
+      intercept?: boolean;
+      autoPushBridge?: boolean;
+      bridgeUrl?: string;
+    } = {}
+  ) {
+    return generateHarnessEnvExports(this.store, this.replayEngine, options);
+  }
+
+  /**
+   * Installs Claude Code lifecycle hooks into `.claude/settings.json` for automatic chat &
+   * subagent Number One enrichment and Bridge production.
+   */
+  public installClaudeHooks(options: { cliCommand?: string[] } = {}) {
+    return installClaudeHarnessHooks(this.workspaceRoot, options);
   }
 }

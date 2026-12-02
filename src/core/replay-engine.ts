@@ -13,6 +13,8 @@ import {
   TenantDefinitionSchema
 } from './tenant.js';
 import {
+  AgentKind,
+  AgentStatus,
   CategoryDefinition,
   DecisionRecord,
   DirectiveRecord,
@@ -23,6 +25,11 @@ import {
   OfficerStateProjection,
   ReleaseRecord,
   StreamEvent,
+  TaskStreamEnrichmentMeta,
+  TaskStreamEventEntry,
+  TaskStreamKind,
+  TaskStreamPhase,
+  TaskStreamStatus,
   WorkspaceProjection
 } from './types.js';
 import { atomicWriteJsonSync, readJsonSafe } from '../utils/fs-helpers.js';
@@ -40,7 +47,7 @@ const OFFICER_DEFAULT_KPIS: Record<OfficerRole, string> = {
   bridge: 'continuous_delivery_score'
 };
 
-export const PROJECTION_VERSION = 5;
+export const PROJECTION_VERSION = 6;
 
 const MAX_THINKING_RECORDS = 250;
 const MAX_FAILED_ATTEMPTS = 250;
@@ -48,6 +55,9 @@ const MAX_RESOLVED_CRASHES = 250;
 const MAX_KPI_HISTORY = 250;
 const MAX_SESSIONS_SEEN = 500;
 const MAX_RELATED_EVENT_IDS = 100;
+const MAX_TASK_STREAM_ENTRIES = 50;
+const MAX_AGENT_RECORDS = 500;
+const MAX_TASK_STREAM_RECORDS = 500;
 
 function nullRecord<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
@@ -107,6 +117,8 @@ export function createInitialProjection(workspaceRoot: string, rebuiltAt?: strin
     recentExecutions: [],
     failedAttempts: [],
     intermediateThinking: [],
+    agents: nullRecord(),
+    taskStreams: nullRecord(),
     officers: {
       engineering: createEmptyOfficerProjection('engineering'),
       security: createEmptyOfficerProjection('security'),
@@ -136,6 +148,8 @@ function hydrateCachedProjection(raw: WorkspaceProjection): WorkspaceProjection 
     decisions: hydrateNullRecord(raw.decisions),
     directives: hydrateNullRecord(raw.directives),
     issues: hydrateNullRecord(raw.issues),
+    agents: hydrateNullRecord(raw.agents),
+    taskStreams: hydrateNullRecord(raw.taskStreams),
     partySessions: hydrateNullRecord(raw.partySessions),
     releases: hydrateNullRecord(raw.releases),
     latestRelease: raw.latestRelease ?? null,
@@ -171,6 +185,429 @@ function asNumber(value: unknown, fallback = 0): number {
 
 function isOfficerRole(value: unknown): value is OfficerRole {
   return value === 'engineering' || value === 'security' || value === 'bridge';
+}
+
+function normalizeAgentKind(value: unknown, fallback: AgentKind = 'subprocess'): AgentKind {
+  if (
+    value === 'harness' ||
+    value === 'subagent' ||
+    value === 'chat' ||
+    value === 'subprocess' ||
+    value === 'worker' ||
+    value === 'officer'
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeAgentStatus(value: unknown, fallback: AgentStatus): AgentStatus {
+  if (
+    value === 'starting' ||
+    value === 'running' ||
+    value === 'idle' ||
+    value === 'completed' ||
+    value === 'failed' ||
+    value === 'crashed' ||
+    value === 'stopped'
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeTaskStreamKind(value: unknown, fallback: TaskStreamKind = 'subprocess'): TaskStreamKind {
+  if (
+    value === 'subprocess' ||
+    value === 'subagent' ||
+    value === 'chat' ||
+    value === 'command' ||
+    value === 'workflow'
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeTaskStreamStatus(value: unknown, fallback: TaskStreamStatus): TaskStreamStatus {
+  if (
+    value === 'queued' ||
+    value === 'running' ||
+    value === 'blocked' ||
+    value === 'completed' ||
+    value === 'failed' ||
+    value === 'crashed' ||
+    value === 'cancelled'
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeTaskStreamPhase(value: unknown, fallback: TaskStreamPhase): TaskStreamPhase {
+  if (
+    value === 'spawn' ||
+    value === 'enrich' ||
+    value === 'progress' ||
+    value === 'output' ||
+    value === 'chat' ||
+    value === 'complete' ||
+    value === 'fail' ||
+    value === 'crash'
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function isTerminalAgentStatus(status: AgentStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'crashed' || status === 'stopped';
+}
+
+function isTerminalTaskStatus(status: TaskStreamStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'crashed' || status === 'cancelled';
+}
+
+function parseEnrichmentMeta(raw: unknown): TaskStreamEnrichmentMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const digest = asString(rec.digest);
+  if (!digest) return undefined;
+  return {
+    applied: rec.applied !== false,
+    sourceSeq: Math.max(0, Math.floor(asNumber(rec.sourceSeq, 0))),
+    digest,
+    contextFilePath: asString(rec.contextFilePath) || undefined,
+    briefFilePath: asString(rec.briefFilePath) || undefined,
+    briefIncluded: rec.briefIncluded !== false,
+    lessonsCount: Math.max(0, Math.floor(asNumber(rec.lessonsCount, 0))),
+    directivesCount: Math.max(0, Math.floor(asNumber(rec.directivesCount, 0))),
+    decisionsCount: Math.max(0, Math.floor(asNumber(rec.decisionsCount, 0))),
+    failedAttemptsCount: Math.max(0, Math.floor(asNumber(rec.failedAttemptsCount, 0))),
+    activeAgentsCount: Math.max(0, Math.floor(asNumber(rec.activeAgentsCount, 0))),
+    activeTaskStreamsCount: Math.max(0, Math.floor(asNumber(rec.activeTaskStreamsCount, 0)))
+  };
+}
+
+function trimBoundedRecordMap<T extends { lastSeq: number; status: string }>(
+  map: Record<string, T>,
+  maxSize: number,
+  isTerminal: (status: string) => boolean
+): void {
+  const entries = Object.entries(map);
+  if (entries.length <= maxSize) return;
+  const terminalSorted = entries
+    .filter(([, rec]) => isTerminal(rec.status))
+    .sort((a, b) => a[1].lastSeq - b[1].lastSeq);
+  let excess = entries.length - maxSize;
+  for (const [k] of terminalSorted) {
+    if (excess <= 0) break;
+    delete map[k];
+    excess -= 1;
+  }
+}
+
+function applyAgentAndTaskStreamPayload(state: WorkspaceProjection, event: StreamEvent): void {
+  const p = event.payload;
+  const rawAgent =
+    p.agent && typeof p.agent === 'object' && !Array.isArray(p.agent)
+      ? (p.agent as Record<string, unknown>)
+      : null;
+  const rawTask =
+    p.taskStream && typeof p.taskStream === 'object' && !Array.isArray(p.taskStream)
+      ? (p.taskStream as Record<string, unknown>)
+      : null;
+
+  if (!rawAgent && !rawTask) return;
+
+  const privileged = isPrivilegedActor(event.actor.kind);
+  const enrichmentMeta = parseEnrichmentMeta(p.enrichment ?? rawTask?.enrichment);
+
+  const defaultAgentStatus: AgentStatus =
+    event.type === 'exec.completed'
+      ? 'completed'
+      : event.type === 'exec.failed'
+        ? 'failed'
+        : event.type === 'exec.crashed'
+          ? 'crashed'
+          : 'running';
+
+  const defaultTaskStatus: TaskStreamStatus =
+    event.type === 'exec.completed'
+      ? 'completed'
+      : event.type === 'exec.failed'
+        ? 'failed'
+        : event.type === 'exec.crashed'
+          ? 'crashed'
+          : 'running';
+
+  const defaultPhase: TaskStreamPhase =
+    event.type === 'exec.started' || event.type === 'harness.switched'
+      ? 'spawn'
+      : event.type === 'exec.completed'
+        ? 'complete'
+        : event.type === 'exec.failed'
+          ? 'fail'
+          : event.type === 'exec.crashed'
+            ? 'crash'
+            : 'progress';
+
+  let resolvedAgentId = '';
+  let resolvedAgentName = '';
+  let resolvedAgentRole = '';
+
+  if (rawAgent) {
+    const agentId = asString(rawAgent.id).slice(0, 128);
+    if (agentId && isSafeRecordKey(agentId)) {
+      resolvedAgentId = agentId;
+      const existing = hasOwnSafe(state.agents, agentId) ? state.agents[agentId] : undefined;
+      // L4 guard: unprivileged ai-agent cannot mutate an already-terminated agent owned by another actor
+      const lockedByTerminal =
+        !privileged && existing !== undefined && isTerminalAgentStatus(existing.status);
+      if (!lockedByTerminal) {
+        const nextStatus = normalizeAgentStatus(rawAgent.status, defaultAgentStatus);
+        const nextName = asString(rawAgent.name, existing?.name ?? agentId).slice(0, 160);
+        const nextRole = asString(rawAgent.role, existing?.role ?? 'subprocess').slice(0, 80);
+        resolvedAgentName = nextName;
+        resolvedAgentRole = nextRole;
+        const nextKind = normalizeAgentKind(rawAgent.kind, existing?.kind ?? 'subprocess');
+        const nextParentAgentId =
+          asString(rawAgent.parentAgentId, existing?.parentAgentId ?? '').slice(0, 128) || undefined;
+        const nextRootAgentId =
+          asString(rawAgent.rootAgentId, existing?.rootAgentId ?? nextParentAgentId ?? agentId).slice(0, 128) ||
+          agentId;
+        const nextTaskStreamId =
+          asString(rawAgent.taskStreamId, asString(rawTask?.id, existing?.taskStreamId ?? '')).slice(0, 128) ||
+          undefined;
+        const nextParentTaskStreamId =
+          asString(
+            rawAgent.parentTaskStreamId,
+            asString(rawTask?.parentTaskStreamId, existing?.parentTaskStreamId ?? '')
+          ).slice(0, 128) || undefined;
+        const pidVal =
+          typeof rawAgent.pid === 'number' && Number.isInteger(rawAgent.pid) && rawAgent.pid > 0
+            ? rawAgent.pid
+            : typeof p.pid === 'number' && Number.isInteger(p.pid) && p.pid > 0
+              ? p.pid
+              : existing?.pid;
+        const exitCode =
+          typeof p.exitCode === 'number' || p.exitCode === null
+            ? (p.exitCode as number | null)
+            : typeof rawAgent.exitCode === 'number' || rawAgent.exitCode === null
+              ? (rawAgent.exitCode as number | null)
+              : existing?.exitCode;
+        const signal =
+          typeof p.signal === 'string' || p.signal === null
+            ? (p.signal as string | null)
+            : typeof rawAgent.signal === 'string' || rawAgent.signal === null
+              ? (rawAgent.signal as string | null)
+              : existing?.signal;
+        const mergedTags = Array.from(
+          new Set([...(existing?.tags ?? []), ...asStringArray(rawAgent.tags), ...event.tags])
+        ).slice(0, 40);
+
+        state.agents[agentId] = {
+          id: agentId,
+          name: nextName,
+          role: nextRole,
+          kind: nextKind,
+          harness: asString(rawAgent.harness, existing?.harness ?? event.harness).slice(0, 128),
+          status: nextStatus,
+          ...(nextParentAgentId ? { parentAgentId: nextParentAgentId } : {}),
+          rootAgentId: nextRootAgentId,
+          sessionId: existing?.sessionId ?? event.sessionId,
+          ...(nextTaskStreamId ? { taskStreamId: nextTaskStreamId } : {}),
+          ...(nextParentTaskStreamId ? { parentTaskStreamId: nextParentTaskStreamId } : {}),
+          ...(pidVal !== undefined ? { pid: pidVal } : {}),
+          ...(asString(rawAgent.command, asString(p.command, existing?.command ?? ''))
+            ? { command: asString(rawAgent.command, asString(p.command, existing?.command ?? '')).slice(0, 500) }
+            : {}),
+          ...(asString(rawAgent.cwd, asString(p.cwd, existing?.cwd ?? ''))
+            ? { cwd: asString(rawAgent.cwd, asString(p.cwd, existing?.cwd ?? '')).slice(0, 500) }
+            : {}),
+          ...(enrichmentMeta?.digest || existing?.enrichmentDigest
+            ? { enrichmentDigest: enrichmentMeta?.digest ?? existing?.enrichmentDigest }
+            : {}),
+          ...(enrichmentMeta?.sourceSeq !== undefined || existing?.enrichmentSeq !== undefined
+            ? { enrichmentSeq: enrichmentMeta?.sourceSeq ?? existing?.enrichmentSeq }
+            : {}),
+          startedAt: existing?.startedAt ?? event.timestamp,
+          updatedAt: event.timestamp,
+          ...(isTerminalAgentStatus(nextStatus)
+            ? { endedAt: event.timestamp }
+            : existing?.endedAt
+              ? { endedAt: existing.endedAt }
+              : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+          eventCount: (existing?.eventCount ?? 0) + 1,
+          lastEventId: event.id,
+          lastSeq: event.seq,
+          tags: mergedTags
+        };
+        trimBoundedRecordMap(state.agents, MAX_AGENT_RECORDS, (st) =>
+          isTerminalAgentStatus(st as AgentStatus)
+        );
+      }
+    }
+  }
+
+  if (rawTask) {
+    const taskId = asString(rawTask.id, event.correlationId ?? '').slice(0, 128);
+    if (taskId && isSafeRecordKey(taskId)) {
+      const existing = hasOwnSafe(state.taskStreams, taskId) ? state.taskStreams[taskId] : undefined;
+      const lockedByTerminal =
+        !privileged && existing !== undefined && isTerminalTaskStatus(existing.status);
+      if (!lockedByTerminal) {
+        const nextStatus = normalizeTaskStreamStatus(rawTask.status, defaultTaskStatus);
+        const phase = normalizeTaskStreamPhase(rawTask.phase ?? p.phase, defaultPhase);
+        const agentId =
+          resolvedAgentId ||
+          asString(rawTask.agentId, existing?.agentId ?? event.actor.id).slice(0, 128);
+        const agentName =
+          resolvedAgentName ||
+          asString(rawTask.agentName, existing?.agentName ?? event.actor.name ?? agentId).slice(0, 160);
+        const agentRole =
+          resolvedAgentRole ||
+          asString(rawTask.agentRole, existing?.agentRole ?? '').slice(0, 80) ||
+          undefined;
+        const parentTaskStreamId =
+          asString(rawTask.parentTaskStreamId, existing?.parentTaskStreamId ?? '').slice(0, 128) ||
+          undefined;
+        const parentAgentId =
+          asString(
+            rawTask.parentAgentId,
+            asString(rawAgent?.parentAgentId, existing?.parentAgentId ?? '')
+          ).slice(0, 128) || undefined;
+        const rootTaskStreamId =
+          asString(
+            rawTask.rootTaskStreamId,
+            existing?.rootTaskStreamId ?? parentTaskStreamId ?? taskId
+          ).slice(0, 128) || taskId;
+        const progressPct =
+          typeof rawTask.progressPct === 'number' && Number.isFinite(rawTask.progressPct)
+            ? Math.max(0, Math.min(100, Math.round(rawTask.progressPct)))
+            : nextStatus === 'completed'
+              ? 100
+              : existing?.progressPct;
+        const rawChannel = rawTask.streamChannel ?? p.streamChannel;
+        const streamChannel: TaskStreamEventEntry['streamChannel'] =
+          rawChannel === 'stdout' ||
+          rawChannel === 'stderr' ||
+          rawChannel === 'status' ||
+          rawChannel === 'chat'
+            ? rawChannel
+            : undefined;
+        const excerpt = asString(rawTask.excerpt, asString(p.excerpt)).slice(0, 600) || undefined;
+
+        const entry: TaskStreamEventEntry = {
+          eventId: event.id,
+          seq: event.seq,
+          timestamp: event.timestamp,
+          eventType: event.type,
+          phase,
+          summary: event.summary.slice(0, 300),
+          ...(progressPct !== undefined ? { progressPct } : {}),
+          ...(streamChannel ? { streamChannel } : {}),
+          ...(excerpt ? { excerpt } : {})
+        };
+
+        const recentEntries = [...(existing?.recentEntries ?? []), entry].slice(-MAX_TASK_STREAM_ENTRIES);
+        const affectedPaths = Array.from(
+          new Set([...(existing?.affectedPaths ?? []), ...event.affectedPaths])
+        ).slice(0, 50);
+        const mergedTags = Array.from(
+          new Set([...(existing?.tags ?? []), ...asStringArray(rawTask.tags), ...event.tags])
+        ).slice(0, 40);
+        const pidVal =
+          typeof rawTask.pid === 'number' && Number.isInteger(rawTask.pid) && rawTask.pid > 0
+            ? rawTask.pid
+            : typeof p.pid === 'number' && Number.isInteger(p.pid) && p.pid > 0
+              ? p.pid
+              : existing?.pid;
+        const durationMs =
+          typeof p.durationMs === 'number' && Number.isFinite(p.durationMs)
+            ? Math.max(0, Math.round(p.durationMs))
+            : typeof rawTask.durationMs === 'number' && Number.isFinite(rawTask.durationMs)
+              ? Math.max(0, Math.round(rawTask.durationMs))
+              : existing?.durationMs;
+        const exitCode =
+          typeof p.exitCode === 'number' || p.exitCode === null
+            ? (p.exitCode as number | null)
+            : typeof rawTask.exitCode === 'number' || rawTask.exitCode === null
+              ? (rawTask.exitCode as number | null)
+              : existing?.exitCode;
+        const signal =
+          typeof p.signal === 'string' || p.signal === null
+            ? (p.signal as string | null)
+            : typeof rawTask.signal === 'string' || rawTask.signal === null
+              ? (rawTask.signal as string | null)
+              : existing?.signal;
+        const errorSignature =
+          asString(p.errorSignature, asString(rawTask.errorSignature, existing?.errorSignature ?? ''))
+            .slice(0, 300) || undefined;
+
+        state.taskStreams[taskId] = {
+          id: taskId,
+          title: asString(rawTask.title, existing?.title ?? event.summary).slice(0, 240),
+          kind: normalizeTaskStreamKind(rawTask.kind, existing?.kind ?? 'subprocess'),
+          status: nextStatus,
+          agentId,
+          agentName,
+          ...(agentRole ? { agentRole } : {}),
+          ...(parentTaskStreamId ? { parentTaskStreamId } : {}),
+          ...(parentAgentId ? { parentAgentId } : {}),
+          rootTaskStreamId,
+          harness: asString(rawTask.harness, existing?.harness ?? event.harness).slice(0, 128),
+          sessionId: existing?.sessionId ?? event.sessionId,
+          ...(asString(rawTask.command, asString(p.command, existing?.command ?? ''))
+            ? { command: asString(rawTask.command, asString(p.command, existing?.command ?? '')).slice(0, 500) }
+            : {}),
+          ...(asString(rawTask.cwd, asString(p.cwd, existing?.cwd ?? ''))
+            ? { cwd: asString(rawTask.cwd, asString(p.cwd, existing?.cwd ?? '')).slice(0, 500) }
+            : {}),
+          ...(pidVal !== undefined ? { pid: pidVal } : {}),
+          ...(asString(rawTask.tenantSlug, existing?.tenantSlug ?? state.tenant?.slug ?? '')
+            ? { tenantSlug: asString(rawTask.tenantSlug, existing?.tenantSlug ?? state.tenant?.slug ?? '') }
+            : {}),
+          ...(asString(rawTask.primaryCategory, existing?.primaryCategory ?? state.stream?.primaryCategory ?? '')
+            ? {
+                primaryCategory: asString(
+                  rawTask.primaryCategory,
+                  existing?.primaryCategory ?? state.stream?.primaryCategory ?? ''
+                )
+              }
+            : {}),
+          ...(enrichmentMeta || existing?.enrichment
+            ? { enrichment: enrichmentMeta ?? existing?.enrichment }
+            : {}),
+          startedAt: existing?.startedAt ?? event.timestamp,
+          updatedAt: event.timestamp,
+          ...(isTerminalTaskStatus(nextStatus)
+            ? { endedAt: event.timestamp }
+            : existing?.endedAt
+              ? { endedAt: existing.endedAt }
+              : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+          ...(progressPct !== undefined ? { progressPct } : {}),
+          ...(errorSignature ? { errorSignature } : {}),
+          affectedPaths,
+          tags: mergedTags,
+          eventCount: (existing?.eventCount ?? 0) + 1,
+          firstEventId: existing?.firstEventId ?? event.id,
+          lastEventId: event.id,
+          firstSeq: existing?.firstSeq ?? event.seq,
+          lastSeq: event.seq,
+          recentEntries
+        };
+        trimBoundedRecordMap(state.taskStreams, MAX_TASK_STREAM_RECORDS, (st) =>
+          isTerminalTaskStatus(st as TaskStreamStatus)
+        );
+      }
+    }
+  }
 }
 
 function addUnique(list: string[], item: string, maxLen?: number): void {
@@ -215,6 +652,8 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
   addUnique(state.harnessesSeen, event.harness, 100);
   addUnique(state.actorsSeen, `${event.actor.kind}:${event.actor.id}`, 200);
   addUnique(state.sessionsSeen, event.sessionId, MAX_SESSIONS_SEEN);
+
+  applyAgentAndTaskStreamPayload(state, event);
 
   const p = event.payload;
   const snapshotBlob = event.blobs.find((b) => b.key === 'snapshot');

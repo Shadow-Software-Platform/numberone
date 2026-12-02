@@ -22,13 +22,16 @@ const SAFE_HARNESS_ALPHABET =
 const PresenceFileSchema = z.object({
   clientId: z.string().min(1).max(96),
   harness: z.string().min(1).max(128),
-  transport: z.enum(['in-process', 'mcp', 'socket', 'sse', 'cli']),
+  transport: z.enum(['in-process', 'mcp', 'socket', 'sse', 'cli', 'subprocess']),
   pid: z.number().int().positive(),
   procStartTicks: z.string().nullable().optional(),
   connectedAt: z.string().min(1),
   lastSeenAt: z.string().min(1),
   lastDeliveredSeq: z.number().int().nonnegative(),
-  topics: z.array(BridgeTopicSchema)
+  topics: z.array(BridgeTopicSchema),
+  agentId: z.string().min(1).max(128).optional(),
+  parentAgentId: z.string().min(1).max(128).optional(),
+  taskStreamId: z.string().min(1).max(128).optional()
 });
 
 function sanitizeClientId(raw: string): string {
@@ -56,6 +59,8 @@ function normalizeTransport(raw: BridgeTransportKind): BridgeTransportKind {
       return 'sse';
     case 'cli':
       return 'cli';
+    case 'subprocess':
+      return 'subprocess';
   }
 }
 
@@ -65,6 +70,8 @@ function normalizeTopicsList(topics: BridgeTopic[]): BridgeTopic[] {
     if (t === 'lessons') out.add('lessons');
     else if (t === 'updates') out.add('updates');
     else if (t === 'directives') out.add('directives');
+    else if (t === 'agents') out.add('agents');
+    else if (t === 'tasks') out.add('tasks');
     else if (t === 'stream') out.add('stream');
   }
   return Array.from(out);
@@ -108,11 +115,15 @@ export interface RegisterPresenceInput {
   topics: BridgeTopic[];
   lastDeliveredSeq?: number;
   connectedAt?: string;
+  pid?: number;
+  agentId?: string;
+  parentAgentId?: string;
+  taskStreamId?: string;
 }
 
 /**
  * Registers or updates a live harness presence record in `.numberone/bridge/clients/`
- * so all processes (CLI, MCP, Bridge daemon) share an accurate real-time view of connected harnesses.
+ * so all processes (CLI, MCP, Bridge daemon, spawned subprocesses) share an accurate real-time view.
  */
 export function writeHarnessPresence(
   store: StreamStore,
@@ -122,16 +133,26 @@ export function writeHarnessPresence(
   ensureDir(dir, 0o700);
   const now = new Date().toISOString();
   const safeId = sanitizeClientId(input.clientId);
+  const targetPid =
+    typeof input.pid === 'number' && Number.isInteger(input.pid) && input.pid > 0
+      ? input.pid
+      : process.pid;
+  const safeAgentId = input.agentId ? sanitizeClientId(input.agentId) : undefined;
+  const safeParentAgentId = input.parentAgentId ? sanitizeClientId(input.parentAgentId) : undefined;
+  const safeTaskStreamId = input.taskStreamId ? sanitizeClientId(input.taskStreamId) : undefined;
   const info: BridgeClientInfo = {
     clientId: safeId,
     harness: sanitizeHarnessName(input.harness),
     transport: normalizeTransport(input.transport),
-    pid: process.pid,
-    procStartTicks: readProcStartTicks(process.pid),
+    pid: targetPid,
+    procStartTicks: readProcStartTicks(targetPid),
     connectedAt: normalizeIsoTimestamp(input.connectedAt, now),
     lastSeenAt: now,
     lastDeliveredSeq: Math.max(0, Math.floor(input.lastDeliveredSeq ?? 0)),
-    topics: normalizeTopicsList(input.topics)
+    topics: normalizeTopicsList(input.topics),
+    ...(safeAgentId ? { agentId: safeAgentId } : {}),
+    ...(safeParentAgentId ? { parentAgentId: safeParentAgentId } : {}),
+    ...(safeTaskStreamId ? { taskStreamId: safeTaskStreamId } : {})
   };
   const filePath = resolveClientPresencePath(store, safeId);
   atomicWriteJsonSync(filePath, info, 0o600);

@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./preload": {
+      "types": "./dist/harness/subprocess-preload.d.ts",
+      "import": "./dist/harness/subprocess-preload.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

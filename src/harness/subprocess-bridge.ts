@@ -1960,9 +1960,10 @@ export async function dispatchHarnessHook(
         : undefined;
 
     const exportedN1Env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(reg.env)) {
-      if (k.startsWith('N1_') && typeof v === 'string') {
-        exportedN1Env[k] = v;
+    for (const key of PUBLIC_ENRICHMENT_ENV_KEYS) {
+      const val = reg.env[key];
+      if (typeof val === 'string' && val.length > 0) {
+        exportedN1Env[key] = val;
       }
     }
 
@@ -1989,8 +1990,14 @@ export async function dispatchHarnessHook(
   // Progress or terminal hook event
   const state = replayEngine.getCurrentState();
   let targetTaskId = taskStreamId;
-  if (!targetTaskId && agentId && state.agents?.[agentId]?.taskStreamId) {
-    targetTaskId = state.agents[agentId]!.taskStreamId;
+  const safeAgentLookupId = agentId ? sanitizeStreamIdentifier(agentId, 'agent') : undefined;
+  if (
+    !targetTaskId &&
+    safeAgentLookupId &&
+    Object.prototype.hasOwnProperty.call(state.agents ?? {}, safeAgentLookupId) &&
+    state.agents[safeAgentLookupId]?.taskStreamId
+  ) {
+    targetTaskId = state.agents[safeAgentLookupId]!.taskStreamId;
   }
   if (!targetTaskId) {
     const activeMatching = Object.values(state.taskStreams ?? {})
@@ -2052,6 +2059,36 @@ export async function dispatchHarnessHook(
   };
 }
 
+const PUBLIC_ENRICHMENT_ENV_KEYS = [
+  'N1_ENRICHED',
+  'N1_WORKSPACE',
+  'N1_WORKSPACE_ID',
+  'N1_TENANT',
+  'N1_PRIMARY_CATEGORY',
+  'N1_AGENT_ID',
+  'N1_AGENT_NAME',
+  'N1_AGENT_ROLE',
+  'N1_AGENT_KIND',
+  'N1_PARENT_AGENT_ID',
+  'N1_ROOT_AGENT_ID',
+  'N1_TASK_STREAM_ID',
+  'N1_PARENT_TASK_STREAM_ID',
+  'N1_ROOT_TASK_STREAM_ID',
+  'N1_SESSION_ID',
+  'N1_HARNESS',
+  'N1_STREAM_HEAD_SEQ',
+  'N1_ENRICHMENT_DIGEST',
+  'N1_SUBPROCESS_DEPTH',
+  'N1_CONTEXT_FILE',
+  'N1_BRIEF_FILE',
+  'N1_BRIDGE_MANIFEST',
+  'N1_BRIDGE_SOCKET',
+  'N1_BRIDGE_HTTP_URL',
+  'N1_BRIDGE_URL',
+  'N1_AUTO_BRIDGE_PUSH',
+  'N1_SUBPROCESS_INTERCEPT'
+] as const;
+
 /**
  * Generates injection-safe POSIX shell `export` statements enabling transparent
  * Number One enrichment and optional Node.js subprocess interception (`NODE_OPTIONS=--import=...`).
@@ -2076,34 +2113,8 @@ export function generateHarnessEnvExports(
     extraEnv: options.bridgeUrl ? { N1_BRIDGE_URL: options.bridgeUrl } : undefined
   });
 
-  const exportKeys = [
-    'N1_ENRICHED',
-    'N1_WORKSPACE',
-    'N1_WORKSPACE_ID',
-    'N1_TENANT',
-    'N1_PRIMARY_CATEGORY',
-    'N1_AGENT_ID',
-    'N1_AGENT_NAME',
-    'N1_AGENT_ROLE',
-    'N1_AGENT_KIND',
-    'N1_PARENT_AGENT_ID',
-    'N1_ROOT_AGENT_ID',
-    'N1_TASK_STREAM_ID',
-    'N1_PARENT_TASK_STREAM_ID',
-    'N1_ROOT_TASK_STREAM_ID',
-    'N1_SESSION_ID',
-    'N1_HARNESS',
-    'N1_STREAM_HEAD_SEQ',
-    'N1_ENRICHMENT_DIGEST',
-    'N1_SUBPROCESS_DEPTH',
-    'N1_CONTEXT_FILE',
-    'N1_BRIEF_FILE',
-    'N1_BRIDGE_MANIFEST',
-    'N1_BRIDGE_SOCKET',
-    'N1_BRIDGE_HTTP_URL',
-    'N1_BRIDGE_URL',
-    'N1_AUTO_BRIDGE_PUSH',
-    'N1_SUBPROCESS_INTERCEPT',
+  const exportKeys: readonly string[] = [
+    ...PUBLIC_ENRICHMENT_ENV_KEYS,
     ...(options.intercept ? ['NODE_OPTIONS'] : [])
   ];
 

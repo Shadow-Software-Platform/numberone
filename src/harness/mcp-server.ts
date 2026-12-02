@@ -1170,8 +1170,12 @@ export class NumberOneMcpServer {
       case 'get_enrichment_context':
         return this.agent.getEnrichmentContext({
           intent: typeof args.intent === 'string' ? args.intent : undefined,
-          focusPaths: Array.isArray(args.focusPaths) ? (args.focusPaths as string[]) : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          focusPaths: Array.isArray(args.focusPaths)
+            ? args.focusPaths.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
           agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
           agentName: typeof args.agentName === 'string' ? args.agentName : undefined,
           agentRole: typeof args.agentRole === 'string' ? args.agentRole : undefined,
@@ -1207,8 +1211,12 @@ export class NumberOneMcpServer {
             typeof args.parentTaskStreamId === 'string' ? args.parentTaskStreamId : undefined,
           sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
           intent: typeof args.intent === 'string' ? args.intent : undefined,
-          focusPaths: Array.isArray(args.focusPaths) ? (args.focusPaths as string[]) : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          focusPaths: Array.isArray(args.focusPaths)
+            ? args.focusPaths.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
           harness: this.clientHarness,
           actor: { kind: 'ai-agent', id: this.clientHarness, name: this.clientHarness },
           eventType: 'chat.turn',
@@ -1266,9 +1274,11 @@ export class NumberOneMcpServer {
               ? args.progressPct
               : undefined,
           affectedPaths: Array.isArray(args.affectedPaths)
-            ? (args.affectedPaths as string[])
+            ? args.affectedPaths.filter((v): v is string => typeof v === 'string')
             : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
           harness: this.clientHarness,
           actor: { kind: 'ai-agent', id: this.clientHarness, name: this.clientHarness }
         });

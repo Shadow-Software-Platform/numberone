@@ -806,18 +806,24 @@ describe('Subprocess Enrichment, Agents, Task Streams & Transparent Bridge Produ
     expect(Array.isArray(savedSettings.hooks.SubagentStart)).toBe(true);
 
     // 2. Dispatch Claude Code SubagentStart hook with piped stdin JSON -> emits additionalContext
-    const hookStartOut = JSON.parse(
-      runCliSync(['hook', 'dispatch', '--harness', 'claude-code', '--event', 'subagent-start', '--json'], {
+    //    and never leaks ambient host secrets like N1_BRIDGE_TOKEN in exported env JSON
+    const rawHookStart = runCliSync(
+      ['hook', 'dispatch', '--harness', 'claude-code', '--event', 'subagent-start', '--json'],
+      {
         cwd: ws,
+        env: { ...process.env, N1_BRIDGE_TOKEN: 'bridge-secret-token-must-not-leak' },
         input: JSON.stringify({
           session_id: 'claude-sess-42',
           agent_id: 'claude-sub-9',
           agent_type: 'security-auditor',
           task_subject: 'Audit payment endpoints'
         })
-      })
+      }
     );
+    expect(rawHookStart).not.toContain('bridge-secret-token-must-not-leak');
+    const hookStartOut = JSON.parse(rawHookStart);
     expect(hookStartOut.ok).toBe(true);
+    expect(hookStartOut.env?.N1_BRIDGE_TOKEN).toBeUndefined();
     expect(hookStartOut.agent.id).toBe('claude-sub-9');
     expect(hookStartOut.hookSpecificOutput.hookEventName).toBe('SubagentStart');
     expect(hookStartOut.hookSpecificOutput.additionalContext).toContain('No Unbounded Buffers');

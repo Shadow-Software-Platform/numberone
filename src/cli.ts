@@ -17,11 +17,12 @@ import {
   upsertProfileTenant
 } from './core/tenant.js';
 import { runInteractiveTenantWizard } from './core/tenant-wizard.js';
-import { EVENT_TYPES, EventType, OfficerRole } from './core/types.js';
+import { AgentKind, EVENT_TYPES, EventType, OfficerRole, TaskStreamKind, TaskStreamStatus } from './core/types.js';
 import { KnowledgeUpdateProposal } from './crew/types.js';
 import { NumberOneMcpServer } from './harness/mcp-server.js';
 import { NumberOneAgent } from './harness/number-one.js';
 import { installHarnessShims } from './harness/shims.js';
+import { HarnessHookEventName } from './harness/subprocess-bridge.js';
 import { atomicWriteFileSync, atomicWriteJsonSync, readTextFileSafe } from './utils/fs-helpers.js';
 import { resolveScopedEnvVar } from './utils/http.js';
 import { redactObjectDeep, redactSecrets } from './utils/redactor.js';
@@ -75,7 +76,15 @@ const BOOLEAN_FLAGS = new Set([
   'primary',
   'replace-categories',
   'no-push',
-  'live-probe'
+  'live-probe',
+  'no-enrich',
+  'stream-output',
+  'no-stream-output',
+  'intercept',
+  'push-bridge',
+  'inject-stdin',
+  'with-hooks',
+  'write'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
@@ -97,6 +106,70 @@ const VALID_PARTY_MODES = new Set<string>(['roundtable', 'specialist', 'auto-tri
 const VALID_OFFICERS = new Set<string>(['engineering', 'security', 'bridge']);
 const VALID_BRIDGE_TOPICS = new Set<string>(BRIDGE_TOPICS);
 const VALID_RELEASE_CHANNELS = new Set<string>(['latest', 'next', 'beta', 'rc']);
+const VALID_AGENT_KINDS = new Set<string>(['harness', 'subagent', 'chat', 'subprocess', 'worker', 'officer']);
+const VALID_TASK_KINDS = new Set<string>(['subprocess', 'subagent', 'chat', 'command', 'workflow']);
+const VALID_HOOK_EVENTS = new Set<string>([
+  'session-start',
+  'chat-start',
+  'subagent-start',
+  'subprocess-start',
+  'task-progress',
+  'subagent-stop',
+  'subprocess-end',
+  'task-completed',
+  'session-end'
+]);
+
+async function readOptionalStdinJson(maxBytes = 256_000): Promise<Record<string, unknown> | undefined> {
+  if (process.stdin.isTTY) return undefined;
+  return await new Promise<Record<string, unknown> | undefined>((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (val: Record<string, unknown> | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      process.stdin.removeListener('error', onErr);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(undefined), 150);
+    timer.unref();
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      total += buf.length;
+      if (total > maxBytes) {
+        finish(undefined);
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      const text = Buffer.concat(chunks, total).toString('utf8').trim();
+      if (!text) {
+        finish(undefined);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          finish(parsed as Record<string, unknown>);
+          return;
+        }
+      } catch {
+        // ignore non-JSON stdin
+      }
+      finish(undefined);
+    };
+    const onErr = () => finish(undefined);
+    process.stdin.on('data', onData);
+    process.stdin.once('end', onEnd);
+    process.stdin.once('error', onErr);
+    process.stdin.resume();
+  });
+}
 
 class CliInputError extends Error {
   constructor(message: string) {
@@ -356,7 +429,18 @@ CORE WORKSPACE & STREAM COMMANDS:
   watch [--foreground]   Watch workspace filesystem changes in real time (or 'watch stop')
   reconcile              Detect & record offline manual file edits since last projection
   exec [--timeout-ms N] -- <command> [args...]
-                         Run a command while recording crashes/logs & auto-capturing fix lessons
+                         Run a command with Number One enrichment, agent/task tracking & crash->fix lessons
+  spawn [--agent ID] [--role R] [--task "..."] [--intercept] [--push-bridge] -- <cmd> [args...]
+                         Spawn any subprocess enriched with Number One data, streaming task output to Bridge
+  enrich [--intent "..."] [--paths a,b] [--format markdown|json|env] [--write]
+                         Compile/materialize Number One context bundle to enrich any starting chat or subprocess
+  agents [--status active|all] [--harness H] [--parent ID]
+                         List tracked agents & subagents with parent-child lineage
+  tasks [--status active|all] [--agent ID] [--parent ID]
+                         List correlated subprocess & subagent task streams
+  hook <env|dispatch|install> [options]
+                         Export enrichment/interception env (eval "$(n1 hook env --intercept)"), dispatch
+                         harness lifecycle hooks (Claude Code SessionStart/SubagentStart/SubagentStop), or install hooks
   replay [--until-seq N] Deterministically rebuild workspace state from atomic stream events
   documentary [--out F]  Generate chronological Workspace Documentary markdown
   whitepaper <init|sync|verify> [--config F] [--doc F] [--ledger F] [--dry-run]
@@ -1001,6 +1085,14 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           activeDirectives: Object.values(state.directives).filter((d) => d.active).length,
           openIssues: Object.values(state.issues).filter((i) => i.status !== 'resolved').length,
           unresolvedCrashes: state.crashes.filter((c) => !c.resolvedByEventId).length,
+          agents: Object.keys(state.agents ?? {}).length,
+          activeAgents: Object.values(state.agents ?? {}).filter(
+            (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+          ).length,
+          taskStreams: Object.keys(state.taskStreams ?? {}).length,
+          activeTaskStreams: Object.values(state.taskStreams ?? {}).filter(
+            (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+          ).length,
           partySessions: Object.keys(state.partySessions).length,
           releasesTracked: Object.keys(state.releases ?? {}).length
         },
@@ -1177,10 +1269,14 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const cmdParts = useDirectArgv ? passthrough : positionals;
       const cmd = cmdParts.join(' ').trim();
       if (!cmd) {
-        printError('Usage: n1 exec [--timeout-ms N] -- <command> [args...]', asJson);
+        printError('Usage: n1 exec [--timeout-ms N] [--no-enrich] [--stream-output] [--intercept] [--push-bridge] -- <command> [args...]', asJson);
         return 1;
       }
       const timeoutMs = parsePositiveIntFlag(flagStr(flags, 'timeout-ms'), 'timeout-ms');
+      const rawAgentKind = flagStr(flags, 'kind');
+      const agentKind = rawAgentKind
+        ? assertEnumFlag<AgentKind>(rawAgentKind, VALID_AGENT_KINDS, 'kind', 'subprocess')
+        : undefined;
       const res = await agent.runCommand({
         command: cmd,
         argv: useDirectArgv ? passthrough : undefined,
@@ -1188,7 +1284,24 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         sessionId: flagStr(flags, 'session'),
         tags: flagList(flags, 'tags'),
         silent: asJson,
-        timeoutMs
+        timeoutMs,
+        agentId: flagStr(flags, 'agent'),
+        agentName: flagStr(flags, 'agent-name'),
+        agentRole: flagStr(flags, 'role'),
+        agentKind,
+        parentAgentId: flagStr(flags, 'parent-agent'),
+        taskStreamId: flagStr(flags, 'task-id'),
+        taskTitle: flagStr(flags, 'task'),
+        parentTaskStreamId: flagStr(flags, 'parent-task'),
+        intent: flagStr(flags, 'intent'),
+        focusPaths: flagList(flags, 'paths'),
+        enrich: !flagBool(flags, 'no-enrich'),
+        streamOutput: flagBool(flags, 'stream-output'),
+        propagateInterception: flagBool(flags, 'intercept') || undefined,
+        pushToBridge: flagBool(flags, 'push-bridge') || undefined,
+        bridgeUrl: flagStr(flags, 'bridge-url'),
+        allowPrivateHosts:
+          flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1'
       });
       if (asJson) {
         printOutput(
@@ -1198,7 +1311,12 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
             timedOut: res.timedOut,
             durationMs: res.durationMs,
             endEventId: res.endEvent.id,
-            autoCapturedLessonId: res.autoCapturedLesson?.id ?? null
+            agentId: res.agent?.id ?? null,
+            taskStreamId: res.taskStream?.id ?? null,
+            enrichmentDigest: res.enrichment?.enrichmentDigest ?? null,
+            contextFilePath: res.materialized?.jsonPath ?? null,
+            autoCapturedLessonId: res.autoCapturedLesson?.id ?? null,
+            bridgePush: res.bridgePush ?? null
           },
           true
         );
@@ -1206,6 +1324,309 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         console.log(`\n[Number One] Auto-captured verified Lesson Learned: ${res.autoCapturedLesson.summary}`);
       }
       return res.exitCode ?? 1;
+    }
+
+    case 'spawn': {
+      const useDirectArgv = passthrough.length > 0;
+      const cmdParts = useDirectArgv ? passthrough : positionals;
+      const cmd = cmdParts.join(' ').trim();
+      if (!cmd) {
+        printError(
+          'Usage: n1 spawn [--agent ID] [--agent-name "..."] [--role R] [--kind subprocess|subagent|chat|worker] [--task "..."] [--task-id ID] [--parent-agent ID] [--parent-task ID] [--intent "..."] [--paths a,b] [--intercept] [--inject-stdin] [--push-bridge] [--timeout-ms N] -- <command> [args...]',
+          asJson
+        );
+        return 1;
+      }
+      const timeoutMs = parsePositiveIntFlag(flagStr(flags, 'timeout-ms'), 'timeout-ms');
+      const rawAgentKind = flagStr(flags, 'kind');
+      const agentKind = rawAgentKind
+        ? assertEnumFlag<AgentKind>(rawAgentKind, VALID_AGENT_KINDS, 'kind', 'subprocess')
+        : undefined;
+      const rawTaskKind = flagStr(flags, 'task-kind');
+      const taskKind = rawTaskKind
+        ? assertEnumFlag<TaskStreamKind>(rawTaskKind, VALID_TASK_KINDS, 'task-kind', 'subprocess')
+        : undefined;
+      const res = await agent.spawnSubprocess({
+        command: cmd,
+        argv: useDirectArgv ? passthrough : undefined,
+        harness: flagStr(flags, 'harness') ?? 'cli',
+        sessionId: flagStr(flags, 'session'),
+        agentId: flagStr(flags, 'agent'),
+        agentName: flagStr(flags, 'agent-name'),
+        agentRole: flagStr(flags, 'role'),
+        agentKind,
+        parentAgentId: flagStr(flags, 'parent-agent'),
+        taskStreamId: flagStr(flags, 'task-id'),
+        taskTitle: flagStr(flags, 'task'),
+        taskKind,
+        parentTaskStreamId: flagStr(flags, 'parent-task'),
+        intent: flagStr(flags, 'intent'),
+        focusPaths: flagList(flags, 'paths'),
+        tags: flagList(flags, 'tags'),
+        silent: asJson,
+        timeoutMs,
+        enrich: !flagBool(flags, 'no-enrich'),
+        streamOutput: !flagBool(flags, 'no-stream-output'),
+        injectBriefToStdin: flagBool(flags, 'inject-stdin'),
+        propagateInterception: flagBool(flags, 'intercept') || undefined,
+        pushToBridge: flagBool(flags, 'push-bridge') || undefined,
+        bridgeUrl: flagStr(flags, 'bridge-url'),
+        allowPrivateHosts:
+          flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1'
+      });
+      if (asJson) {
+        printOutput(
+          {
+            exitCode: res.exitCode,
+            signal: res.signal,
+            timedOut: res.timedOut,
+            durationMs: res.durationMs,
+            agent: res.agent,
+            taskStream: res.taskStream,
+            enrichmentDigest: res.enrichment?.enrichmentDigest ?? null,
+            contextFilePath: res.materialized?.jsonPath ?? null,
+            briefFilePath: res.materialized?.markdownPath ?? null,
+            startEventId: res.startEvent.id,
+            chunkEventsCount: res.chunkEvents.length,
+            endEventId: res.endEvent.id,
+            autoCapturedLessonId: res.autoCapturedLesson?.id ?? null,
+            bridgePush: res.bridgePush ?? null
+          },
+          true
+        );
+      } else if (res.autoCapturedLesson) {
+        console.log(`\n[Number One] Auto-captured verified Lesson Learned: ${res.autoCapturedLesson.summary}`);
+      }
+      return res.exitCode ?? 1;
+    }
+
+    case 'enrich': {
+      if (!requireInitialized(agent, workspace, asJson)) return 1;
+      const format = (flagStr(flags, 'format') ?? (asJson ? 'json' : 'markdown')).toLowerCase();
+      const rawAgentKind = flagStr(flags, 'kind');
+      const agentKind = rawAgentKind
+        ? assertEnumFlag<AgentKind>(rawAgentKind, VALID_AGENT_KINDS, 'kind', 'chat')
+        : 'chat';
+      const enrichOpts = {
+        agentId: flagStr(flags, 'agent'),
+        agentName: flagStr(flags, 'agent-name'),
+        agentRole: flagStr(flags, 'role'),
+        agentKind,
+        parentAgentId: flagStr(flags, 'parent-agent'),
+        taskStreamId: flagStr(flags, 'task-id'),
+        taskTitle: flagStr(flags, 'task'),
+        parentTaskStreamId: flagStr(flags, 'parent-task'),
+        sessionId: flagStr(flags, 'session'),
+        harness: flagStr(flags, 'harness') ?? 'cli',
+        intent: flagStr(flags, 'intent'),
+        focusPaths: flagList(flags, 'paths'),
+        tags: flagList(flags, 'tags')
+      };
+
+      if (format === 'env') {
+        const exp = agent.generateEnvExports({
+          ...enrichOpts,
+          intercept: flagBool(flags, 'intercept'),
+          autoPushBridge: flagBool(flags, 'push-bridge'),
+          bridgeUrl: flagStr(flags, 'bridge-url')
+        });
+        if (asJson) {
+          printOutput(
+            {
+              env: exp.env,
+              contextFilePath: exp.materialized.jsonPath,
+              briefFilePath: exp.materialized.markdownPath,
+              enrichmentDigest: exp.pack.enrichmentDigest
+            },
+            true
+          );
+        } else {
+          process.stdout.write(exp.script);
+        }
+        return 0;
+      }
+
+      if (flagBool(flags, 'write')) {
+        const { pack, materialized } = agent.materializeEnrichment(enrichOpts);
+        if (asJson || format === 'json') {
+          printOutput({ ...pack, contextFilePath: materialized.jsonPath, briefFilePath: materialized.markdownPath }, true);
+        } else {
+          process.stdout.write(`${pack.promptPreamble}\n\n(Materialized to ${materialized.jsonPath})\n`);
+        }
+        return 0;
+      }
+
+      const pack = agent.getEnrichmentContext(enrichOpts);
+      if (asJson || format === 'json') {
+        printOutput(pack, true);
+      } else {
+        process.stdout.write(`${pack.promptPreamble}\n\n${pack.authoritativeBrief}\n`);
+      }
+      return 0;
+    }
+
+    case 'agents': {
+      if (!requireInitialized(agent, workspace, asJson)) return 1;
+      const rawStatus = flagStr(flags, 'status');
+      const limit = parsePositiveIntFlag(flagStr(flags, 'limit'), 'limit');
+      const agents = agent.listAgents({
+        status: rawStatus && rawStatus !== 'all' ? (rawStatus as 'active') : undefined,
+        harness: flagStr(flags, 'harness'),
+        parentAgentId: flagStr(flags, 'parent'),
+        limit
+      });
+      if (asJson) {
+        printOutput({ count: agents.length, agents }, true);
+      } else if (agents.length === 0) {
+        console.log('No tracked agents found in this workspace.');
+      } else {
+        console.log(`Tracked Agents (${agents.length}):`);
+        for (const a of agents) {
+          const parentInfo = a.parentAgentId ? ` parent=${a.parentAgentId}` : '';
+          const taskInfo = a.taskStreamId ? ` task=${a.taskStreamId}` : '';
+          console.log(
+            `  - ${a.id} (${a.name}) [${a.kind}/${a.role}] status=${a.status} harness=${a.harness}${parentInfo}${taskInfo} events=${a.eventCount}`
+          );
+        }
+      }
+      return 0;
+    }
+
+    case 'tasks': {
+      if (!requireInitialized(agent, workspace, asJson)) return 1;
+      const rawStatus = flagStr(flags, 'status');
+      const limit = parsePositiveIntFlag(flagStr(flags, 'limit'), 'limit');
+      const tasks = agent.listTaskStreams({
+        status: rawStatus && rawStatus !== 'all' ? (rawStatus as 'active') : undefined,
+        agentId: flagStr(flags, 'agent'),
+        parentTaskStreamId: flagStr(flags, 'parent'),
+        harness: flagStr(flags, 'harness'),
+        limit
+      });
+      if (asJson) {
+        printOutput({ count: tasks.length, taskStreams: tasks }, true);
+      } else if (tasks.length === 0) {
+        console.log('No tracked task streams found in this workspace.');
+      } else {
+        console.log(`Tracked Task Streams (${tasks.length}):`);
+        for (const t of tasks) {
+          const pct = t.progressPct !== undefined ? ` ${t.progressPct}%` : '';
+          const enriched = t.enrichment?.applied ? ' enriched' : '';
+          const parentInfo = t.parentTaskStreamId ? ` parent=${t.parentTaskStreamId}` : '';
+          console.log(
+            `  - ${t.id} [${t.kind} | ${t.status}${pct}${enriched}] "${t.title}" agent=${t.agentId}${parentInfo} events=${t.eventCount}`
+          );
+        }
+      }
+      return 0;
+    }
+
+    case 'hook': {
+      const sub = positionals[0] ?? 'env';
+
+      if (sub === 'env') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const exp = agent.generateEnvExports({
+          harness: flagStr(flags, 'harness') ?? 'shell',
+          agentId: flagStr(flags, 'agent'),
+          agentName: flagStr(flags, 'agent-name'),
+          agentRole: flagStr(flags, 'role') ?? 'harness',
+          agentKind: 'harness',
+          taskTitle: flagStr(flags, 'task'),
+          intent: flagStr(flags, 'intent'),
+          focusPaths: flagList(flags, 'paths'),
+          intercept: flagBool(flags, 'intercept'),
+          autoPushBridge: flagBool(flags, 'push-bridge'),
+          bridgeUrl: flagStr(flags, 'bridge-url')
+        });
+        if (asJson) {
+          printOutput(
+            {
+              env: exp.env,
+              contextFilePath: exp.materialized.jsonPath,
+              briefFilePath: exp.materialized.markdownPath,
+              enrichmentDigest: exp.pack.enrichmentDigest
+            },
+            true
+          );
+        } else {
+          process.stdout.write(exp.script);
+        }
+        return 0;
+      }
+
+      if (sub === 'install') {
+        const res = agent.installClaudeHooks();
+        printOutput(res, asJson);
+        return 0;
+      }
+
+      if (sub === 'dispatch') {
+        const rawEvent = flagStr(flags, 'event') ?? positionals[1];
+        if (!rawEvent) {
+          printError(
+            `Usage: n1 hook dispatch --event <${Array.from(VALID_HOOK_EVENTS).join('|')}> [--harness H] [--agent ID] [--task-id ID] [--json]`,
+            asJson
+          );
+          return 1;
+        }
+        const eventName = assertEnumFlag<HarnessHookEventName>(
+          rawEvent,
+          VALID_HOOK_EVENTS,
+          'event',
+          'session-start'
+        );
+        const rawHookPayload = await readOptionalStdinJson();
+        const rawProgress = flagStr(flags, 'progress');
+        const progressPct =
+          rawProgress !== undefined ? parseNonNegativeIntFlag(rawProgress, 'progress', 0) : undefined;
+        const rawExit = flagStr(flags, 'exit-code');
+        const exitCode =
+          rawExit !== undefined && /^-?\d+$/.test(rawExit) ? Number.parseInt(rawExit, 10) : undefined;
+        const rawAgentKind = flagStr(flags, 'kind');
+        const agentKind = rawAgentKind
+          ? assertEnumFlag<AgentKind>(rawAgentKind, VALID_AGENT_KINDS, 'kind', 'subagent')
+          : undefined;
+        const rawStatus = flagStr(flags, 'status') as TaskStreamStatus | undefined;
+
+        const res = await agent.dispatchHook({
+          eventName,
+          harness: flagStr(flags, 'harness'),
+          agentId: flagStr(flags, 'agent'),
+          agentName: flagStr(flags, 'agent-name'),
+          agentRole: flagStr(flags, 'role'),
+          agentKind,
+          parentAgentId: flagStr(flags, 'parent-agent'),
+          taskStreamId: flagStr(flags, 'task-id'),
+          taskTitle: flagStr(flags, 'task'),
+          parentTaskStreamId: flagStr(flags, 'parent-task'),
+          sessionId: flagStr(flags, 'session'),
+          summary: flagStr(flags, 'summary'),
+          command: flagStr(flags, 'command'),
+          intent: flagStr(flags, 'intent'),
+          focusPaths: flagList(flags, 'paths'),
+          tags: flagList(flags, 'tags'),
+          progressPct,
+          status: rawStatus,
+          exitCode,
+          pushToBridge: flagBool(flags, 'push-bridge') || undefined,
+          bridgeUrl: flagStr(flags, 'bridge-url'),
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+          rawHookPayload
+        });
+        if (asJson) {
+          printOutput(res, true);
+        } else if (res.additionalContext) {
+          process.stdout.write(`${res.additionalContext}\n`);
+        } else {
+          printOutput(res, false);
+        }
+        return 0;
+      }
+
+      printError('Usage: n1 hook <env|dispatch|install> [options]', asJson);
+      return 1;
     }
 
     case 'think': {
@@ -1741,7 +2162,15 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
 
     case 'shims': {
       const name = agent.store.readConfig()?.workspaceName ?? path.basename(workspace);
-      const res = installHarnessShims(workspace, name);
+      const targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp' | 'claude-hooks'> = [
+        'agents',
+        'claude',
+        'cursor',
+        'copilot',
+        'mcp',
+        ...(flagBool(flags, 'with-hooks') ? (['claude-hooks'] as const) : [])
+      ];
+      const res = installHarnessShims(workspace, name, targets);
       printOutput(res, asJson);
       return 0;
     }
@@ -1757,6 +2186,13 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         }
         if (env.topic === 'directives' && env.directive) {
           return `[#${env.seq} DIRECTIVE/${env.directiveAction ?? 'issued'}] ${env.directive.title}: ${env.directive.directive}`;
+        }
+        if (env.topic === 'tasks' && env.taskStream) {
+          const pct = env.taskStream.progressPct !== undefined ? ` ${env.taskStream.progressPct}%` : '';
+          return `[#${env.seq} TASK/${env.taskAction ?? 'progress'}] ${env.taskStream.id} (${env.taskStream.status}${pct}, agent=${env.taskStream.agentId}): ${env.summary}`;
+        }
+        if (env.topic === 'agents' && env.agent) {
+          return `[#${env.seq} AGENT/${env.agentAction ?? 'updated'}] ${env.agent.id} (${env.agent.name}, ${env.agent.role}, ${env.agent.status}): ${env.summary}`;
         }
         return `[#${env.seq} ${env.eventType}] ${env.summary}`;
       };
@@ -1789,6 +2225,9 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           }
           console.log(`  Running: ${status.running ? `yes (PID ${status.pid ?? 'in-process'})` : 'no (zero-daemon direct/MCP mode available)'}`);
           console.log(`  Stream Head: seq #${status.streamHeadSeq}`);
+          console.log(
+            `  Agents & Task Streams: ${status.activeAgentsCount ?? 0} active agent(s) (${status.agentsPropagated ?? 0} total) | ${status.activeTaskStreamsCount ?? 0} active task stream(s) (${status.tasksPropagated ?? 0} total)`
+          );
           console.log(`  Installed Version: v${status.currentVersion} (${status.packageName})`);
           console.log(
             `  Latest Known Release: ${status.latestRelease ? `v${status.latestRelease.version} (${status.latestRelease.updateAvailable ? 'UPDATE AVAILABLE' : 'up to date'})` : 'none'}`
@@ -1881,7 +2320,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           }
 
           bridge.subscribe(
-            { harness: 'bridge-console', topics: ['lessons', 'updates', 'directives'] },
+            { harness: 'bridge-console', topics: ['lessons', 'updates', 'directives', 'agents', 'tasks'] },
             (env) => {
               if (asJson) {
                 process.stdout.write(JSON.stringify(env) + '\n');

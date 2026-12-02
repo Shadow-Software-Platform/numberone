@@ -13,7 +13,8 @@ import { BridgeBootstrapManifest, StreamEvent } from '../core/types.js';
 import {
   atomicWriteJsonSync,
   ensureDir,
-  isWritablePathConfinedToRoot
+  isWritablePathConfinedToRoot,
+  readJsonSafe
 } from '../utils/fs-helpers.js';
 import {
   readResponseJsonBounded,
@@ -1400,6 +1401,367 @@ export async function verifyMultiProjectBridgeFlow(
     (report.liveProbeVerified === null || report.liveProbeVerified === true);
 
   return report;
+}
+
+export interface LocalRemoteSyncState {
+  schemaVersion: 1;
+  bridgeUrl: string;
+  tenantSlug: string;
+  tenantId: string;
+  primaryCategory: string;
+  groupIds: Record<string, string>;
+  repoId: string;
+  repoSlug: string;
+  lastPushedSeq: number;
+  lastSyncedAt: string;
+}
+
+export interface RemoteIncrementalPushResult {
+  attempted: boolean;
+  ok: boolean;
+  bridgeUrl: string | null;
+  repoId: string | null;
+  eventsAccepted: number;
+  eventsDuplicate: number;
+  lastPushedSeq: number;
+  usedIncrementalFastPath: boolean;
+  skippedReason?: string;
+  error?: string;
+}
+
+export function readLocalRemoteSyncState(store: StreamStore): LocalRemoteSyncState | null {
+  const filePath = path.join(store.bridgeDir, 'remote-sync.json');
+  const raw = readJsonSafe<Partial<LocalRemoteSyncState>>(filePath, 64_000, store.bridgeDir);
+  if (
+    !raw ||
+    raw.schemaVersion !== 1 ||
+    typeof raw.bridgeUrl !== 'string' ||
+    typeof raw.repoId !== 'string' ||
+    !raw.repoId ||
+    typeof raw.tenantId !== 'string' ||
+    typeof raw.lastPushedSeq !== 'number'
+  ) {
+    return null;
+  }
+  return {
+    schemaVersion: 1,
+    bridgeUrl: stripTrailingSlashes(raw.bridgeUrl),
+    tenantSlug: typeof raw.tenantSlug === 'string' ? raw.tenantSlug : 'default',
+    tenantId: raw.tenantId,
+    primaryCategory: typeof raw.primaryCategory === 'string' ? raw.primaryCategory : 'general',
+    groupIds:
+      raw.groupIds && typeof raw.groupIds === 'object' && !Array.isArray(raw.groupIds)
+        ? (raw.groupIds as Record<string, string>)
+        : {},
+    repoId: raw.repoId,
+    repoSlug: typeof raw.repoSlug === 'string' ? raw.repoSlug : 'workspace',
+    lastPushedSeq: Math.max(0, Math.floor(raw.lastPushedSeq)),
+    lastSyncedAt: typeof raw.lastSyncedAt === 'string' ? raw.lastSyncedAt : new Date(0).toISOString()
+  };
+}
+
+/**
+ * Ships newly appended stream events (`seq > lastPushedSeq`) to a configured remote/LAN
+ * `@shadow-software-platform/numberone-bridge` using the cached `.numberone/bridge/remote-sync.json`
+ * binding for O(delta) latency, falling back transparently to full auto-provisioning on first push
+ * or if the remote repo mapping changed.
+ */
+export async function pushIncrementalToRemoteBridge(
+  workspaceRoot: string,
+  options: RemoteBridgePushOptions = {}
+): Promise<RemoteIncrementalPushResult> {
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const store = new StreamStore(resolvedRoot);
+  if (!store.isInitialized()) {
+    return {
+      attempted: false,
+      ok: false,
+      bridgeUrl: null,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      skippedReason: 'workspace-not-initialized'
+    };
+  }
+
+  const config = store.readConfig();
+  const manifest = readBridgeBootstrapManifest(store);
+  const rawCandidate =
+    options.bridgeUrl?.trim() ||
+    process.env.N1_BRIDGE_URL?.trim() ||
+    config?.bridge?.remoteUrl?.trim() ||
+    manifest?.bridgeBootstrap.bridgeUrl ||
+    undefined;
+
+  if (!rawCandidate) {
+    return {
+      attempted: false,
+      ok: false,
+      bridgeUrl: null,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      skippedReason: 'no-remote-bridge-url'
+    };
+  }
+
+  const normalizedUrl = normalizeBridgeUrl(rawCandidate);
+  if (!normalizedUrl) {
+    return {
+      attempted: false,
+      ok: false,
+      bridgeUrl: null,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      error: 'Invalid NumberOne Bridge URL.'
+    };
+  }
+  const bridgeUrl = stripTrailingSlashes(normalizedUrl);
+  const cached = readLocalRemoteSyncState(store);
+  const head = store.getHead();
+
+  if (cached && cached.bridgeUrl === bridgeUrl && cached.repoId) {
+    if (head.lastSeq <= cached.lastPushedSeq) {
+      return {
+        attempted: false,
+        ok: true,
+        bridgeUrl,
+        repoId: cached.repoId,
+        eventsAccepted: 0,
+        eventsDuplicate: 0,
+        lastPushedSeq: cached.lastPushedSeq,
+        usedIncrementalFastPath: true,
+        skippedReason: 'already-up-to-date'
+      };
+    }
+
+    const deltaEvents = store
+      .query({ sinceSeq: cached.lastPushedSeq + 1 })
+      .filter((ev) => store.computeEventHash(ev) === ev.hash);
+
+    if (deltaEvents.length === 0) {
+      return {
+        attempted: false,
+        ok: true,
+        bridgeUrl,
+        repoId: cached.repoId,
+        eventsAccepted: 0,
+        eventsDuplicate: 0,
+        lastPushedSeq: cached.lastPushedSeq,
+        usedIncrementalFastPath: true,
+        skippedReason: 'no-new-valid-events'
+      };
+    }
+
+    try {
+      const batchSize = Math.max(1, Math.min(500, Math.floor(options.batchSize ?? 200)));
+      let accepted = 0;
+      let duplicate = 0;
+      let highestSeq = cached.lastPushedSeq;
+      let fallbackNeeded = false;
+
+      for (let i = 0; i < deltaEvents.length; i += batchSize) {
+        const batch = deltaEvents.slice(i, i + batchSize);
+        const ingestRes = await bridgeApiRequest<{ acceptedCount?: number; duplicateCount?: number }>(
+          bridgeUrl,
+          `/api/v1/repos/${encodeURIComponent(cached.repoId)}/streams/events`,
+          {
+            method: 'POST',
+            auth: options,
+            body: { events: batch }
+          }
+        );
+
+        if (ingestRes.status >= 200 && ingestRes.status < 300) {
+          accepted += ingestRes.data?.acceptedCount ?? batch.length;
+          duplicate += ingestRes.data?.duplicateCount ?? 0;
+          highestSeq = Math.max(highestSeq, batch[batch.length - 1]!.seq);
+          continue;
+        }
+
+        if (ingestRes.status === 404 || ingestRes.status === 409) {
+          fallbackNeeded = true;
+          break;
+        }
+
+        if (ingestRes.status === 400 && ingestRes.rawText.includes('VALIDATION_ERROR')) {
+          const supported = batch.filter((ev) => BRIDGE_CORE_EVENT_TYPES.has(ev.type));
+          if (supported.length > 0) {
+            const retryRes = await bridgeApiRequest<{ acceptedCount?: number; duplicateCount?: number }>(
+              bridgeUrl,
+              `/api/v1/repos/${encodeURIComponent(cached.repoId)}/streams/events`,
+              {
+                method: 'POST',
+                auth: options,
+                body: { events: supported }
+              }
+            );
+            if (retryRes.status >= 200 && retryRes.status < 300) {
+              accepted += retryRes.data?.acceptedCount ?? supported.length;
+              duplicate += retryRes.data?.duplicateCount ?? 0;
+              highestSeq = Math.max(highestSeq, batch[batch.length - 1]!.seq);
+              continue;
+            }
+          } else {
+            highestSeq = Math.max(highestSeq, batch[batch.length - 1]!.seq);
+            continue;
+          }
+        }
+
+        return {
+          attempted: true,
+          ok: false,
+          bridgeUrl,
+          repoId: cached.repoId,
+          eventsAccepted: accepted,
+          eventsDuplicate: duplicate,
+          lastPushedSeq: highestSeq,
+          usedIncrementalFastPath: true,
+          error: extractApiErrorMessage(ingestRes.status, ingestRes.data, ingestRes.rawText)
+        };
+      }
+
+      if (!fallbackNeeded) {
+        try {
+          saveLocalRemoteSyncState(store, {
+            ...cached,
+            lastPushedSeq: highestSeq,
+            lastSyncedAt: new Date().toISOString()
+          });
+        } catch {
+          // Non-fatal pointer write
+        }
+        return {
+          attempted: true,
+          ok: true,
+          bridgeUrl,
+          repoId: cached.repoId,
+          eventsAccepted: accepted,
+          eventsDuplicate: duplicate,
+          lastPushedSeq: highestSeq,
+          usedIncrementalFastPath: true
+        };
+      }
+    } catch (err) {
+      return {
+        attempted: true,
+        ok: false,
+        bridgeUrl,
+        repoId: cached.repoId,
+        eventsAccepted: 0,
+        eventsDuplicate: 0,
+        lastPushedSeq: cached.lastPushedSeq,
+        usedIncrementalFastPath: true,
+        error: redactSecrets(err instanceof Error ? err.message : String(err))
+      };
+    }
+  }
+
+  const full = await pushWorkspaceToRemoteBridge(resolvedRoot, {
+    ...options,
+    bridgeUrl
+  });
+  return {
+    attempted: true,
+    ok: full.ok,
+    bridgeUrl,
+    repoId: full.repoId,
+    eventsAccepted: full.eventsAccepted,
+    eventsDuplicate: full.eventsDuplicate,
+    lastPushedSeq: full.remoteLastSourceSeq,
+    usedIncrementalFastPath: false,
+    ...(full.error ? { error: full.error } : {})
+  };
+}
+
+/**
+ * Best-effort, non-throwing transparent producer to remote NumberOne Bridge.
+ * Activates automatically whenever `pushToBridge === true`, `N1_AUTO_BRIDGE_PUSH === '1'`,
+ * `config.bridge.autoPushRemote === true`, or a remote `bridgeUrl` is explicitly provided
+ * (while honoring `N1_OFFLINE=1` and strict SSRF controls).
+ */
+export async function maybeAutoPushToRemoteBridge(
+  workspaceRoot: string,
+  options: RemoteBridgePushOptions & { force?: boolean } = {}
+): Promise<RemoteIncrementalPushResult> {
+  if (process.env.N1_OFFLINE === '1') {
+    return {
+      attempted: false,
+      ok: true,
+      bridgeUrl: null,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      skippedReason: 'offline-mode'
+    };
+  }
+  const store = new StreamStore(path.resolve(workspaceRoot));
+  if (!store.isInitialized()) {
+    return {
+      attempted: false,
+      ok: false,
+      bridgeUrl: null,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      skippedReason: 'workspace-not-initialized'
+    };
+  }
+  const cfg = store.readConfig();
+  const explicitUrl = options.bridgeUrl?.trim();
+  const envUrl = process.env.N1_BRIDGE_URL?.trim();
+  const cfgUrl = cfg?.bridge?.remoteUrl?.trim();
+  const targetUrl = explicitUrl || envUrl || cfgUrl;
+  const shouldPush = Boolean(
+    targetUrl &&
+      (options.force === true ||
+        Boolean(explicitUrl) ||
+        process.env.N1_AUTO_BRIDGE_PUSH === '1' ||
+        cfg?.bridge?.autoPushRemote === true)
+  );
+  if (!shouldPush || !targetUrl) {
+    return {
+      attempted: false,
+      ok: true,
+      bridgeUrl: targetUrl ?? null,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      skippedReason: 'auto-push-not-enabled'
+    };
+  }
+  try {
+    return await pushIncrementalToRemoteBridge(workspaceRoot, {
+      ...options,
+      bridgeUrl: targetUrl,
+      timeoutMs: options.timeoutMs ?? 5_000
+    });
+  } catch (err) {
+    return {
+      attempted: true,
+      ok: false,
+      bridgeUrl: targetUrl,
+      repoId: null,
+      eventsAccepted: 0,
+      eventsDuplicate: 0,
+      lastPushedSeq: 0,
+      usedIncrementalFastPath: false,
+      error: redactSecrets(err instanceof Error ? err.message : String(err))
+    };
+  }
 }
 
 export { readResponseJsonBounded };

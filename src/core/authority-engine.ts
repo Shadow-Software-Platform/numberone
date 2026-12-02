@@ -601,6 +601,34 @@ export class AuthorityEngine {
       lines.push('');
     }
 
+    const activeAgents = Object.values(state.agents ?? {}).filter(
+      (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+    );
+    const activeTaskStreams = Object.values(state.taskStreams ?? {}).filter(
+      (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+    );
+
+    if (activeAgents.length > 0 || activeTaskStreams.length > 0) {
+      lines.push(
+        `## Active Agents & Task Streams (${activeAgents.length} agent(s), ${activeTaskStreams.length} task stream(s))`
+      );
+      for (const a of activeAgents.slice(-10)) {
+        const parentNote = a.parentAgentId ? `, parent: \`${a.parentAgentId}\`` : '';
+        const taskNote = a.taskStreamId ? `, task: \`${a.taskStreamId}\`` : '';
+        lines.push(
+          `- **Agent \`${a.id}\`** (${a.name}, role: \`${a.role}\`, kind: \`${a.kind}\`, harness: \`${a.harness}\`, status: \`${a.status}\`${parentNote}${taskNote})`
+        );
+      }
+      for (const t of activeTaskStreams.slice(-10)) {
+        const pct = t.progressPct !== undefined ? `, ${t.progressPct}%` : '';
+        const parentNote = t.parentTaskStreamId ? `, parent: \`${t.parentTaskStreamId}\`` : '';
+        lines.push(
+          `- **Task Stream \`${t.id}\`** [${t.kind} | ${t.status}${pct}]: ${t.title} *(agent: \`${t.agentId}\`${parentNote})*`
+        );
+      }
+      lines.push('');
+    }
+
     return lines.join('\n');
   }
 }

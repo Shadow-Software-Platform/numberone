@@ -423,11 +423,201 @@ export interface BridgeBootstrapManifest {
   };
 }
 
+export type AgentKind = 'harness' | 'subagent' | 'chat' | 'subprocess' | 'worker' | 'officer';
+
+export type AgentStatus =
+  | 'starting'
+  | 'running'
+  | 'idle'
+  | 'completed'
+  | 'failed'
+  | 'crashed'
+  | 'stopped';
+
+export interface AgentRecord {
+  id: string;
+  name: string;
+  role: string;
+  kind: AgentKind;
+  harness: string;
+  status: AgentStatus;
+  parentAgentId?: string;
+  rootAgentId?: string;
+  sessionId: string;
+  taskStreamId?: string;
+  parentTaskStreamId?: string;
+  pid?: number;
+  command?: string;
+  cwd?: string;
+  enrichmentDigest?: string;
+  enrichmentSeq?: number;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  exitCode?: number | null;
+  signal?: string | null;
+  eventCount: number;
+  lastEventId: string;
+  lastSeq: number;
+  tags: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export type TaskStreamKind = 'subprocess' | 'subagent' | 'chat' | 'command' | 'workflow';
+
+export type TaskStreamStatus =
+  | 'queued'
+  | 'running'
+  | 'blocked'
+  | 'completed'
+  | 'failed'
+  | 'crashed'
+  | 'cancelled';
+
+export type TaskStreamPhase =
+  | 'spawn'
+  | 'enrich'
+  | 'progress'
+  | 'output'
+  | 'chat'
+  | 'complete'
+  | 'fail'
+  | 'crash';
+
+export interface TaskStreamEnrichmentMeta {
+  applied: boolean;
+  sourceSeq: number;
+  digest: string;
+  contextFilePath?: string;
+  briefFilePath?: string;
+  briefIncluded: boolean;
+  lessonsCount: number;
+  directivesCount: number;
+  decisionsCount: number;
+  failedAttemptsCount: number;
+  activeAgentsCount: number;
+  activeTaskStreamsCount: number;
+}
+
+export interface TaskStreamEventEntry {
+  eventId: string;
+  seq: number;
+  timestamp: string;
+  eventType: EventType;
+  phase: TaskStreamPhase;
+  summary: string;
+  progressPct?: number;
+  streamChannel?: 'stdout' | 'stderr' | 'status' | 'chat';
+  excerpt?: string;
+}
+
+export interface TaskStreamRecord {
+  id: string;
+  title: string;
+  kind: TaskStreamKind;
+  status: TaskStreamStatus;
+  agentId: string;
+  agentName: string;
+  agentRole?: string;
+  parentTaskStreamId?: string;
+  parentAgentId?: string;
+  rootTaskStreamId?: string;
+  harness: string;
+  sessionId: string;
+  command?: string;
+  cwd?: string;
+  pid?: number;
+  tenantSlug?: string;
+  primaryCategory?: string;
+  enrichment?: TaskStreamEnrichmentMeta;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number | null;
+  signal?: string | null;
+  progressPct?: number;
+  errorSignature?: string;
+  affectedPaths: string[];
+  tags: string[];
+  eventCount: number;
+  firstEventId: string;
+  lastEventId: string;
+  firstSeq: number;
+  lastSeq: number;
+  recentEntries: TaskStreamEventEntry[];
+}
+
+export interface SubprocessEnrichmentPack {
+  schemaVersion: 1;
+  contract: 'numberone-subprocess-enrichment/v1';
+  generatedAt: string;
+  enrichmentDigest: string;
+  workspace: {
+    workspaceId: string;
+    workspaceName: string;
+    workspaceRoot: string;
+    streamHeadSeq: number;
+    streamHeadHash: string;
+    currentBranch: string | null;
+    lastCommitSha: string | null;
+  };
+  topology: {
+    tenant: {
+      slug: string;
+      name: string;
+      ownerId: string;
+    } | null;
+    primaryCategory: string | null;
+    categories: string[];
+  };
+  bridge: {
+    manifestPath: string;
+    socketPath: string | null;
+    httpUrl: string | null;
+    remoteUrl: string | null;
+    liveFeedPaths: {
+      lessonsJson: string;
+      updatesJson: string;
+      agentsJson: string;
+      tasksJson: string;
+      feedMarkdown: string;
+    };
+  };
+  lineage: {
+    agentId: string;
+    agentName: string;
+    agentRole: string;
+    agentKind: AgentKind;
+    parentAgentId?: string;
+    rootAgentId: string;
+    taskStreamId: string;
+    taskTitle: string;
+    taskKind: TaskStreamKind;
+    parentTaskStreamId?: string;
+    rootTaskStreamId: string;
+    sessionId: string;
+    harness: string;
+    depth: number;
+  };
+  authoritativeBrief: string;
+  promptPreamble: string;
+  activeDirectives: DirectiveRecord[];
+  relevantLessons: LessonRecord[];
+  failedAttempts: WorkspaceProjection['failedAttempts'];
+  activeDecisions: DecisionRecord[];
+  unresolvedCrashes: CrashRecord[];
+  activeAgents: AgentRecord[];
+  activeTaskStreams: TaskStreamRecord[];
+}
+
 export interface BridgeConfig {
   enabled: boolean;
   socketPath?: string;
   remoteUrl?: string;
   autoProvision?: boolean;
+  /** When true (or N1_AUTO_BRIDGE_PUSH=1), automatically push subprocess/agent/task events to remote Bridge. */
+  autoPushRemote?: boolean;
   http?: {
     enabled: boolean;
     host: string;
@@ -495,6 +685,8 @@ export interface WorkspaceProjection {
     thought: string;
     tags: string[];
   }>;
+  agents: Record<string, AgentRecord>;
+  taskStreams: Record<string, TaskStreamRecord>;
   officers: Record<OfficerRole, OfficerStateProjection>;
   partySessions: Record<string, PartySessionSummary>;
   releases: Record<string, ReleaseRecord>;
@@ -525,6 +717,12 @@ export interface NumberOneConfig {
     maxInlineDiffBytes: number;
   };
   bridge?: BridgeConfig;
+  subprocess?: {
+    enrichByDefault?: boolean;
+    streamOutput?: boolean;
+    propagateInterception?: boolean;
+    maxDepth?: number;
+  };
   persistence: {
     directory?: {
       enabled: boolean;

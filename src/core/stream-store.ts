@@ -336,6 +336,7 @@ export class StreamStore {
           socketPath: incomingBridge?.socketPath ?? existingBridge?.socketPath,
           remoteUrl: incomingBridge?.remoteUrl ?? existingBridge?.remoteUrl,
           autoProvision: incomingBridge?.autoProvision ?? existingBridge?.autoProvision ?? true,
+          autoPushRemote: incomingBridge?.autoPushRemote ?? existingBridge?.autoPushRemote,
           http: incomingBridge?.http ?? existingBridge?.http,
           pollIntervalMs: incomingBridge?.pollIntervalMs ?? existingBridge?.pollIntervalMs ?? 250,
           syncLiveFeed: incomingBridge?.syncLiveFeed ?? existingBridge?.syncLiveFeed ?? true,
@@ -372,6 +373,14 @@ export class StreamStore {
               existingBridge?.releaseWatch?.allowPrivateHosts
           }
         },
+        ...(config?.subprocess || existing?.subprocess
+          ? {
+              subprocess: {
+                ...(existing?.subprocess ?? {}),
+                ...(config?.subprocess ?? {})
+              }
+            }
+          : {}),
         persistence: {
           directory: config?.persistence?.directory ?? existing?.persistence?.directory,
           github: config?.persistence?.github ?? existing?.persistence?.github,

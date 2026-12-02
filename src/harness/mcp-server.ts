@@ -319,7 +319,10 @@ const MCP_TOOLS = [
         sinceSeq: { type: 'number' },
         topics: {
           type: 'array',
-          items: { type: 'string', enum: ['lessons', 'updates', 'directives', 'stream'] }
+          items: {
+            type: 'string',
+            enum: ['lessons', 'updates', 'directives', 'agents', 'tasks', 'stream']
+          }
         },
         tags: { type: 'array', items: { type: 'string' } },
         pathPrefixes: { type: 'array', items: { type: 'string' } },
@@ -344,6 +347,89 @@ const MCP_TOOLS = [
     description:
       'Returns the workspace Tenant, Categories (NumberOne Bridge Groups), Stream registration metadata, and verified Bridge Auto-Provisioning Manifest (.numberone/bridge/manifest.json).',
     inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'get_enrichment_context',
+    description:
+      'Compiles a complete Number One enrichment bundle (authoritative brief, promptPreamble, active directives, relevant lessons, dead ends, active sibling agents & task streams, topology, and Bridge endpoints) to enrich any starting chat, subagent, or spawned subprocess.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        intent: { type: 'string' },
+        focusPaths: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } },
+        agentId: { type: 'string' },
+        agentName: { type: 'string' },
+        agentRole: { type: 'string' },
+        parentAgentId: { type: 'string' },
+        taskTitle: { type: 'string' },
+        parentTaskStreamId: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'register_agent',
+    description:
+      'Registers a starting agent, subagent, or chat session with parent-child lineage and opens its correlated task stream in Number One, returning the full Number One enrichment bundle and propagating to Bridge in real time.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string' },
+        agentName: { type: 'string' },
+        agentRole: { type: 'string' },
+        agentKind: { type: 'string', enum: ['harness', 'subagent', 'chat', 'subprocess', 'worker'] },
+        parentAgentId: { type: 'string' },
+        taskStreamId: { type: 'string' },
+        taskTitle: { type: 'string' },
+        parentTaskStreamId: { type: 'string' },
+        sessionId: { type: 'string' },
+        intent: { type: 'string' },
+        focusPaths: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } }
+      }
+    }
+  },
+  {
+    name: 'emit_task_stream_event',
+    description:
+      'Appends a progress, status, output, chat, or completion event to an active agent task stream and propagates it seamlessly via Number One Bridge.',
+    inputSchema: {
+      type: 'object',
+      required: ['taskStreamId', 'summary'],
+      properties: {
+        taskStreamId: { type: 'string' },
+        agentId: { type: 'string' },
+        agentName: { type: 'string' },
+        phase: {
+          type: 'string',
+          enum: ['progress', 'output', 'chat', 'complete', 'fail', 'crash']
+        },
+        status: {
+          type: 'string',
+          enum: ['queued', 'running', 'blocked', 'completed', 'failed', 'crashed', 'cancelled']
+        },
+        summary: { type: 'string' },
+        excerpt: { type: 'string' },
+        progressPct: { type: 'number' },
+        affectedPaths: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } }
+      }
+    }
+  },
+  {
+    name: 'list_agents_and_tasks',
+    description:
+      'Lists tracked agents (with parent-child lineage) and task streams (with enrichment provenance and progress) in this workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string' },
+        agentId: { type: 'string' },
+        parentAgentId: { type: 'string' },
+        parentTaskStreamId: { type: 'string' },
+        limit: { type: 'number' }
+      }
+    }
   }
 ];
 
@@ -379,6 +465,24 @@ const MCP_RESOURCES = [
     mimeType: 'application/json'
   },
   {
+    uri: 'numberone://agents',
+    name: 'Active & Recent Agents',
+    description: 'Tracked harness agents, subagents, chats, and subprocesses with parent-child lineage (supports real-time resources/subscribe)',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'numberone://task-streams',
+    name: 'Active & Recent Task Streams',
+    description: 'Correlated subprocess and subagent task streams with enrichment provenance and live progress (supports real-time resources/subscribe)',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'numberone://enrichment',
+    name: 'Number One Subprocess & Chat Enrichment Bundle',
+    description: 'Ready-to-inject Number One enrichment pack (brief, directives, lessons, active agents & task streams) for starting chats or subprocesses',
+    mimeType: 'application/json'
+  },
+  {
     uri: 'numberone://bridge-status',
     name: 'Number One Real-Time Bridge Status',
     description: 'Connected harnesses, live propagation counters, socket/SSE endpoints, and release watch state',
@@ -404,6 +508,9 @@ const SUBSCRIBABLE_RESOURCE_URIS = new Set<string>([
   'numberone://state',
   'numberone://lessons',
   'numberone://updates',
+  'numberone://agents',
+  'numberone://task-streams',
+  'numberone://enrichment',
   'numberone://bridge-status',
   'numberone://bridge-manifest'
 ]);
@@ -480,6 +587,18 @@ export class NumberOneMcpServer {
       if (this.subscribedUris.has('numberone://brief') || this.subscribedUris.has('numberone://state')) {
         topics.push('directives');
       }
+      if (
+        this.subscribedUris.has('numberone://agents') ||
+        this.subscribedUris.has('numberone://enrichment')
+      ) {
+        topics.push('agents');
+      }
+      if (
+        this.subscribedUris.has('numberone://task-streams') ||
+        this.subscribedUris.has('numberone://enrichment')
+      ) {
+        topics.push('tasks');
+      }
       writeHarnessPresence(this.agent.store, {
         clientId: this.clientId,
         harness: this.clientHarness,
@@ -507,30 +626,53 @@ export class NumberOneMcpServer {
       state
     });
 
-    if (envelope.topic === 'stream' && event.type !== 'workspace.attached') return;
+    if (
+      envelope.topic === 'stream' &&
+      event.type !== 'workspace.attached' &&
+      !envelope.agent &&
+      !envelope.taskStream
+    ) {
+      return;
+    }
 
     this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, envelope.seq);
     this.refreshPresence();
 
-    const affectedUris: string[] = [];
+    const affectedUris = new Set<string>();
     if (event.type === 'workspace.attached') {
-      affectedUris.push(
-        'numberone://bridge-manifest',
-        'numberone://bridge-status',
-        'numberone://brief',
-        'numberone://state'
-      );
+      affectedUris.add('numberone://bridge-manifest');
+      affectedUris.add('numberone://bridge-status');
+      affectedUris.add('numberone://brief');
+      affectedUris.add('numberone://enrichment');
+      affectedUris.add('numberone://state');
     } else if (envelope.topic === 'lessons') {
-      affectedUris.push('numberone://lessons', 'numberone://brief', 'numberone://state');
+      affectedUris.add('numberone://lessons');
+      affectedUris.add('numberone://brief');
+      affectedUris.add('numberone://enrichment');
+      affectedUris.add('numberone://state');
     } else if (envelope.topic === 'updates') {
-      affectedUris.push(
-        'numberone://updates',
-        'numberone://brief',
-        'numberone://bridge-status',
-        'numberone://state'
-      );
+      affectedUris.add('numberone://updates');
+      affectedUris.add('numberone://brief');
+      affectedUris.add('numberone://bridge-status');
+      affectedUris.add('numberone://state');
     } else if (envelope.topic === 'directives') {
-      affectedUris.push('numberone://brief', 'numberone://state');
+      affectedUris.add('numberone://brief');
+      affectedUris.add('numberone://enrichment');
+      affectedUris.add('numberone://state');
+    }
+    if (envelope.topic === 'agents' || envelope.agent) {
+      affectedUris.add('numberone://agents');
+      affectedUris.add('numberone://enrichment');
+      affectedUris.add('numberone://brief');
+      affectedUris.add('numberone://bridge-status');
+      affectedUris.add('numberone://state');
+    }
+    if (envelope.topic === 'tasks' || envelope.taskStream) {
+      affectedUris.add('numberone://task-streams');
+      affectedUris.add('numberone://enrichment');
+      affectedUris.add('numberone://brief');
+      affectedUris.add('numberone://bridge-status');
+      affectedUris.add('numberone://state');
     }
 
     for (const uri of affectedUris) {
@@ -545,7 +687,10 @@ export class NumberOneMcpServer {
 
     if (
       this.logNotificationsEnabled &&
-      (envelope.topic === 'lessons' || envelope.topic === 'updates') &&
+      (envelope.topic === 'lessons' ||
+        envelope.topic === 'updates' ||
+        envelope.topic === 'agents' ||
+        envelope.topic === 'tasks') &&
       MCP_LOG_LEVEL_RANK.notice! >= this.logLevelRank
     ) {
       this.notificationSink({
@@ -743,6 +888,31 @@ export class NumberOneMcpServer {
             latestRelease,
             releases: Object.values(state.releases ?? {})
           },
+          null,
+          2
+        )
+      };
+    }
+    if (uri === 'numberone://agents') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(this.agent.listAgents(), null, 2)
+      };
+    }
+    if (uri === 'numberone://task-streams') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(this.agent.listTaskStreams(), null, 2)
+      };
+    }
+    if (uri === 'numberone://enrichment') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(
+          this.agent.getEnrichmentContext({ harness: this.clientHarness, agentKind: 'chat' }),
           null,
           2
         )
@@ -996,6 +1166,172 @@ export class NumberOneMcpServer {
 
       case 'get_bridge_manifest':
         return this.agent.getBridgeManifest({ writeIfMissing: false });
+
+      case 'get_enrichment_context':
+        return this.agent.getEnrichmentContext({
+          intent: typeof args.intent === 'string' ? args.intent : undefined,
+          focusPaths: Array.isArray(args.focusPaths)
+            ? args.focusPaths.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+          agentName: typeof args.agentName === 'string' ? args.agentName : undefined,
+          agentRole: typeof args.agentRole === 'string' ? args.agentRole : undefined,
+          parentAgentId: typeof args.parentAgentId === 'string' ? args.parentAgentId : undefined,
+          taskTitle: typeof args.taskTitle === 'string' ? args.taskTitle : undefined,
+          parentTaskStreamId:
+            typeof args.parentTaskStreamId === 'string' ? args.parentTaskStreamId : undefined,
+          harness: this.clientHarness,
+          agentKind: 'chat'
+        });
+
+      case 'register_agent': {
+        const rawKind = args.agentKind;
+        const agentKind =
+          rawKind === 'harness' ||
+          rawKind === 'subagent' ||
+          rawKind === 'chat' ||
+          rawKind === 'subprocess' ||
+          rawKind === 'worker'
+            ? rawKind
+            : 'subagent';
+        // Security (L4 trust boundary): MCP registrations always emit non-privileged `chat.turn`
+        // attributed to `ai-agent` and never spawn shell processes or overwrite host env.
+        const reg = this.agent.registerAgent({
+          agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+          agentName: typeof args.agentName === 'string' ? args.agentName : undefined,
+          agentRole: typeof args.agentRole === 'string' ? args.agentRole : undefined,
+          agentKind,
+          parentAgentId: typeof args.parentAgentId === 'string' ? args.parentAgentId : undefined,
+          taskStreamId: typeof args.taskStreamId === 'string' ? args.taskStreamId : undefined,
+          taskTitle: typeof args.taskTitle === 'string' ? args.taskTitle : undefined,
+          parentTaskStreamId:
+            typeof args.parentTaskStreamId === 'string' ? args.parentTaskStreamId : undefined,
+          sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
+          intent: typeof args.intent === 'string' ? args.intent : undefined,
+          focusPaths: Array.isArray(args.focusPaths)
+            ? args.focusPaths.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          harness: this.clientHarness,
+          actor: { kind: 'ai-agent', id: this.clientHarness, name: this.clientHarness },
+          eventType: 'chat.turn',
+          materializeContext: true,
+          registerPresence: false,
+          syncLiveFeed: true
+        });
+        return {
+          agent: reg.agent,
+          taskStream: reg.taskStream,
+          enrichment: reg.enrichment,
+          contextFilePath: reg.materialized?.jsonPath,
+          briefFilePath: reg.materialized?.markdownPath,
+          eventId: reg.event.id,
+          seq: reg.event.seq
+        };
+      }
+
+      case 'emit_task_stream_event': {
+        const taskStreamId = String(args.taskStreamId ?? '').trim();
+        if (!taskStreamId) {
+          throw new Error('emit_task_stream_event requires a non-empty taskStreamId.');
+        }
+        const rawPhase = args.phase;
+        const phase =
+          rawPhase === 'progress' ||
+          rawPhase === 'output' ||
+          rawPhase === 'chat' ||
+          rawPhase === 'complete' ||
+          rawPhase === 'fail' ||
+          rawPhase === 'crash'
+            ? rawPhase
+            : 'progress';
+        const rawStatus = args.status;
+        const status =
+          rawStatus === 'queued' ||
+          rawStatus === 'running' ||
+          rawStatus === 'blocked' ||
+          rawStatus === 'completed' ||
+          rawStatus === 'failed' ||
+          rawStatus === 'crashed' ||
+          rawStatus === 'cancelled'
+            ? rawStatus
+            : undefined;
+        return await this.agent.emitTaskStreamEvent({
+          taskStreamId,
+          agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+          agentName: typeof args.agentName === 'string' ? args.agentName : undefined,
+          phase,
+          status,
+          summary: String(args.summary ?? `Task ${taskStreamId} update`),
+          excerpt: typeof args.excerpt === 'string' ? args.excerpt : undefined,
+          progressPct:
+            typeof args.progressPct === 'number' && Number.isFinite(args.progressPct)
+              ? args.progressPct
+              : undefined,
+          affectedPaths: Array.isArray(args.affectedPaths)
+            ? args.affectedPaths.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          harness: this.clientHarness,
+          actor: { kind: 'ai-agent', id: this.clientHarness, name: this.clientHarness }
+        });
+      }
+
+      case 'list_agents_and_tasks': {
+        const rawStatus = typeof args.status === 'string' ? args.status.trim() : undefined;
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
+            ? Math.min(200, Math.floor(args.limit))
+            : 50;
+        const agentStatus =
+          rawStatus === 'active' ||
+          rawStatus === 'starting' ||
+          rawStatus === 'running' ||
+          rawStatus === 'idle' ||
+          rawStatus === 'completed' ||
+          rawStatus === 'failed' ||
+          rawStatus === 'crashed' ||
+          rawStatus === 'stopped'
+            ? rawStatus
+            : undefined;
+        const taskStatus =
+          rawStatus === 'active' ||
+          rawStatus === 'queued' ||
+          rawStatus === 'running' ||
+          rawStatus === 'blocked' ||
+          rawStatus === 'completed' ||
+          rawStatus === 'failed' ||
+          rawStatus === 'crashed' ||
+          rawStatus === 'cancelled'
+            ? rawStatus
+            : undefined;
+        const agents = this.agent.listAgents({
+          status: agentStatus,
+          parentAgentId: typeof args.parentAgentId === 'string' ? args.parentAgentId : undefined,
+          limit
+        });
+        const taskStreams = this.agent.listTaskStreams({
+          status: taskStatus,
+          agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+          parentTaskStreamId:
+            typeof args.parentTaskStreamId === 'string' ? args.parentTaskStreamId : undefined,
+          limit
+        });
+        return {
+          streamHeadSeq: this.agent.store.getHead().lastSeq,
+          agentsCount: agents.length,
+          taskStreamsCount: taskStreams.length,
+          agents,
+          taskStreams
+        };
+      }
 
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

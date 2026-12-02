@@ -432,11 +432,12 @@ function runTarballSmokeCheck(rootDir) {
       [
         '--input-type=module',
         '-e',
-        "const m = await import(process.argv[1]); for (const k of ['NumberOneAgent', 'StreamBridge', 'BridgeClient', 'ReleaseUpdateMonitor', 'checkForNumberOneUpdates', 'announceNumberOneRelease', 'applyNumberOneUpdate', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } }",
+        "const m = await import(process.argv[1]); for (const k of ['NumberOneAgent', 'StreamBridge', 'BridgeClient', 'ReleaseUpdateMonitor', 'checkForNumberOneUpdates', 'announceNumberOneRelease', 'applyNumberOneUpdate', 'initWhitepaperConfig', 'syncLivingWhitepaper', 'verifyLivingWhitepaper', 'buildSubprocessEnrichment', 'spawnEnrichedSubprocess', 'dispatchHarnessHook', 'installSubprocessInterceptor', 'pushIncrementalToRemoteBridge']) { if (typeof m[k] !== 'function') { console.error('Missing export:', k); process.exit(1); } } await import(process.argv[1] + '/preload');",
         pkg.name
       ],
       {
         cwd: smokeDir,
+        env: { ...process.env, N1_SUBPROCESS_INTERCEPT: '0' },
         stdio: 'pipe'
       }
     );

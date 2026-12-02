@@ -35,8 +35,10 @@ export * from './crew/bridge-officer.js';
 export * from './crew/party-mode.js';
 export * from './crew/evolution-engine.js';
 
-// Harness-Agnostic Orchestrator, Shims, MCP Server
+// Harness-Agnostic Orchestrator, Shims, MCP Server, Subprocess Enrichment & Interception
 export * from './harness/shims.js';
+export * from './harness/subprocess-bridge.js';
+export * from './harness/subprocess-interceptor.js';
 export * from './harness/number-one.js';
 export * from './harness/mcp-server.js';
 

@@ -4,7 +4,9 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { sha256Hex } from '../core/hash.js';
+import { AuthorityEngine } from '../core/authority-engine.js';
+import { hashObject, sha256Hex } from '../core/hash.js';
+import { LessonEngine } from '../core/lesson-engine.js';
 import { ReplayEngine } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import {
@@ -14,10 +16,12 @@ import {
   writeBridgeBootstrapManifest
 } from '../core/tenant.js';
 import {
+  AgentRecord,
   DirectiveRecord,
   LessonRecord,
   ReleaseRecord,
   StreamEvent,
+  TaskStreamRecord,
   WorkspaceProjection
 } from '../core/types.js';
 import { generateUlid } from '../core/ulid.js';
@@ -41,6 +45,7 @@ import {
   ReleaseUpdateMonitor,
   ReleaseUpdateMonitorOptions
 } from './release-monitor.js';
+import { maybeAutoPushToRemoteBridge } from './remote-bridge-sync.js';
 import {
   getInstalledNumberOneVersion,
   getInstalledPackageName,
@@ -49,6 +54,7 @@ import {
 } from './semver.js';
 import { StreamTailWatcher } from './stream-tailer.js';
 import {
+  AgentPropagationAction,
   BRIDGE_TOPICS,
   BridgeClientInfo,
   BridgeEndpointRecord,
@@ -63,7 +69,8 @@ import {
   PropagatedReleaseInfo,
   ReleaseManifestSchema,
   ReleasePropagationAction,
-  BridgeStatus
+  BridgeStatus,
+  TaskStreamPropagationAction
 } from './types.js';
 
 const DEFAULT_SUBSCRIBED_TOPICS: BridgeTopic[] = ['lessons', 'updates'];
@@ -114,11 +121,15 @@ interface InternalSubscriber {
 export function getBridgeLiveFeedPaths(store: StreamStore): {
   lessonsJson: string;
   updatesJson: string;
+  agentsJson: string;
+  tasksJson: string;
   feedMarkdown: string;
 } {
   return {
     lessonsJson: path.join(store.bridgeDir, 'live-lessons.json'),
     updatesJson: path.join(store.bridgeDir, 'live-updates.json'),
+    agentsJson: path.join(store.bridgeDir, 'live-agents.json'),
+    tasksJson: path.join(store.bridgeDir, 'live-tasks.json'),
     feedMarkdown: path.join(store.bridgeDir, 'feed.md')
   };
 }
@@ -152,30 +163,106 @@ export function readLiveBridgeEndpoint(store: StreamStore): BridgeEndpointRecord
   return parsed.data;
 }
 
+function classifyAgentAction(event: StreamEvent): AgentPropagationAction {
+  const rawAgent =
+    event.payload.agent && typeof event.payload.agent === 'object' && !Array.isArray(event.payload.agent)
+      ? (event.payload.agent as Record<string, unknown>)
+      : null;
+  const st = typeof rawAgent?.status === 'string' ? rawAgent.status : '';
+  if (event.type === 'exec.crashed' || st === 'crashed') return 'crashed';
+  if (event.type === 'exec.failed' || st === 'failed') return 'failed';
+  if (event.type === 'exec.completed' || st === 'completed' || st === 'stopped') return 'completed';
+  if (
+    event.type === 'exec.started' ||
+    event.type === 'harness.switched' ||
+    event.payload.action === 'agent.spawned' ||
+    st === 'starting'
+  ) {
+    return 'spawned';
+  }
+  return 'updated';
+}
+
+function classifyTaskAction(event: StreamEvent): TaskStreamPropagationAction {
+  const rawTask =
+    event.payload.taskStream &&
+    typeof event.payload.taskStream === 'object' &&
+    !Array.isArray(event.payload.taskStream)
+      ? (event.payload.taskStream as Record<string, unknown>)
+      : null;
+  const phase = typeof rawTask?.phase === 'string' ? rawTask.phase : '';
+  const st = typeof rawTask?.status === 'string' ? rawTask.status : '';
+  if (event.type === 'exec.crashed' || phase === 'crash' || st === 'crashed') return 'crashed';
+  if (event.type === 'exec.failed' || phase === 'fail' || st === 'failed') return 'failed';
+  if (event.type === 'exec.completed' || phase === 'complete' || st === 'completed' || st === 'cancelled') {
+    return 'completed';
+  }
+  if (event.type === 'exec.started' || event.type === 'harness.switched' || phase === 'spawn') {
+    return 'started';
+  }
+  if (phase === 'output') return 'output';
+  return 'progress';
+}
+
+function hasAgentPayload(event: StreamEvent): boolean {
+  const raw = event.payload.agent;
+  return Boolean(
+    raw &&
+      typeof raw === 'object' &&
+      !Array.isArray(raw) &&
+      typeof (raw as { id?: unknown }).id === 'string' &&
+      (raw as { id: string }).id.length > 0
+  );
+}
+
+function hasTaskStreamPayload(event: StreamEvent): boolean {
+  const raw = event.payload.taskStream;
+  return Boolean(
+    raw &&
+      typeof raw === 'object' &&
+      !Array.isArray(raw) &&
+      typeof (raw as { id?: unknown }).id === 'string' &&
+      (raw as { id: string }).id.length > 0
+  );
+}
+
 function classifyEventTopic(event: StreamEvent): {
   topic: BridgeTopic;
   lessonAction?: LessonPropagationAction;
   releaseAction?: ReleasePropagationAction;
   directiveAction?: DirectivePropagationAction;
+  agentAction?: AgentPropagationAction;
+  taskAction?: TaskStreamPropagationAction;
 } {
+  const hasAgent = hasAgentPayload(event);
+  const hasTask = hasTaskStreamPayload(event);
+  const agentAction = hasAgent ? classifyAgentAction(event) : undefined;
+  const taskAction = hasTask ? classifyTaskAction(event) : undefined;
+
   switch (event.type) {
     case 'lesson.captured':
-      return { topic: 'lessons', lessonAction: 'captured' };
+      return { topic: 'lessons', lessonAction: 'captured', agentAction, taskAction };
     case 'lesson.verified':
-      return { topic: 'lessons', lessonAction: 'verified' };
+      return { topic: 'lessons', lessonAction: 'verified', agentAction, taskAction };
     case 'lesson.applied':
-      return { topic: 'lessons', lessonAction: 'applied' };
+      return { topic: 'lessons', lessonAction: 'applied', agentAction, taskAction };
     case 'lesson.superseded':
-      return { topic: 'lessons', lessonAction: 'superseded' };
+      return { topic: 'lessons', lessonAction: 'superseded', agentAction, taskAction };
     case 'release.published':
-      return { topic: 'updates', releaseAction: 'available' };
+      return { topic: 'updates', releaseAction: 'available', agentAction, taskAction };
     case 'release.applied':
-      return { topic: 'updates', releaseAction: 'applied' };
+      return { topic: 'updates', releaseAction: 'applied', agentAction, taskAction };
     case 'directive.issued':
-      return { topic: 'directives', directiveAction: 'issued' };
+      return { topic: 'directives', directiveAction: 'issued', agentAction, taskAction };
     case 'directive.superseded':
-      return { topic: 'directives', directiveAction: 'superseded' };
+      return { topic: 'directives', directiveAction: 'superseded', agentAction, taskAction };
     default:
+      if (hasTask) {
+        return { topic: 'tasks', agentAction, taskAction };
+      }
+      if (hasAgent) {
+        return { topic: 'agents', agentAction };
+      }
       return { topic: 'stream' };
   }
 }
@@ -300,6 +387,141 @@ function extractDirectiveFromEventOrState(
   return undefined;
 }
 
+function extractAgentFromEventOrState(
+  event: StreamEvent,
+  state: WorkspaceProjection | null
+): AgentRecord | undefined {
+  const rawAgent =
+    event.payload.agent && typeof event.payload.agent === 'object' && !Array.isArray(event.payload.agent)
+      ? (event.payload.agent as Record<string, unknown>)
+      : null;
+  if (!rawAgent) return undefined;
+  const agentId = typeof rawAgent.id === 'string' && rawAgent.id ? rawAgent.id : '';
+  if (!agentId) return undefined;
+  if (state?.agents && Object.prototype.hasOwnProperty.call(state.agents, agentId)) {
+    return state.agents[agentId];
+  }
+  const st = typeof rawAgent.status === 'string' ? rawAgent.status : 'running';
+  const status: AgentRecord['status'] =
+    st === 'starting' ||
+    st === 'running' ||
+    st === 'idle' ||
+    st === 'completed' ||
+    st === 'failed' ||
+    st === 'crashed' ||
+    st === 'stopped'
+      ? st
+      : 'running';
+  const k = typeof rawAgent.kind === 'string' ? rawAgent.kind : 'subprocess';
+  const kind: AgentRecord['kind'] =
+    k === 'harness' || k === 'subagent' || k === 'chat' || k === 'subprocess' || k === 'worker' || k === 'officer'
+      ? k
+      : 'subprocess';
+  return {
+    id: agentId,
+    name: typeof rawAgent.name === 'string' && rawAgent.name ? rawAgent.name : agentId,
+    role: typeof rawAgent.role === 'string' && rawAgent.role ? rawAgent.role : 'subprocess',
+    kind,
+    harness: typeof rawAgent.harness === 'string' && rawAgent.harness ? rawAgent.harness : event.harness,
+    status,
+    ...(typeof rawAgent.parentAgentId === 'string' && rawAgent.parentAgentId
+      ? { parentAgentId: rawAgent.parentAgentId }
+      : {}),
+    rootAgentId:
+      typeof rawAgent.rootAgentId === 'string' && rawAgent.rootAgentId ? rawAgent.rootAgentId : agentId,
+    sessionId: event.sessionId,
+    ...(typeof rawAgent.taskStreamId === 'string' && rawAgent.taskStreamId
+      ? { taskStreamId: rawAgent.taskStreamId }
+      : {}),
+    startedAt: event.timestamp,
+    updatedAt: event.timestamp,
+    eventCount: 1,
+    lastEventId: event.id,
+    lastSeq: event.seq,
+    tags: event.tags
+  };
+}
+
+function extractTaskStreamFromEventOrState(
+  event: StreamEvent,
+  state: WorkspaceProjection | null
+): TaskStreamRecord | undefined {
+  const rawTask =
+    event.payload.taskStream &&
+    typeof event.payload.taskStream === 'object' &&
+    !Array.isArray(event.payload.taskStream)
+      ? (event.payload.taskStream as Record<string, unknown>)
+      : null;
+  if (!rawTask) return undefined;
+  const taskId = typeof rawTask.id === 'string' && rawTask.id ? rawTask.id : event.correlationId ?? '';
+  if (!taskId) return undefined;
+  if (state?.taskStreams && Object.prototype.hasOwnProperty.call(state.taskStreams, taskId)) {
+    return state.taskStreams[taskId];
+  }
+  const st = typeof rawTask.status === 'string' ? rawTask.status : 'running';
+  const status: TaskStreamRecord['status'] =
+    st === 'queued' ||
+    st === 'running' ||
+    st === 'blocked' ||
+    st === 'completed' ||
+    st === 'failed' ||
+    st === 'crashed' ||
+    st === 'cancelled'
+      ? st
+      : 'running';
+  const k = typeof rawTask.kind === 'string' ? rawTask.kind : 'subprocess';
+  const kind: TaskStreamRecord['kind'] =
+    k === 'subprocess' || k === 'subagent' || k === 'chat' || k === 'command' || k === 'workflow'
+      ? k
+      : 'subprocess';
+  const rawAgent =
+    event.payload.agent && typeof event.payload.agent === 'object' && !Array.isArray(event.payload.agent)
+      ? (event.payload.agent as Record<string, unknown>)
+      : null;
+  const agentId =
+    typeof rawTask.agentId === 'string' && rawTask.agentId
+      ? rawTask.agentId
+      : typeof rawAgent?.id === 'string' && rawAgent.id
+        ? rawAgent.id
+        : event.actor.id;
+  const agentName =
+    typeof rawTask.agentName === 'string' && rawTask.agentName
+      ? rawTask.agentName
+      : typeof rawAgent?.name === 'string' && rawAgent.name
+        ? rawAgent.name
+        : agentId;
+  return {
+    id: taskId,
+    title: typeof rawTask.title === 'string' && rawTask.title ? rawTask.title : event.summary,
+    kind,
+    status,
+    agentId,
+    agentName,
+    ...(typeof rawTask.parentTaskStreamId === 'string' && rawTask.parentTaskStreamId
+      ? { parentTaskStreamId: rawTask.parentTaskStreamId }
+      : {}),
+    ...(typeof rawTask.parentAgentId === 'string' && rawTask.parentAgentId
+      ? { parentAgentId: rawTask.parentAgentId }
+      : {}),
+    rootTaskStreamId:
+      typeof rawTask.rootTaskStreamId === 'string' && rawTask.rootTaskStreamId
+        ? rawTask.rootTaskStreamId
+        : taskId,
+    harness: typeof rawTask.harness === 'string' && rawTask.harness ? rawTask.harness : event.harness,
+    sessionId: event.sessionId,
+    startedAt: event.timestamp,
+    updatedAt: event.timestamp,
+    affectedPaths: event.affectedPaths,
+    tags: event.tags,
+    eventCount: 1,
+    firstEventId: event.id,
+    lastEventId: event.id,
+    firstSeq: event.seq,
+    lastSeq: event.seq,
+    recentEntries: []
+  };
+}
+
 /**
  * Builds a canonical real-time `BridgeEnvelope` from any `StreamEvent` + hydrated projection.
  */
@@ -353,6 +575,15 @@ export function buildBridgeEnvelope(
     envelope.directive = extractDirectiveFromEventOrState(event, context.state);
   }
 
+  if (classified.agentAction) {
+    envelope.agentAction = classified.agentAction;
+    envelope.agent = extractAgentFromEventOrState(event, context.state);
+  }
+  if (classified.taskAction) {
+    envelope.taskAction = classified.taskAction;
+    envelope.taskStream = extractTaskStreamFromEventOrState(event, context.state);
+  }
+
   return envelope;
 }
 
@@ -366,8 +597,14 @@ export function matchesBridgeFilter(
     excludeSelfHarness?: boolean;
   }
 ): boolean {
-  // 'stream' topic acts as a wildcard receiving all topics
-  if (!filter.topics.has('stream') && !filter.topics.has(envelope.topic)) {
+  // 'stream' topic acts as a wildcard receiving all topics;
+  // 'agents' matches any envelope carrying agent metadata; 'tasks' matches any carrying taskStream metadata
+  const topicMatched =
+    filter.topics.has('stream') ||
+    filter.topics.has(envelope.topic) ||
+    (filter.topics.has('agents') && Boolean(envelope.agent)) ||
+    (filter.topics.has('tasks') && Boolean(envelope.taskStream));
+  if (!topicMatched) {
     return false;
   }
   if (filter.excludeSelfHarness && filter.harness && envelope.originHarness === filter.harness) {
@@ -423,15 +660,28 @@ export function queryBridgeEnvelopes(
 
   const queryTypes: StreamEvent['type'][] | undefined = topics.has('stream')
     ? undefined
-    : [
-        ...(topics.has('lessons')
-          ? (['lesson.captured', 'lesson.verified', 'lesson.applied', 'lesson.superseded'] as const)
-          : []),
-        ...(topics.has('updates') ? (['release.published', 'release.applied'] as const) : []),
-        ...(topics.has('directives')
-          ? (['directive.issued', 'directive.superseded'] as const)
-          : [])
-      ];
+    : Array.from(
+        new Set<StreamEvent['type']>([
+          ...(topics.has('lessons')
+            ? (['lesson.captured', 'lesson.verified', 'lesson.applied', 'lesson.superseded'] as const)
+            : []),
+          ...(topics.has('updates') ? (['release.published', 'release.applied'] as const) : []),
+          ...(topics.has('directives')
+            ? (['directive.issued', 'directive.superseded'] as const)
+            : []),
+          ...(topics.has('agents') || topics.has('tasks')
+            ? ([
+                'exec.started',
+                'exec.completed',
+                'exec.failed',
+                'exec.crashed',
+                'harness.switched',
+                'chat.turn',
+                'chat.thinking'
+              ] as const)
+            : [])
+        ])
+      );
 
   const events = store.query({
     sinceSeq: options.sinceSeq !== undefined ? Math.max(1, options.sinceSeq + 1) : 1,
@@ -478,13 +728,20 @@ export function queryBridgeEnvelopes(
 }
 
 /**
- * Writes `.numberone/bridge/live-lessons.json`, `live-updates.json`, and `feed.md` atomically
- * so file-based and non-MCP harnesses also stay synchronized in real time.
+ * Writes `.numberone/bridge/live-lessons.json`, `live-updates.json`, `live-agents.json`,
+ * `live-tasks.json`, and `feed.md` atomically so file-based and non-MCP harnesses also stay
+ * synchronized in real time.
  */
 export function syncBridgeLiveFeedFiles(
   store: StreamStore,
   state: WorkspaceProjection
-): { lessonsJson: string; updatesJson: string; feedMarkdown: string } {
+): {
+  lessonsJson: string;
+  updatesJson: string;
+  agentsJson: string;
+  tasksJson: string;
+  feedMarkdown: string;
+} {
   ensureDir(store.bridgeDir, 0o700);
   const paths = getBridgeLiveFeedPaths(store);
   for (const p of Object.values(paths)) {
@@ -503,6 +760,14 @@ export function syncBridgeLiveFeedFiles(
   const activeLessons = Object.values(state.lessons)
     .filter((l) => !l.supersededBy)
     .sort((a, b) => a.seq - b.seq);
+  const allAgents = Object.values(state.agents ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
+  const activeAgents = allAgents.filter(
+    (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+  );
+  const allTaskStreams = Object.values(state.taskStreams ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
+  const activeTaskStreams = allTaskStreams.filter(
+    (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+  );
   const latestRelease: PropagatedReleaseInfo | null = state.latestRelease
     ? {
         ...state.latestRelease,
@@ -542,6 +807,34 @@ export function syncBridgeLiveFeedFiles(
     0o600
   );
 
+  atomicWriteJsonSync(
+    paths.agentsJson,
+    {
+      schemaVersion: 1,
+      updatedAt: now,
+      ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
+      streamHeadSeq: state.lastSeq,
+      activeCount: activeAgents.length,
+      totalCount: allAgents.length,
+      agents: allAgents
+    },
+    0o600
+  );
+
+  atomicWriteJsonSync(
+    paths.tasksJson,
+    {
+      schemaVersion: 1,
+      updatedAt: now,
+      ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
+      streamHeadSeq: state.lastSeq,
+      activeCount: activeTaskStreams.length,
+      totalCount: allTaskStreams.length,
+      taskStreams: allTaskStreams
+    },
+    0o600
+  );
+
   const mdLines: string[] = [
     '# Number One — Real-Time Bridge Feed',
     '',
@@ -554,6 +847,8 @@ export function syncBridgeLiveFeedFiles(
       : []),
     `- Stream Sequence: \`#${state.lastSeq}\``,
     `- Installed Number One Version: \`v${currentVersion}\``,
+    `- Tracked Agents: ${activeAgents.length} active / ${allAgents.length} total`,
+    `- Tracked Task Streams: ${activeTaskStreams.length} active / ${allTaskStreams.length} total`,
     ''
   ];
 
@@ -571,6 +866,26 @@ export function syncBridgeLiveFeedFiles(
     }
     if (latestRelease.releaseNotes) {
       mdLines.push(`- **Highlights**: ${latestRelease.releaseNotes.split(/\r?\n/)[0]!.slice(0, 200)}`);
+    }
+    mdLines.push('');
+  }
+
+  if (allAgents.length > 0 || allTaskStreams.length > 0) {
+    mdLines.push(`## Agents & Task Streams (${activeAgents.length} active agent(s), ${activeTaskStreams.length} active task(s))`);
+    for (const a of allAgents.slice(-15).reverse()) {
+      const parentNote = a.parentAgentId ? ` | parent: \`${a.parentAgentId}\`` : '';
+      const taskNote = a.taskStreamId ? ` | task: \`${a.taskStreamId}\`` : '';
+      mdLines.push(
+        `- **Agent \`${a.id}\`** (${a.name}, \`${a.kind}\`/\`${a.role}\`, harness: \`${a.harness}\`, status: **${a.status}**${parentNote}${taskNote})`
+      );
+    }
+    for (const t of allTaskStreams.slice(-15).reverse()) {
+      const pct = t.progressPct !== undefined ? `, ${t.progressPct}%` : '';
+      const enriched = t.enrichment?.applied ? ', enriched' : '';
+      const parentNote = t.parentTaskStreamId ? ` | parent: \`${t.parentTaskStreamId}\`` : '';
+      mdLines.push(
+        `- **Task \`${t.id}\`** [${t.kind} | **${t.status}**${pct}${enriched}]: ${t.title} *(agent: \`${t.agentId}\`${parentNote})*`
+      );
     }
     mdLines.push('');
   }
@@ -672,6 +987,8 @@ export class StreamBridge {
   private socketServer: net.Server | null = null;
   private httpServer: http.Server | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private remoteAutoPushTimer: NodeJS.Timeout | null = null;
+  private remoteAutoPushInFlight = false;
 
   private running = false;
   private startedAt: string | null = null;
@@ -682,6 +999,8 @@ export class StreamBridge {
   private lessonsPropagated = 0;
   private updatesPropagated = 0;
   private directivesPropagated = 0;
+  private agentsPropagated = 0;
+  private tasksPropagated = 0;
 
   constructor(
     store: StreamStore,
@@ -800,6 +1119,11 @@ export class StreamBridge {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+
+    if (this.remoteAutoPushTimer) {
+      clearTimeout(this.remoteAutoPushTimer);
+      this.remoteAutoPushTimer = null;
     }
 
     if (this.releaseMonitor) {
@@ -999,6 +1323,17 @@ export class StreamBridge {
         }
       : null;
 
+    const activeAgentsCount = state
+      ? Object.values(state.agents ?? {}).filter(
+          (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+        ).length
+      : 0;
+    const activeTaskStreamsCount = state
+      ? Object.values(state.taskStreams ?? {}).filter(
+          (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+        ).length
+      : 0;
+
     return {
       running: this.running,
       bridgeId: this.running ? this.bridgeId : null,
@@ -1017,6 +1352,10 @@ export class StreamBridge {
       lessonsPropagated: this.lessonsPropagated,
       updatesPropagated: this.updatesPropagated,
       directivesPropagated: this.directivesPropagated,
+      agentsPropagated: this.agentsPropagated,
+      tasksPropagated: this.tasksPropagated,
+      activeAgentsCount,
+      activeTaskStreamsCount,
       connectedHarnesses: Array.from(harnessMap.values()).sort((a, b) =>
         a.connectedAt.localeCompare(b.connectedAt)
       ),
@@ -1026,6 +1365,33 @@ export class StreamBridge {
       latestRelease,
       releaseWatch: this.releaseMonitor ? this.releaseMonitor.getStatus() : null
     };
+  }
+
+  private scheduleRemoteAutoPush(): void {
+    if (!this.running || this.remoteAutoPushTimer || this.remoteAutoPushInFlight) return;
+    if (process.env.N1_OFFLINE === '1') return;
+    const cfg = this.store.readConfig();
+    const targetUrl = process.env.N1_BRIDGE_URL?.trim() || cfg?.bridge?.remoteUrl?.trim();
+    const enabled = Boolean(
+      targetUrl && (process.env.N1_AUTO_BRIDGE_PUSH === '1' || cfg?.bridge?.autoPushRemote === true)
+    );
+    if (!enabled) return;
+
+    this.remoteAutoPushTimer = setTimeout(() => {
+      this.remoteAutoPushTimer = null;
+      if (!this.running || this.remoteAutoPushInFlight) return;
+      this.remoteAutoPushInFlight = true;
+      void maybeAutoPushToRemoteBridge(this.store.workspaceRoot, { force: true })
+        .catch(() => {
+          // Best-effort transparent forwarding; never disrupt local StreamBridge
+        })
+        .finally(() => {
+          this.remoteAutoPushInFlight = false;
+        });
+    }, 150);
+    if (!this.persistent) {
+      this.remoteAutoPushTimer.unref();
+    }
   }
 
   private handleStreamEvent(event: StreamEvent): void {
@@ -1055,6 +1421,10 @@ export class StreamBridge {
     if (
       (envelope.topic === 'lessons' ||
         envelope.topic === 'updates' ||
+        envelope.topic === 'agents' ||
+        envelope.topic === 'tasks' ||
+        Boolean(envelope.agent) ||
+        Boolean(envelope.taskStream) ||
         event.type === 'workspace.attached') &&
       this.options.syncLiveFeed !== false &&
       cfg?.bridge?.syncLiveFeed !== false
@@ -1069,6 +1439,8 @@ export class StreamBridge {
     if (envelope.topic === 'lessons') this.lessonsPropagated += 1;
     else if (envelope.topic === 'updates') this.updatesPropagated += 1;
     else if (envelope.topic === 'directives') this.directivesPropagated += 1;
+    if (envelope.topic === 'agents' || envelope.agent) this.agentsPropagated += 1;
+    if (envelope.topic === 'tasks' || envelope.taskStream) this.tasksPropagated += 1;
 
     let deliveredCount = 0;
     for (const sub of Array.from(this.subscribers.values())) {
@@ -1094,6 +1466,8 @@ export class StreamBridge {
     if (deliveredCount > 0 || envelope.topic !== 'stream') {
       this.totalMessagesPropagated += 1;
     }
+
+    this.scheduleRemoteAutoPush();
   }
 
   private writeEndpointFile(): void {
@@ -1558,6 +1932,133 @@ export class StreamBridge {
             releases: Object.values(state.releases ?? {})
           })
         );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/agents') {
+        const state = this.replayEngine.getCurrentState();
+        const statusFilter = parsedUrl.searchParams.get('status')?.trim().toLowerCase();
+        const allAgents = Object.values(state.agents ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
+        const agents =
+          statusFilter === 'active'
+            ? allAgents.filter((a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle')
+            : statusFilter
+              ? allAgents.filter((a) => a.status === statusFilter)
+              : allAgents;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            streamHeadSeq: state.lastSeq,
+            totalCount: allAgents.length,
+            count: agents.length,
+            agents
+          })
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/tasks') {
+        const state = this.replayEngine.getCurrentState();
+        const statusFilter = parsedUrl.searchParams.get('status')?.trim().toLowerCase();
+        const agentIdFilter = parsedUrl.searchParams.get('agentId')?.trim();
+        let tasks = Object.values(state.taskStreams ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
+        if (statusFilter === 'active') {
+          tasks = tasks.filter((t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked');
+        } else if (statusFilter) {
+          tasks = tasks.filter((t) => t.status === statusFilter);
+        }
+        if (agentIdFilter) {
+          tasks = tasks.filter((t) => t.agentId === agentIdFilter);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            streamHeadSeq: state.lastSeq,
+            count: tasks.length,
+            taskStreams: tasks
+          })
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/enrichment') {
+        const cfg = this.store.readConfig();
+        const state = this.replayEngine.getCurrentState();
+        const focusPaths = (parsedUrl.searchParams.get('paths') ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const intent = parsedUrl.searchParams.get('intent')?.trim() || undefined;
+        const lessonEngine = new LessonEngine(this.store);
+        const authority = new AuthorityEngine(this.store, lessonEngine);
+        const authoritativeBrief = authority.compileAuthoritativeBrief(state, focusPaths);
+        const activeDirectives = Object.values(state.directives).filter((d) => d.active);
+        const relevantLessons =
+          intent || focusPaths.length > 0
+            ? lessonEngine
+                .findRelevantLessons(state, { intent, targetPaths: focusPaths })
+                .slice(0, 15)
+                .map((m) => m.lesson)
+            : Object.values(state.lessons)
+                .filter((l) => !l.supersededBy)
+                .slice(-15);
+        const activeAgents = Object.values(state.agents ?? {}).filter(
+          (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+        );
+        const activeTaskStreams = Object.values(state.taskStreams ?? {}).filter(
+          (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+        );
+        const body = {
+          schemaVersion: 1,
+          contract: 'numberone-subprocess-enrichment/v1',
+          generatedAt: new Date().toISOString(),
+          workspace: {
+            workspaceId: cfg?.workspaceId ?? 'unknown',
+            workspaceName: cfg?.workspaceName ?? path.basename(this.store.workspaceRoot),
+            workspaceRoot: this.store.workspaceRoot,
+            streamHeadSeq: state.lastSeq,
+            streamHeadHash: state.lastEventHash,
+            currentBranch: state.currentBranch,
+            lastCommitSha: state.lastCommitSha
+          },
+          topology: {
+            tenant: state.tenant
+              ? { slug: state.tenant.slug, name: state.tenant.name, ownerId: state.tenant.ownerId }
+              : cfg?.tenant
+                ? { slug: cfg.tenant.slug, name: cfg.tenant.name, ownerId: cfg.tenant.ownerId }
+                : null,
+            primaryCategory: state.stream?.primaryCategory ?? cfg?.stream?.primaryCategory ?? null,
+            categories: state.stream?.categories ?? cfg?.stream?.categories ?? []
+          },
+          bridge: {
+            manifestPath: getBridgeManifestPath(this.store),
+            socketPath: this.activeSocketPath,
+            httpUrl: this.activeHttpUrl,
+            remoteUrl: cfg?.bridge?.remoteUrl ?? null,
+            liveFeedPaths: getBridgeLiveFeedPaths(this.store)
+          },
+          authoritativeBrief,
+          activeDirectives,
+          relevantLessons,
+          failedAttempts: state.failedAttempts.slice(-15),
+          activeDecisions: Object.values(state.decisions)
+            .filter((d) => d.status === 'active')
+            .slice(-10),
+          unresolvedCrashes: state.crashes.filter((c) => !c.resolvedByEventId).slice(-10),
+          activeAgents,
+          activeTaskStreams
+        };
+        const enrichmentDigest = hashObject({
+          workspaceId: body.workspace.workspaceId,
+          streamHeadSeq: body.workspace.streamHeadSeq,
+          streamHeadHash: body.workspace.streamHeadHash,
+          directiveIds: activeDirectives.map((d) => d.id),
+          lessonIds: relevantLessons.map((l) => l.id),
+          activeAgentIds: activeAgents.map((a) => a.id),
+          activeTaskIds: activeTaskStreams.map((t) => t.id)
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ...body, enrichmentDigest }));
         return;
       }
 

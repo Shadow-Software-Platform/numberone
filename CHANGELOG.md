@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Zero-Config Tenant, Categories (NumberOne Bridge Groups) & Bridge Auto-Provisioning Manifest (`src/core/tenant.ts`, `src/core/tenant-wizard.ts`)**:
+  - Automatically configures a Bridge-compatible **Tenant**, **Categories** (mapping 1:1 to NumberOne Bridge Groups), and **Stream Registration** during `n1 attach` / `n1 init` and emits an atomically sealed, SHA-256 digest-verified `.numberone/bridge/manifest.json` (`numberone-bridge-bootstrap/v1`) so NumberOne Bridge can seamlessly consume streams with zero manual tenant setup.
+  - Supports deterministic multi-tier topology resolution: explicit CLI flags/API options -> existing workspace `.numberone/config.json` -> environment variables (`N1_TENANT`, `N1_CATEGORIES`, `N1_PRIMARY_CATEGORY`, `N1_OWNER`, `N1_BRIDGE_URL`, `N1_PROFILE_DIR`) -> reusable user-level profile (`~/.numberone/profile.json`) -> credential-free Git `origin` org inference -> zero-config `default` / `general` fallback.
+  - Added `n1 init` alias, `--interactive`/`-i` setup wizard, and full `n1 tenant <show|set|create|list|use|manifest>` and `n1 category <list|add|remove|set-primary>` CLI subcommands plus `NumberOneAgent` APIs (`getTenantConfig`, `getBridgeManifest`, `configureTenant`, `addCategory`, `removeCategory`, `setPrimaryCategory`).
+  - Added multi-project remote/LAN Bridge auto-provisioning push and flow verification (`src/bridge/remote-bridge-sync.ts`, `n1 bridge push`, `n1 bridge verify-flow --projects-dir ... --allow-private-hosts --live-probe`) that discovers `.numberone/` workspaces, idempotently provisions Tenants, Groups, and Repo Streams on NumberOne Bridge, ships hash-chained events, and verifies REST aggregations + live SSE `snapshot`/`stream.growth` delivery.
+  - Embedded Tenant, Categories, and `bridgeBootstrap` payloads inside canonical `workspace.attached` stream events (100% compatible with NumberOne Bridge's `NUMBERONE_EVENT_TYPES`), bumped `PROJECTION_VERSION` to `5` with L4-guarded replay reducers, exposed `GET /manifest` on `StreamBridge` HTTP servers, added `get_bridge_manifest` MCP tool and subscribable `numberone://bridge-manifest` MCP resource, and documented the full handshake in [`docs/BRIDGE_TENANT_CONTRACT.md`](./docs/BRIDGE_TENANT_CONTRACT.md).
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

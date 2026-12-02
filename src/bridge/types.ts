@@ -29,6 +29,9 @@ export interface BridgeEnvelope {
   bridgeId: string;
   workspaceId: string;
   workspaceName: string;
+  tenantSlug?: string;
+  primaryCategory?: string;
+  categories?: string[];
   topic: BridgeTopic;
   eventType: EventType;
   seq: number;
@@ -68,6 +71,10 @@ export const BridgeEndpointRecordSchema = z.object({
   procStartTicks: z.string().nullable().optional(),
   workspaceRoot: z.string().min(1),
   workspaceId: z.string().min(1),
+  tenantSlug: z.string().min(1).optional(),
+  primaryCategory: z.string().min(1).optional(),
+  categories: z.array(z.string().min(1)).optional(),
+  manifestPath: z.string().min(1).optional(),
   startedAt: z.string().min(1),
   socketPath: z.string().min(1).nullable().optional(),
   httpUrl: z.string().min(1).nullable().optional(),
@@ -98,6 +105,14 @@ export interface BridgeStatus {
   workspaceRoot: string;
   currentVersion: string;
   packageName: string;
+  tenant?: {
+    slug: string;
+    name: string;
+    ownerId: string;
+  } | null;
+  primaryCategory?: string | null;
+  categories?: string[];
+  manifestPath?: string;
   lastPropagatedSeq: number;
   streamHeadSeq: number;
   totalMessagesPropagated: number;
@@ -259,6 +274,9 @@ export type BridgeWireServerMessage =
       clientId: string;
       workspaceId: string;
       workspaceName: string;
+      tenantSlug?: string;
+      primaryCategory?: string;
+      categories?: string[];
       currentVersion: string;
       streamHeadSeq: number;
       topics: BridgeTopic[];

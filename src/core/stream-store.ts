@@ -320,6 +320,11 @@ export class StreamStore {
         workspaceName,
         attachedAt: config?.attachedAt ?? existing?.attachedAt ?? new Date().toISOString(),
         authoritativeMode: config?.authoritativeMode ?? existing?.authoritativeMode ?? 'strict',
+        ...(config?.tenant ?? existing?.tenant ? { tenant: config?.tenant ?? existing?.tenant } : {}),
+        ...(config?.categories ?? existing?.categories
+          ? { categories: config?.categories ?? existing?.categories }
+          : {}),
+        ...(config?.stream ?? existing?.stream ? { stream: config?.stream ?? existing?.stream } : {}),
         watcher: {
           debounceMs: config?.watcher?.debounceMs ?? existing?.watcher?.debounceMs ?? 250,
           ignore: config?.watcher?.ignore ?? existing?.watcher?.ignore ?? [],
@@ -329,6 +334,8 @@ export class StreamStore {
         bridge: {
           enabled: incomingBridge?.enabled ?? existingBridge?.enabled ?? true,
           socketPath: incomingBridge?.socketPath ?? existingBridge?.socketPath,
+          remoteUrl: incomingBridge?.remoteUrl ?? existingBridge?.remoteUrl,
+          autoProvision: incomingBridge?.autoProvision ?? existingBridge?.autoProvision ?? true,
           http: incomingBridge?.http ?? existingBridge?.http,
           pollIntervalMs: incomingBridge?.pollIntervalMs ?? existingBridge?.pollIntervalMs ?? 250,
           syncLiveFeed: incomingBridge?.syncLiveFeed ?? existingBridge?.syncLiveFeed ?? true,

@@ -20,6 +20,14 @@ import {
   StreamBridgeOptions
 } from '../bridge/stream-bridge.js';
 import {
+  BridgeFleetFlowOptions,
+  BridgeFleetFlowReport,
+  pushWorkspaceToRemoteBridge,
+  RemoteBridgeProjectSyncResult,
+  RemoteBridgePushOptions,
+  verifyMultiProjectBridgeFlow
+} from '../bridge/remote-bridge-sync.js';
+import {
   AnnounceReleaseInput,
   AnnounceReleaseResult,
   BridgeEnvelope,
@@ -51,10 +59,29 @@ import { ConsultationQuery, LessonEngine, LessonMatch } from '../core/lesson-eng
 import { ReplayEngine, ReplayOptions } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import {
+  addProfileCategory,
+  buildBridgeBootstrapManifest,
+  CategoryInput,
+  getBridgeManifestPath,
+  parseCategoryInput,
+  readBridgeBootstrapManifest,
+  removeProfileCategory,
+  resolveWorkspaceTopology,
+  sanitizeStreamTags,
+  slugifyBridgeSlug,
+  TenantTopologySource,
+  upsertProfileTenant,
+  writeBridgeBootstrapManifest
+} from '../core/tenant.js';
+import {
   AppendEventInput,
+  BridgeBootstrapManifest,
+  CategoryDefinition,
   NumberOneConfig,
   OfficerRole,
   StreamEvent,
+  StreamRegistrationConfig,
+  TenantDefinition,
   WorkspaceProjection
 } from '../core/types.js';
 import { generateUlid } from '../core/ulid.js';
@@ -93,6 +120,32 @@ export interface AttachOptions {
   backfillGitCommits?: number;
   config?: Partial<NumberOneConfig>;
   harness?: string;
+  /** Tenant slug or display name (e.g. `acme-corp` or `"Acme Corp"`). */
+  tenant?: string;
+  /** Explicit human-readable Tenant display name. */
+  tenantName?: string;
+  /** Optional Tenant description. */
+  tenantDescription?: string;
+  /** Bridge owner principal ID (e.g. `user:raul`). */
+  ownerId?: string;
+  /** Categories mapping 1:1 to NumberOne Bridge Groups under the Tenant. */
+  categories?: Array<string | CategoryInput>;
+  /** Primary category / Bridge Group that owns this workspace stream. */
+  primaryCategory?: string;
+  /** Custom Bridge repository/stream slug (defaults to slugified workspaceName). */
+  repoSlug?: string;
+  /** Optional workspace/stream description for NumberOne Bridge. */
+  repoDescription?: string;
+  /** Additional tags attached to the Bridge stream registration. */
+  streamTags?: string[];
+  /** Optional target NumberOne Bridge control-plane URL (e.g. `http://127.0.0.1:8080`). */
+  bridgeUrl?: string;
+  /** Save this tenant and its categories to `~/.numberone/profile.json` for reuse across workspaces. */
+  saveToProfile?: boolean;
+  /** Mark this tenant as the default profile tenant (implies `saveToProfile`). */
+  setAsDefaultProfileTenant?: boolean;
+  /** Override user-level profile directory (defaults to `$N1_PROFILE_DIR` or `~/.numberone`). */
+  profileDir?: string;
 }
 
 export interface AttachResult {
@@ -102,6 +155,44 @@ export interface AttachResult {
   gitCommitsBackfilled: number;
   shimsInstalled: string[];
   initialFilesIndexed: number;
+  tenant: TenantDefinition;
+  categories: CategoryDefinition[];
+  stream: StreamRegistrationConfig;
+  tenantSource: TenantTopologySource;
+  bridgeManifestPath: string;
+  bridgeManifest: BridgeBootstrapManifest;
+  savedToProfile: boolean;
+}
+
+export interface ConfigureTenantOptions {
+  tenant?: string;
+  tenantName?: string;
+  tenantDescription?: string;
+  ownerId?: string;
+  categories?: Array<string | CategoryInput>;
+  assignedCategories?: string[];
+  primaryCategory?: string;
+  repoSlug?: string;
+  repoDescription?: string;
+  streamTags?: string[];
+  bridgeUrl?: string;
+  replaceCategories?: boolean;
+  saveToProfile?: boolean;
+  setAsDefaultProfileTenant?: boolean;
+  profileDir?: string;
+  harness?: string;
+}
+
+export interface ConfigureTenantResult {
+  config: NumberOneConfig;
+  tenant: TenantDefinition;
+  categories: CategoryDefinition[];
+  stream: StreamRegistrationConfig;
+  tenantSource: TenantTopologySource;
+  bridgeManifestPath: string;
+  bridgeManifest: BridgeBootstrapManifest;
+  event: StreamEvent;
+  savedToProfile: boolean;
 }
 
 /**
@@ -139,30 +230,102 @@ export class NumberOneAgent {
   }
 
   /**
-   * Attaches Number One to a workspace: initializes `.numberone/`, records the
-   * genesis attachment event, optionally installs Git hooks & universal harness shims,
-   * backfills Git commit history, and snapshots existing files.
+   * Attaches Number One to a workspace: initializes `.numberone/`, configures Tenant & Categories
+   * (Bridge Groups) and `.numberone/bridge/manifest.json` for zero-config NumberOne Bridge
+   * consumption, records the genesis attachment event, optionally installs Git hooks & universal
+   * harness shims, backfills Git commit history, and snapshots existing files.
    */
   public attach(options: AttachOptions = {}): AttachResult {
+    const existingConfig = this.store.isInitialized() ? this.store.readConfig() : null;
+    const resolvedWorkspaceName =
+      options.workspaceName ??
+      options.config?.workspaceName ??
+      existingConfig?.workspaceName ??
+      path.basename(this.workspaceRoot);
+
+    const topology = resolveWorkspaceTopology({
+      workspaceRoot: this.workspaceRoot,
+      workspaceName: resolvedWorkspaceName,
+      existingConfig,
+      tenant: options.tenant ?? options.config?.tenant?.slug,
+      tenantName: options.tenantName ?? options.config?.tenant?.name,
+      tenantDescription: options.tenantDescription ?? options.config?.tenant?.description,
+      ownerId: options.ownerId ?? options.config?.tenant?.ownerId,
+      categories: options.categories ?? options.config?.categories,
+      primaryCategory: options.primaryCategory ?? options.config?.stream?.primaryCategory,
+      repoSlug: options.repoSlug ?? options.config?.stream?.slug,
+      repoDescription: options.repoDescription ?? options.config?.stream?.description,
+      streamTags: options.streamTags ?? options.config?.stream?.tags,
+      bridgeUrl: options.bridgeUrl ?? options.config?.bridge?.remoteUrl,
+      profileDir: options.profileDir
+    });
+
+    const mergedBridgeConfig = {
+      ...(options.config?.bridge ?? {}),
+      enabled: options.config?.bridge?.enabled ?? existingConfig?.bridge?.enabled ?? true,
+      autoProvision: options.config?.bridge?.autoProvision ?? existingConfig?.bridge?.autoProvision ?? true,
+      ...(topology.bridgeUrl ? { remoteUrl: topology.bridgeUrl } : {})
+    };
+
     const config = this.store.init({
       ...(options.config ?? {}),
-      workspaceName: options.workspaceName ?? options.config?.workspaceName
+      workspaceName: resolvedWorkspaceName,
+      tenant: topology.tenant,
+      categories: topology.categories,
+      stream: topology.stream,
+      bridge: mergedBridgeConfig
     });
     if (!this.hasCustomAdapters) {
       this.persistence.loadAdaptersFromConfig(config);
     }
 
+    const { path: bridgeManifestPath, manifest: bridgeManifest } = writeBridgeBootstrapManifest(
+      this.store,
+      config
+    );
+
+    let savedToProfile = false;
+    if (options.saveToProfile || options.setAsDefaultProfileTenant) {
+      upsertProfileTenant(
+        {
+          slug: topology.tenant.slug,
+          name: topology.tenant.name,
+          description: topology.tenant.description,
+          ownerId: topology.tenant.ownerId,
+          categories: topology.categories,
+          defaultCategory: topology.stream.primaryCategory,
+          bridgeUrl: topology.bridgeUrl,
+          setAsDefault: Boolean(options.setAsDefaultProfileTenant)
+        },
+        { profileDir: options.profileDir }
+      );
+      savedToProfile = true;
+    }
+
+    const attachedTags = Array.from(
+      new Set([
+        'lifecycle',
+        'attach',
+        `tenant:${topology.tenant.slug}`,
+        ...topology.stream.categories.map((c) => `category:${c}`)
+      ])
+    );
+
     const attachedEvent = this.store.append({
       type: 'workspace.attached',
       actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
       harness: options.harness ?? 'cli',
-      summary: `Number One attached as authoritative System of Record for ${config.workspaceName}`,
-      tags: ['lifecycle', 'attach'],
+      summary: `Number One attached as authoritative System of Record for ${config.workspaceName} (tenant: ${topology.tenant.slug}, category: ${topology.stream.primaryCategory})`,
+      tags: attachedTags,
       payload: {
         workspaceId: config.workspaceId,
         workspaceName: config.workspaceName,
         workspaceRoot: this.workspaceRoot,
-        authoritativeMode: config.authoritativeMode
+        authoritativeMode: config.authoritativeMode,
+        tenant: topology.tenant,
+        categories: topology.categories,
+        stream: topology.stream,
+        bridgeBootstrap: bridgeManifest.bridgeBootstrap
       }
     });
 
@@ -196,7 +359,14 @@ export class NumberOneAgent {
       gitHooksInstalled,
       gitCommitsBackfilled,
       shimsInstalled,
-      initialFilesIndexed
+      initialFilesIndexed,
+      tenant: topology.tenant,
+      categories: topology.categories,
+      stream: topology.stream,
+      tenantSource: topology.source,
+      bridgeManifestPath,
+      bridgeManifest,
+      savedToProfile
     };
   }
 
@@ -614,6 +784,7 @@ export class NumberOneAgent {
 
   public getBridgeStatus(): BridgeStatus {
     const initialized = this.store.isInitialized();
+    const cfg = initialized ? this.store.readConfig() : null;
     const state = initialized ? this.getState() : null;
     const headSeq = initialized ? this.store.getHead().lastSeq : 0;
     const liveEndpoint = initialized ? readLiveBridgeEndpoint(this.store) : null;
@@ -621,6 +792,9 @@ export class NumberOneAgent {
     const connectedHarnesses = initialized ? listLiveHarnessPresences(this.store) : [];
     const currentVersion = getInstalledNumberOneVersion();
     const packageName = getInstalledPackageName();
+    const tenant = state?.tenant ?? cfg?.tenant ?? null;
+    const primaryCategory = state?.stream?.primaryCategory ?? cfg?.stream?.primaryCategory ?? null;
+    const categories = state?.stream?.categories ?? cfg?.stream?.categories ?? [];
 
     const latestRelease: PropagatedReleaseInfo | null = state?.latestRelease
       ? {
@@ -644,6 +818,10 @@ export class NumberOneAgent {
       workspaceRoot: this.workspaceRoot,
       currentVersion,
       packageName,
+      tenant: tenant ? { slug: tenant.slug, name: tenant.name, ownerId: tenant.ownerId } : null,
+      primaryCategory,
+      categories,
+      manifestPath: getBridgeManifestPath(this.store),
       lastPropagatedSeq: headSeq,
       streamHeadSeq: headSeq,
       totalMessagesPropagated: lessonCount + releaseCount + directiveCount,
@@ -657,6 +835,393 @@ export class NumberOneAgent {
       latestRelease,
       releaseWatch: null
     };
+  }
+
+  /**
+   * Returns the workspace's active Tenant, Categories (Bridge Groups), Stream registration,
+   * and verified Bridge Auto-Provisioning Manifest.
+   */
+  public getTenantConfig(): {
+    tenant: TenantDefinition | null;
+    categories: CategoryDefinition[];
+    stream: StreamRegistrationConfig | null;
+    bridgeUrl: string | null;
+    manifestPath: string;
+    manifestValid: boolean;
+    manifest: BridgeBootstrapManifest | null;
+  } {
+    const initialized = this.store.isInitialized();
+    const cfg = initialized ? this.store.readConfig() : null;
+    const state = initialized ? this.getState() : null;
+    const manifestPath = getBridgeManifestPath(this.store);
+    const manifest = initialized ? readBridgeBootstrapManifest(this.store) : null;
+    return {
+      tenant: cfg?.tenant ?? state?.tenant ?? null,
+      categories: cfg?.categories ?? state?.categories ?? [],
+      stream: cfg?.stream ?? state?.stream ?? null,
+      bridgeUrl: cfg?.bridge?.remoteUrl ?? null,
+      manifestPath,
+      manifestValid: Boolean(manifest),
+      manifest
+    };
+  }
+
+  /**
+   * Returns the verified `.numberone/bridge/manifest.json` for zero-config NumberOne Bridge
+   * consumption, regenerating it deterministically from config if absent or stale.
+   */
+  public getBridgeManifest(options: { writeIfMissing?: boolean } = {}): BridgeBootstrapManifest {
+    if (!this.store.isInitialized()) {
+      throw new Error(`Workspace is not initialized at ${this.workspaceRoot}. Run \`n1 attach\` first.`);
+    }
+    const existing = readBridgeBootstrapManifest(this.store);
+    if (existing) return existing;
+    const cfg = this.store.readConfig();
+    if (!cfg) {
+      throw new Error(`Unable to read .numberone/config.json in ${this.workspaceRoot}.`);
+    }
+    if (options.writeIfMissing !== false) {
+      return writeBridgeBootstrapManifest(this.store, cfg).manifest;
+    }
+    return buildBridgeBootstrapManifest(this.store, cfg);
+  }
+
+  /**
+   * Updates the workspace's Tenant, Categories (Bridge Groups), and Stream registration,
+   * atomically regenerates `.numberone/bridge/manifest.json`, and appends an immutable
+   * `workspace.attached` (`topology.updated`) event into the cryptographic stream.
+   */
+  public configureTenant(options: ConfigureTenantOptions): ConfigureTenantResult {
+    if (!this.store.isInitialized()) {
+      const res = this.attach({
+        tenant: options.tenant,
+        tenantName: options.tenantName,
+        tenantDescription: options.tenantDescription,
+        ownerId: options.ownerId,
+        categories: options.categories,
+        primaryCategory: options.primaryCategory,
+        repoSlug: options.repoSlug,
+        repoDescription: options.repoDescription,
+        streamTags: options.streamTags,
+        bridgeUrl: options.bridgeUrl,
+        saveToProfile: options.saveToProfile,
+        setAsDefaultProfileTenant: options.setAsDefaultProfileTenant,
+        profileDir: options.profileDir,
+        harness: options.harness
+      });
+      return {
+        config: res.config,
+        tenant: res.tenant,
+        categories: res.categories,
+        stream: res.stream,
+        tenantSource: res.tenantSource,
+        bridgeManifestPath: res.bridgeManifestPath,
+        bridgeManifest: res.bridgeManifest,
+        event: res.attachedEvent,
+        savedToProfile: res.savedToProfile
+      };
+    }
+
+    const existingConfig = this.store.readConfig();
+    if (!existingConfig) {
+      throw new Error(`Unable to read .numberone/config.json in ${this.workspaceRoot}.`);
+    }
+
+    const baseConfigForResolve: NumberOneConfig =
+      options.replaceCategories && options.categories && options.categories.length > 0
+        ? {
+            ...existingConfig,
+            categories: [],
+            stream: existingConfig.stream
+              ? { ...existingConfig.stream, categories: [] }
+              : undefined
+          }
+        : existingConfig;
+
+    const topology = resolveWorkspaceTopology({
+      workspaceRoot: this.workspaceRoot,
+      workspaceName: existingConfig.workspaceName,
+      existingConfig: baseConfigForResolve,
+      tenant: options.tenant,
+      tenantName: options.tenantName,
+      tenantDescription: options.tenantDescription,
+      ownerId: options.ownerId,
+      categories: options.categories,
+      assignedCategories: options.assignedCategories,
+      primaryCategory: options.primaryCategory,
+      repoSlug: options.repoSlug,
+      repoDescription: options.repoDescription,
+      streamTags: options.streamTags,
+      bridgeUrl: options.bridgeUrl,
+      profileDir: options.profileDir
+    });
+
+    const updatedConfig = this.store.init({
+      tenant: topology.tenant,
+      categories: topology.categories,
+      stream: topology.stream,
+      bridge: {
+        ...(existingConfig.bridge ?? { enabled: true }),
+        autoProvision: existingConfig.bridge?.autoProvision ?? true,
+        ...(topology.bridgeUrl ? { remoteUrl: topology.bridgeUrl } : {})
+      }
+    });
+
+    const { path: bridgeManifestPath, manifest: bridgeManifest } = writeBridgeBootstrapManifest(
+      this.store,
+      updatedConfig
+    );
+
+    let savedToProfile = false;
+    if (options.saveToProfile || options.setAsDefaultProfileTenant) {
+      upsertProfileTenant(
+        {
+          slug: topology.tenant.slug,
+          name: topology.tenant.name,
+          description: topology.tenant.description,
+          ownerId: topology.tenant.ownerId,
+          categories: topology.categories,
+          defaultCategory: topology.stream.primaryCategory,
+          bridgeUrl: topology.bridgeUrl,
+          setAsDefault: Boolean(options.setAsDefaultProfileTenant)
+        },
+        { profileDir: options.profileDir }
+      );
+      savedToProfile = true;
+    }
+
+    const event = this.store.append({
+      type: 'workspace.attached',
+      actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+      harness: options.harness ?? 'cli',
+      summary: `Updated workspace topology for ${updatedConfig.workspaceName} (tenant: ${topology.tenant.slug}, categories: ${topology.categories.map((c) => c.slug).join(', ')})`,
+      tags: Array.from(
+        new Set([
+          'lifecycle',
+          'topology',
+          `tenant:${topology.tenant.slug}`,
+          ...topology.stream.categories.map((c) => `category:${c}`)
+        ])
+      ),
+      payload: {
+        action: 'topology.updated',
+        workspaceId: updatedConfig.workspaceId,
+        workspaceName: updatedConfig.workspaceName,
+        workspaceRoot: this.workspaceRoot,
+        tenant: topology.tenant,
+        categories: topology.categories,
+        stream: topology.stream,
+        bridgeBootstrap: bridgeManifest.bridgeBootstrap
+      }
+    });
+
+    this.replayEngine.replay({ persistSnapshot: true });
+
+    return {
+      config: updatedConfig,
+      tenant: topology.tenant,
+      categories: topology.categories,
+      stream: topology.stream,
+      tenantSource: topology.source,
+      bridgeManifestPath,
+      bridgeManifest,
+      event,
+      savedToProfile
+    };
+  }
+
+  /**
+   * Adds (or updates) a Category / Bridge Group on the initialized workspace and refreshes
+   * `.numberone/bridge/manifest.json` + stream history.
+   */
+  public addCategory(
+    input: string | CategoryInput,
+    options: {
+      setPrimary?: boolean;
+      saveToProfile?: boolean;
+      profileDir?: string;
+      harness?: string;
+    } = {}
+  ): ConfigureTenantResult {
+    if (!this.store.isInitialized()) {
+      throw new Error(`Workspace is not initialized at ${this.workspaceRoot}. Run \`n1 attach\` first.`);
+    }
+    const existing = this.store.readConfig();
+    if (!existing) {
+      throw new Error(`Unable to read .numberone/config.json in ${this.workspaceRoot}.`);
+    }
+    const ownerId = existing.tenant?.ownerId;
+    const parsedCat = parseCategoryInput(input, ownerId);
+    const existingAssigned = existing.stream?.categories ?? [];
+    const nextAssigned = Array.from(
+      new Set(
+        options.setPrimary
+          ? [parsedCat.slug, ...existingAssigned]
+          : [...existingAssigned, parsedCat.slug]
+      )
+    );
+    const result = this.configureTenant({
+      categories: [...(existing.categories ?? []), parsedCat],
+      assignedCategories: nextAssigned,
+      primaryCategory: options.setPrimary ? parsedCat.slug : existing.stream?.primaryCategory,
+      streamTags: sanitizeStreamTags([...(existing.stream?.tags ?? []), parsedCat.slug, ...parsedCat.tags]),
+      saveToProfile: false,
+      profileDir: options.profileDir,
+      harness: options.harness
+    });
+
+    if (options.saveToProfile) {
+      try {
+        addProfileCategory(result.tenant.slug, parsedCat, {
+          profileDir: options.profileDir,
+          setAsDefault: options.setPrimary
+        });
+      } catch {
+        upsertProfileTenant(
+          {
+            slug: result.tenant.slug,
+            name: result.tenant.name,
+            description: result.tenant.description,
+            ownerId: result.tenant.ownerId,
+            categories: result.categories,
+            defaultCategory: result.stream.primaryCategory,
+            bridgeUrl: result.config.bridge?.remoteUrl
+          },
+          { profileDir: options.profileDir }
+        );
+      }
+      result.savedToProfile = true;
+    }
+
+    return result;
+  }
+
+  /**
+   * Removes a Category / Bridge Group from the workspace (promoting another category to primary
+   * if needed; refuses removing the last remaining category so Bridge topology remains valid).
+   */
+  public removeCategory(
+    categorySlug: string,
+    options: { saveToProfile?: boolean; profileDir?: string; harness?: string } = {}
+  ): ConfigureTenantResult {
+    if (!this.store.isInitialized()) {
+      throw new Error(`Workspace is not initialized at ${this.workspaceRoot}. Run \`n1 attach\` first.`);
+    }
+    const existing = this.store.readConfig();
+    if (!existing) {
+      throw new Error(`Unable to read .numberone/config.json in ${this.workspaceRoot}.`);
+    }
+    const targetSlug = slugifyBridgeSlug(categorySlug, 'general');
+    const currentCats = existing.categories ?? [];
+    const remaining = currentCats.filter((c) => c.slug !== targetSlug);
+    if (remaining.length === currentCats.length) {
+      throw new Error(`Category "${targetSlug}" is not configured in this workspace.`);
+    }
+    if (remaining.length === 0) {
+      throw new Error(
+        `Cannot remove the last remaining category "${targetSlug}" from this workspace.`
+      );
+    }
+
+    const nextPrimary =
+      existing.stream?.primaryCategory === targetSlug
+        ? remaining[0]!.slug
+        : existing.stream?.primaryCategory ?? remaining[0]!.slug;
+    const nextAssigned = (existing.stream?.categories ?? []).filter((s) => s !== targetSlug);
+    const effectiveAssigned = Array.from(new Set([nextPrimary, ...nextAssigned]));
+
+    const nextStreamTags = sanitizeStreamTags(
+      (existing.stream?.tags ?? []).filter((t) => t !== targetSlug && t !== `category:${targetSlug}`),
+      24
+    );
+
+    const updatedStream: StreamRegistrationConfig = {
+      ...(existing.stream ?? {
+        slug: slugifyBridgeSlug(existing.workspaceName, 'workspace'),
+        name: existing.workspaceName,
+        description: '',
+        ownerId: existing.tenant?.ownerId ?? 'user:operator',
+        defaultBranch: 'main'
+      }),
+      primaryCategory: nextPrimary,
+      categories: effectiveAssigned,
+      tags: sanitizeStreamTags([...effectiveAssigned, ...nextStreamTags], 24)
+    };
+
+    const updatedConfig = this.store.init({
+      categories: remaining,
+      stream: updatedStream
+    });
+
+    const { path: bridgeManifestPath, manifest: bridgeManifest } = writeBridgeBootstrapManifest(
+      this.store,
+      updatedConfig
+    );
+
+    let savedToProfile = false;
+    if (options.saveToProfile && updatedConfig.tenant) {
+      try {
+        removeProfileCategory(updatedConfig.tenant.slug, targetSlug, {
+          profileDir: options.profileDir
+        });
+        savedToProfile = true;
+      } catch {
+        // Profile may not contain this tenant/category; leave workspace update intact
+      }
+    }
+
+    const event = this.store.append({
+      type: 'workspace.attached',
+      actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+      harness: options.harness ?? 'cli',
+      summary: `Removed category "${targetSlug}" from ${updatedConfig.workspaceName} (primary: ${nextPrimary})`,
+      tags: Array.from(
+        new Set([
+          'lifecycle',
+          'topology',
+          ...(updatedConfig.tenant ? [`tenant:${updatedConfig.tenant.slug}`] : []),
+          ...effectiveAssigned.map((c) => `category:${c}`)
+        ])
+      ),
+      payload: {
+        action: 'topology.updated',
+        removedCategory: targetSlug,
+        workspaceId: updatedConfig.workspaceId,
+        workspaceName: updatedConfig.workspaceName,
+        workspaceRoot: this.workspaceRoot,
+        tenant: updatedConfig.tenant,
+        categories: remaining,
+        stream: updatedStream,
+        bridgeBootstrap: bridgeManifest.bridgeBootstrap
+      }
+    });
+
+    this.replayEngine.replay({ persistSnapshot: true });
+
+    return {
+      config: updatedConfig,
+      tenant: updatedConfig.tenant ?? bridgeManifest.tenant,
+      categories: remaining,
+      stream: updatedStream,
+      tenantSource: 'workspace',
+      bridgeManifestPath,
+      bridgeManifest,
+      event,
+      savedToProfile
+    };
+  }
+
+  /**
+   * Sets the workspace stream's primary Category (the Bridge Group that owns this repo stream).
+   */
+  public setPrimaryCategory(
+    categorySlug: string,
+    options: { harness?: string } = {}
+  ): ConfigureTenantResult {
+    return this.configureTenant({
+      primaryCategory: categorySlug,
+      harness: options.harness
+    });
   }
 
   public getBridgeFeed(options?: {
@@ -681,5 +1246,23 @@ export class NumberOneAgent {
 
   public async applyUpdate(options?: UpdateApplyOptions): Promise<UpdateApplyResult> {
     return applyNumberOneUpdate(this.store, this.replayEngine, options);
+  }
+
+  public async pushToRemoteBridge(
+    options?: RemoteBridgePushOptions
+  ): Promise<RemoteBridgeProjectSyncResult> {
+    return pushWorkspaceToRemoteBridge(this.workspaceRoot, options);
+  }
+
+  public async verifyRemoteBridgeFlow(
+    options: BridgeFleetFlowOptions = {}
+  ): Promise<BridgeFleetFlowReport> {
+    const hasExplicitScope =
+      (options.workspaces && options.workspaces.length > 0) ||
+      (options.projectsDirs && options.projectsDirs.length > 0);
+    return verifyMultiProjectBridgeFlow({
+      ...options,
+      workspaces: hasExplicitScope ? options.workspaces : [this.workspaceRoot]
+    });
   }
 }

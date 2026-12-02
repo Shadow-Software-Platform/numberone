@@ -8,6 +8,12 @@ import {
 import { GENESIS_HASH, hashObject } from './hash.js';
 import { StreamStore } from './stream-store.js';
 import {
+  CategoryDefinitionSchema,
+  StreamRegistrationConfigSchema,
+  TenantDefinitionSchema
+} from './tenant.js';
+import {
+  CategoryDefinition,
   DecisionRecord,
   DirectiveRecord,
   IssueRecord,
@@ -34,7 +40,7 @@ const OFFICER_DEFAULT_KPIS: Record<OfficerRole, string> = {
   bridge: 'continuous_delivery_score'
 };
 
-export const PROJECTION_VERSION = 4;
+export const PROJECTION_VERSION = 5;
 
 const MAX_THINKING_RECORDS = 250;
 const MAX_FAILED_ATTEMPTS = 250;
@@ -89,6 +95,9 @@ export function createInitialProjection(workspaceRoot: string, rebuiltAt?: strin
     sessionsSeen: [],
     currentBranch: null,
     lastCommitSha: null,
+    tenant: null,
+    categories: [],
+    stream: null,
     files: nullRecord(),
     lessons: nullRecord(),
     decisions: nullRecord(),
@@ -118,6 +127,9 @@ export function computeProjectionDigest(state: WorkspaceProjection): string {
 function hydrateCachedProjection(raw: WorkspaceProjection): WorkspaceProjection {
   return {
     ...raw,
+    tenant: raw.tenant ?? null,
+    categories: Array.isArray(raw.categories) ? raw.categories : [],
+    stream: raw.stream ?? null,
     eventCountsByType: hydrateNullRecord(raw.eventCountsByType),
     files: hydrateNullRecord(raw.files),
     lessons: hydrateNullRecord(raw.lessons),
@@ -208,6 +220,38 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
   const snapshotBlob = event.blobs.find((b) => b.key === 'snapshot');
 
   switch (event.type) {
+    case 'workspace.attached': {
+      // Security (L4 boundary): only privileged local actors may mutate workspace tenant/category topology
+      if (!isPrivilegedActor(event.actor.kind)) break;
+      if (p.tenant !== undefined) {
+        const parsedTenant = TenantDefinitionSchema.safeParse(p.tenant);
+        if (parsedTenant.success) {
+          state.tenant = parsedTenant.data;
+        }
+      }
+      if (Array.isArray(p.categories)) {
+        const validCategories: CategoryDefinition[] = [];
+        const seenSlugs = new Set<string>();
+        for (const item of p.categories) {
+          const parsedCat = CategoryDefinitionSchema.safeParse(item);
+          if (parsedCat.success && !seenSlugs.has(parsedCat.data.slug)) {
+            seenSlugs.add(parsedCat.data.slug);
+            validCategories.push(parsedCat.data);
+          }
+        }
+        if (validCategories.length > 0) {
+          state.categories = validCategories;
+        }
+      }
+      if (p.stream !== undefined) {
+        const parsedStream = StreamRegistrationConfigSchema.safeParse(p.stream);
+        if (parsedStream.success) {
+          state.stream = parsedStream.data;
+        }
+      }
+      break;
+    }
+
     case 'workspace.snapshot': {
       if (Array.isArray(p.files)) {
         const seenPaths = new Set<string>();

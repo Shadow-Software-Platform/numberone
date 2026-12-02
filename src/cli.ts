@@ -3,13 +3,26 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  BridgeFleetFlowReport,
+  verifyMultiProjectBridgeFlow
+} from './bridge/remote-bridge-sync.js';
 import { BRIDGE_TOPICS, BridgeEnvelope, BridgeTopic } from './bridge/types.js';
+import {
+  addProfileCategory,
+  listProfileTenants,
+  removeProfileCategory,
+  setProfileDefaultTenant,
+  slugifyBridgeSlug,
+  upsertProfileTenant
+} from './core/tenant.js';
+import { runInteractiveTenantWizard } from './core/tenant-wizard.js';
 import { EVENT_TYPES, EventType, OfficerRole } from './core/types.js';
 import { KnowledgeUpdateProposal } from './crew/types.js';
 import { NumberOneMcpServer } from './harness/mcp-server.js';
 import { NumberOneAgent } from './harness/number-one.js';
 import { installHarnessShims } from './harness/shims.js';
-import { atomicWriteFileSync, readTextFileSafe } from './utils/fs-helpers.js';
+import { atomicWriteFileSync, atomicWriteJsonSync, readTextFileSafe } from './utils/fs-helpers.js';
 import { resolveScopedEnvVar } from './utils/http.js';
 import { redactObjectDeep, redactSecrets } from './utils/redactor.js';
 import { generateShellHook } from './watchers/command-runner.js';
@@ -54,7 +67,15 @@ const BOOLEAN_FLAGS = new Set([
   'direct',
   'once',
   'exclude-self',
-  'include-prereleases'
+  'include-prereleases',
+  'interactive',
+  'save-profile',
+  'default-tenant',
+  'default',
+  'primary',
+  'replace-categories',
+  'no-push',
+  'live-probe'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
@@ -137,6 +158,10 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       flags.version = true;
       continue;
     }
+    if (tok === '-i') {
+      flags.interactive = true;
+      continue;
+    }
     if (tok.startsWith('--')) {
       const eqIdx = tok.indexOf('=');
       if (eqIdx !== -1) {
@@ -208,6 +233,35 @@ function flagList(flags: ParsedArgs['flags'], key: string): string[] {
   if (Array.isArray(v)) return v.flatMap((x) => x.split(',').map((s) => s.trim()).filter(Boolean));
   if (typeof v === 'string') return v.split(',').map((s) => s.trim()).filter(Boolean);
   return [];
+}
+
+/**
+ * Collects category specifications from `--categories a,b` and repeatable `--category spec`.
+ * Preserves commas inside `slug:Name:Description` entries passed via `--category`.
+ */
+function collectCategorySpecs(flags: ParsedArgs['flags']): string[] {
+  const out: string[] = [];
+  const rawRepeated = flags.category;
+  const repeatedItems = Array.isArray(rawRepeated)
+    ? rawRepeated
+    : typeof rawRepeated === 'string'
+      ? [rawRepeated]
+      : [];
+  for (const item of repeatedItems) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes(':')) {
+      out.push(trimmed);
+    } else {
+      for (const part of trimmed.split(',').map((s) => s.trim()).filter(Boolean)) {
+        out.push(part);
+      }
+    }
+  }
+  for (const item of flagList(flags, 'categories')) {
+    out.push(item);
+  }
+  return out;
 }
 
 function flagBool(flags: ParsedArgs['flags'], key: string): boolean {
@@ -292,9 +346,13 @@ USAGE:
   n1 <command> [options]
 
 CORE WORKSPACE & STREAM COMMANDS:
-  attach [path]          Attach Number One to a workspace (.numberone/, Git hooks, shims)
-  status                 Show stream position, watcher daemon, KPIs, and sync summary
-  doctor                 Diagnose toolchain, stream integrity, daemon, and persistence config
+  attach [path]          Attach Number One to a workspace (.numberone/, Git hooks, shims, Bridge manifest)
+                         [--tenant <slug>] [--tenant-name "..."] [--categories a,b] [--category <spec>]
+                         [--primary-category <slug>] [--owner <id>] [--bridge-url <url>]
+                         [--save-profile] [--default-tenant] [--interactive|-i]
+  init [path]            Alias for 'attach' (initialize workspace with Tenant & Categories for Bridge)
+  status                 Show stream position, tenant/categories, watcher daemon, KPIs, and sync summary
+  doctor                 Diagnose toolchain, stream integrity, Bridge manifest, daemon, and persistence
   watch [--foreground]   Watch workspace filesystem changes in real time (or 'watch stop')
   reconcile              Detect & record offline manual file edits since last projection
   exec [--timeout-ms N] -- <command> [args...]
@@ -304,6 +362,20 @@ CORE WORKSPACE & STREAM COMMANDS:
   whitepaper <init|sync|verify> [--config F] [--doc F] [--ledger F] [--dry-run]
                          Synchronize & cryptographically verify living whitepaper blocks & proof ledger
   verify [--local-only]  Verify cryptographic hash chain, fallback blobs, and remote mirrors
+
+TENANT, CATEGORIES & BRIDGE AUTO-PROVISIONING:
+  tenant show            Show workspace Tenant, Categories (Bridge Groups), and Bridge manifest status
+  tenant set             Update workspace Tenant/Categories (--tenant, --categories, --primary-category, --owner)
+  tenant create <slug>   Create/update reusable Tenant & Categories in ~/.numberone/profile.json [--default]
+  tenant list            List saved profile Tenants and their Categories
+  tenant use <slug>      Bind current workspace (or --default global profile) to a saved profile Tenant
+  tenant manifest [--out F]
+                         Print or export the canonical .numberone/bridge/manifest.json for NumberOne Bridge
+  category list          List Categories (Bridge Groups) for the workspace (or --tenant <slug> in profile)
+  category add <spec>    Add a Category (slug or slug:Name[:Description]) [--primary] [--save-profile]
+  category remove <slug> Remove a Category from the workspace (and optionally --save-profile)
+  category set-primary <slug>
+                         Set the primary Category (Bridge Group) for this workspace stream
 
 INSTITUTIONAL MEMORY & AUTHORITY COMMANDS:
   brief                  Print Number One's authoritative System of Record (SoR) brief
@@ -342,6 +414,10 @@ REAL-TIME BRIDGE & NUMBER ONE UPDATES:
                          Publish a Number One release update immediately to all connected harnesses
   bridge apply-update [--version <semver>] [--dry-run]
                          Safely apply a Number One release update (--ignore-scripts) and record release.applied
+  bridge push [--bridge-url URL] [--token T | --principal P] [--projects-dir DIR] [--project PATH]
+                         Auto-provision Tenants/Groups/Repos from manifests & push streams to a LAN/remote Bridge
+  bridge verify-flow [--bridge-url URL] [--projects-dir DIR] [--allow-private-hosts] [--live-probe]
+                         Verify all discovered project streams are flowing to Bridge (REST + SSE + hash chain)
 
 DISTRIBUTED PERSISTENCE & HARNESS INTEGRATION:
   sync [push|pull|both]  Sync distributed stream with GitHub Issues/Projects v2 & Jira Scrum
@@ -394,24 +470,89 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
   }
 
   const workspace = path.resolve(
-    flagStr(flags, 'workspace') ?? (command === 'attach' && positionals[0] ? positionals[0] : process.cwd())
+    flagStr(flags, 'workspace') ??
+      ((command === 'attach' || command === 'init') && positionals[0] ? positionals[0] : process.cwd())
   );
   const agent = new NumberOneAgent(workspace);
 
   switch (command) {
+    case 'init':
     case 'attach': {
       const backfill = parseNonNegativeIntFlag(flagStr(flags, 'backfill'), 'backfill', 25);
-      const res = agent.attach({
-        workspaceName: flagStr(flags, 'name'),
-        installHooks: !flagBool(flags, 'no-hooks'),
-        installShims: !flagBool(flags, 'no-shims'),
-        backfillGitCommits: backfill,
-        harness: flagStr(flags, 'harness') ?? 'cli'
-      });
+      const profileDir = flagStr(flags, 'profile-dir');
+      let workspaceName = flagStr(flags, 'name');
+      let tenant = flagStr(flags, 'tenant');
+      let tenantName = flagStr(flags, 'tenant-name');
+      let tenantDescription = flagStr(flags, 'tenant-desc') ?? flagStr(flags, 'tenant-description');
+      let ownerId = flagStr(flags, 'owner');
+      let categories = collectCategorySpecs(flags);
+      let primaryCategory = flagStr(flags, 'primary-category');
+      let bridgeUrl = flagStr(flags, 'bridge-url');
+      let saveToProfile = flagBool(flags, 'save-profile');
+      let setAsDefaultProfileTenant = flagBool(flags, 'default-tenant') || flagBool(flags, 'default');
+
+      if (flagBool(flags, 'interactive')) {
+        const existingConfig = agent.store.isInitialized() ? agent.store.readConfig() : null;
+        const wizard = await runInteractiveTenantWizard({
+          workspaceRoot: workspace,
+          defaultWorkspaceName: workspaceName ?? existingConfig?.workspaceName ?? path.basename(workspace),
+          existingConfig,
+          profileDir
+        });
+        workspaceName = wizard.workspaceName;
+        tenant = wizard.tenant;
+        tenantName = wizard.tenantName;
+        tenantDescription = wizard.tenantDescription;
+        ownerId = wizard.ownerId;
+        categories = wizard.categories;
+        primaryCategory = wizard.primaryCategory;
+        bridgeUrl = wizard.bridgeUrl ?? bridgeUrl;
+        saveToProfile = saveToProfile || wizard.saveToProfile;
+        setAsDefaultProfileTenant = setAsDefaultProfileTenant || wizard.setAsDefaultProfileTenant;
+      }
+
+      let res;
+      try {
+        res = agent.attach({
+          workspaceName,
+          installHooks: !flagBool(flags, 'no-hooks'),
+          installShims: !flagBool(flags, 'no-shims'),
+          backfillGitCommits: backfill,
+          harness: flagStr(flags, 'harness') ?? 'cli',
+          tenant,
+          tenantName,
+          tenantDescription,
+          ownerId,
+          categories: categories.length > 0 ? categories : undefined,
+          primaryCategory,
+          repoSlug: flagStr(flags, 'repo-slug'),
+          repoDescription: flagStr(flags, 'repo-desc') ?? flagStr(flags, 'description'),
+          streamTags: flagList(flags, 'stream-tags'),
+          bridgeUrl,
+          saveToProfile,
+          setAsDefaultProfileTenant,
+          profileDir
+        });
+      } catch (err) {
+        throw new CliInputError(err instanceof Error ? err.message : String(err));
+      }
+
       if (asJson) {
         printOutput(res, true);
       } else {
         console.log(`Attached Number One to ${workspace}`);
+        console.log(
+          `  Tenant: ${res.tenant.slug} (${res.tenant.name}, owner: ${res.tenant.ownerId}, source: ${res.tenantSource})`
+        );
+        console.log(
+          `  Categories (Bridge Groups): ${res.categories
+            .map((c) => (c.slug === res.stream.primaryCategory ? `${c.slug} [primary]` : c.slug))
+            .join(', ')}`
+        );
+        console.log(`  Bridge Manifest: .numberone/bridge/manifest.json`);
+        if (res.savedToProfile) {
+          console.log(`  Saved Tenant & Categories to user profile (~/.numberone/profile.json)`);
+        }
         console.log(`  Stream: .numberone/stream/events/ (seq #${res.attachedEvent.seq})`);
         console.log(`  Indexed files: ${res.initialFilesIndexed}`);
         console.log(`  Git hooks installed: ${res.gitHooksInstalled.join(', ') || 'none'}`);
@@ -421,14 +562,425 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       return 0;
     }
 
+    case 'tenant': {
+      const sub = positionals[0] ?? 'show';
+      const profileDir = flagStr(flags, 'profile-dir');
+
+      if (sub === 'show') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const info = agent.getTenantConfig();
+        if (asJson) {
+          printOutput(info, true);
+        } else {
+          if (!info.tenant) {
+            console.log(`No tenant configured for ${workspace}. Run \`n1 tenant set --tenant <slug>\`.`);
+          } else {
+            console.log(`Tenant: ${info.tenant.slug} (${info.tenant.name})`);
+            if (info.tenant.description) console.log(`  Description: ${info.tenant.description}`);
+            console.log(`  Owner: ${info.tenant.ownerId}`);
+            console.log(
+              `  Categories (Bridge Groups): ${info.categories
+                .map((c) =>
+                  c.slug === info.stream?.primaryCategory
+                    ? `${c.slug} (${c.name}) [primary]`
+                    : `${c.slug} (${c.name})`
+                )
+                .join(', ')}`
+            );
+            if (info.stream) {
+              console.log(
+                `  Stream: ${info.stream.slug} (branch: ${info.stream.defaultBranch}${info.stream.remoteUrl ? `, remote: ${info.stream.remoteUrl}` : ''})`
+              );
+            }
+            if (info.bridgeUrl) console.log(`  Bridge URL: ${info.bridgeUrl}`);
+            console.log(
+              `  Bridge Manifest: ${info.manifestPath} (${info.manifestValid ? 'verified' : 'missing/stale'})`
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'set') {
+        const categories = collectCategorySpecs(flags);
+        const tenantArg = flagStr(flags, 'tenant') ?? positionals[1];
+        try {
+          const res = agent.configureTenant({
+            tenant: tenantArg,
+            tenantName: flagStr(flags, 'tenant-name') ?? flagStr(flags, 'name'),
+            tenantDescription:
+              flagStr(flags, 'tenant-desc') ?? flagStr(flags, 'tenant-description') ?? flagStr(flags, 'desc'),
+            ownerId: flagStr(flags, 'owner'),
+            categories: categories.length > 0 ? categories : undefined,
+            primaryCategory: flagStr(flags, 'primary-category'),
+            repoSlug: flagStr(flags, 'repo-slug'),
+            repoDescription: flagStr(flags, 'repo-desc'),
+            streamTags: flagList(flags, 'stream-tags'),
+            bridgeUrl: flagStr(flags, 'bridge-url'),
+            replaceCategories: flagBool(flags, 'replace-categories'),
+            saveToProfile: flagBool(flags, 'save-profile'),
+            setAsDefaultProfileTenant: flagBool(flags, 'default-tenant') || flagBool(flags, 'default'),
+            profileDir,
+            harness: flagStr(flags, 'harness') ?? 'cli'
+          });
+          if (asJson) {
+            printOutput(res, true);
+          } else {
+            console.log(
+              `Configured Tenant "${res.tenant.slug}" (${res.tenant.name}) for ${workspace}`
+            );
+            console.log(
+              `  Categories: ${res.categories
+                .map((c) => (c.slug === res.stream.primaryCategory ? `${c.slug} [primary]` : c.slug))
+                .join(', ')}`
+            );
+            console.log(`  Bridge Manifest updated: .numberone/bridge/manifest.json`);
+          }
+          return 0;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (sub === 'create') {
+        const rawSlug = positionals[1] ?? flagStr(flags, 'tenant') ?? flagStr(flags, 'slug');
+        if (!rawSlug) {
+          printError(
+            'Usage: n1 tenant create <slug> [--name "..."] [--desc "..."] [--owner <id>] [--categories a,b] [--default-category <a>] [--bridge-url URL] [--default]',
+            asJson
+          );
+          return 1;
+        }
+        const categories = collectCategorySpecs(flags);
+        try {
+          const { profile, entry } = upsertProfileTenant(
+            {
+              slug: rawSlug,
+              name: flagStr(flags, 'name') ?? flagStr(flags, 'tenant-name'),
+              description: flagStr(flags, 'desc') ?? flagStr(flags, 'description') ?? flagStr(flags, 'tenant-desc'),
+              ownerId: flagStr(flags, 'owner'),
+              categories: categories.length > 0 ? categories : undefined,
+              defaultCategory: flagStr(flags, 'default-category') ?? flagStr(flags, 'primary-category'),
+              bridgeUrl: flagStr(flags, 'bridge-url'),
+              setAsDefault: flagBool(flags, 'default') || flagBool(flags, 'default-tenant')
+            },
+            { profileDir }
+          );
+          if (asJson) {
+            printOutput({ entry, defaultTenant: profile.defaultTenant }, true);
+          } else {
+            console.log(
+              `Saved profile tenant "${entry.tenant.slug}" (${entry.tenant.name})${profile.defaultTenant === entry.tenant.slug ? ' [default]' : ''}`
+            );
+            console.log(`  Owner: ${entry.tenant.ownerId}`);
+            console.log(
+              `  Categories: ${entry.categories
+                .map((c) => (c.slug === entry.defaultCategory ? `${c.slug} [default]` : c.slug))
+                .join(', ')}`
+            );
+          }
+          return 0;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (sub === 'list') {
+        const listing = listProfileTenants(profileDir);
+        const workspaceTenant = agent.store.isInitialized()
+          ? agent.store.readConfig()?.tenant ?? null
+          : null;
+        if (asJson) {
+          printOutput({ ...listing, workspaceTenant }, true);
+        } else {
+          console.log(`User Profile Tenants (${listing.profilePath}):`);
+          if (listing.tenants.length === 0) {
+            console.log('  (none saved yet — run `n1 tenant create <slug> --categories a,b --default`)');
+          } else {
+            for (const entry of listing.tenants) {
+              const defMark = listing.defaultTenant === entry.tenant.slug ? ' [default]' : '';
+              console.log(
+                `  - ${entry.tenant.slug} (${entry.tenant.name})${defMark} | owner: ${entry.tenant.ownerId} | categories: ${entry.categories.map((c) => c.slug).join(', ')}`
+              );
+            }
+          }
+          if (workspaceTenant) {
+            console.log(`\nActive Workspace Tenant: ${workspaceTenant.slug} (${workspaceTenant.name})`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'use') {
+        const rawSlug = positionals[1] ?? flagStr(flags, 'tenant');
+        if (!rawSlug) {
+          printError('Usage: n1 tenant use <slug> [--category <cat>] [--default]', asJson);
+          return 1;
+        }
+        const slug = slugifyBridgeSlug(rawSlug);
+        const asDefault = flagBool(flags, 'default') || flagBool(flags, 'default-tenant');
+        try {
+          let updatedProfile = null;
+          if (asDefault || !agent.store.isInitialized()) {
+            updatedProfile = setProfileDefaultTenant(slug, { profileDir });
+          }
+          let workspaceResult = null;
+          if (agent.store.isInitialized()) {
+            const profileListing = listProfileTenants(profileDir);
+            const found = profileListing.tenants.find((t) => t.tenant.slug === slug);
+            if (!found) {
+              throw new Error(
+                `Tenant "${slug}" not found in profile. Create it first with \`n1 tenant create ${slug}\`.`
+              );
+            }
+            workspaceResult = agent.configureTenant({
+              tenant: found.tenant.slug,
+              tenantName: found.tenant.name,
+              tenantDescription: found.tenant.description,
+              ownerId: found.tenant.ownerId,
+              categories: found.categories,
+              primaryCategory:
+                flagStr(flags, 'category') ??
+                flagStr(flags, 'primary-category') ??
+                found.defaultCategory,
+              bridgeUrl: found.bridgeUrl,
+              replaceCategories: true,
+              profileDir,
+              harness: flagStr(flags, 'harness') ?? 'cli'
+            });
+          }
+          printOutput(
+            {
+              tenant: slug,
+              defaultTenant: updatedProfile?.defaultTenant ?? null,
+              workspaceUpdated: Boolean(workspaceResult),
+              ...(workspaceResult ? { bridgeManifestPath: workspaceResult.bridgeManifestPath } : {})
+            },
+            asJson
+          );
+          return 0;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (sub === 'manifest' || sub === 'export-manifest') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const manifest = agent.getBridgeManifest();
+        const outPath = flagStr(flags, 'out');
+        if (outPath) {
+          const resolvedOut = path.resolve(outPath);
+          atomicWriteJsonSync(resolvedOut, manifest, 0o600);
+          printOutput(
+            { writtenTo: resolvedOut, contract: manifest.contract, manifestDigest: manifest.manifestDigest },
+            asJson
+          );
+        } else {
+          printOutput(manifest, true);
+        }
+        return 0;
+      }
+
+      printError(
+        'Usage: n1 tenant <show|set|create|list|use|manifest> [options]',
+        asJson
+      );
+      return 1;
+    }
+
+    case 'category': {
+      const sub = positionals[0] ?? 'list';
+      const profileDir = flagStr(flags, 'profile-dir');
+      const profileTenantFlag = flagStr(flags, 'tenant');
+
+      if (sub === 'list') {
+        if (profileTenantFlag || !agent.store.isInitialized()) {
+          const listing = listProfileTenants(profileDir);
+          const targetSlug = profileTenantFlag
+            ? slugifyBridgeSlug(profileTenantFlag)
+            : listing.defaultTenant;
+          const entry = targetSlug
+            ? listing.tenants.find((t) => t.tenant.slug === targetSlug)
+            : undefined;
+          if (!entry) {
+            printError(
+              targetSlug
+                ? `Tenant "${targetSlug}" not found in profile.`
+                : `Workspace is not initialized and no default profile tenant is set. Run \`n1 attach\` or \`n1 tenant create\`.`,
+              asJson
+            );
+            return 1;
+          }
+          printOutput(
+            {
+              scope: 'profile',
+              tenant: entry.tenant.slug,
+              defaultCategory: entry.defaultCategory ?? null,
+              categories: entry.categories
+            },
+            asJson
+          );
+          return 0;
+        }
+
+        const info = agent.getTenantConfig();
+        if (asJson) {
+          printOutput(
+            {
+              scope: 'workspace',
+              tenant: info.tenant?.slug ?? null,
+              primaryCategory: info.stream?.primaryCategory ?? null,
+              assignedCategories: info.stream?.categories ?? [],
+              categories: info.categories
+            },
+            true
+          );
+        } else {
+          console.log(
+            `Categories for workspace (${info.tenant ? `tenant: ${info.tenant.slug}` : 'unconfigured'}):`
+          );
+          for (const cat of info.categories) {
+            const prim = cat.slug === info.stream?.primaryCategory ? ' [primary]' : '';
+            const desc = cat.description ? ` — ${cat.description}` : '';
+            console.log(`  - ${cat.slug} (${cat.name})${prim}${desc}`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'add') {
+        const rawSpec = positionals[1] ?? flagStr(flags, 'slug') ?? flagStr(flags, 'name');
+        if (!rawSpec) {
+          printError(
+            'Usage: n1 category add <slug|slug:Name[:Description]> [--name "..."] [--desc "..."] [--owner <id>] [--tags a,b] [--primary] [--save-profile]',
+            asJson
+          );
+          return 1;
+        }
+        const explicitName = flagStr(flags, 'name');
+        const explicitDesc = flagStr(flags, 'desc') ?? flagStr(flags, 'description');
+        const explicitOwner = flagStr(flags, 'owner');
+        const explicitTags = flagList(flags, 'tags');
+        const catInput =
+          explicitName || explicitDesc || explicitOwner || explicitTags.length > 0
+            ? {
+                slug: rawSpec.includes(':') ? rawSpec.split(':')[0]!.trim() : rawSpec,
+                name: explicitName,
+                description: explicitDesc,
+                ownerId: explicitOwner,
+                tags: explicitTags
+              }
+            : rawSpec;
+
+        try {
+          if (profileTenantFlag && !agent.store.isInitialized()) {
+            const { entry, category } = addProfileCategory(profileTenantFlag, catInput, {
+              profileDir,
+              setAsDefault: flagBool(flags, 'primary') || flagBool(flags, 'default')
+            });
+            printOutput({ scope: 'profile', tenant: entry.tenant.slug, category, categories: entry.categories }, asJson);
+            return 0;
+          }
+          if (!requireInitialized(agent, workspace, asJson)) return 1;
+          const res = agent.addCategory(catInput, {
+            setPrimary: flagBool(flags, 'primary'),
+            saveToProfile: flagBool(flags, 'save-profile'),
+            profileDir,
+            harness: flagStr(flags, 'harness') ?? 'cli'
+          });
+          if (asJson) {
+            printOutput(res, true);
+          } else {
+            console.log(
+              `Added category to tenant "${res.tenant.slug}" (primary: ${res.stream.primaryCategory})`
+            );
+            console.log(
+              `  Categories: ${res.categories.map((c) => c.slug).join(', ')}`
+            );
+          }
+          return 0;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (sub === 'remove' || sub === 'rm') {
+        const rawSlug = positionals[1] ?? flagStr(flags, 'slug');
+        if (!rawSlug) {
+          printError('Usage: n1 category remove <slug> [--save-profile]', asJson);
+          return 1;
+        }
+        try {
+          if (profileTenantFlag && !agent.store.isInitialized()) {
+            const { entry } = removeProfileCategory(profileTenantFlag, rawSlug, { profileDir });
+            printOutput({ scope: 'profile', tenant: entry.tenant.slug, categories: entry.categories }, asJson);
+            return 0;
+          }
+          if (!requireInitialized(agent, workspace, asJson)) return 1;
+          const res = agent.removeCategory(rawSlug, {
+            saveToProfile: flagBool(flags, 'save-profile'),
+            profileDir,
+            harness: flagStr(flags, 'harness') ?? 'cli'
+          });
+          printOutput(
+            asJson
+              ? res
+              : `Removed category "${slugifyBridgeSlug(rawSlug)}". Remaining: ${res.categories.map((c) => c.slug).join(', ')} (primary: ${res.stream.primaryCategory})`,
+            asJson
+          );
+          return 0;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (sub === 'set-primary') {
+        const rawSlug = positionals[1] ?? flagStr(flags, 'slug');
+        if (!rawSlug) {
+          printError('Usage: n1 category set-primary <slug>', asJson);
+          return 1;
+        }
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        try {
+          const res = agent.setPrimaryCategory(rawSlug, {
+            harness: flagStr(flags, 'harness') ?? 'cli'
+          });
+          printOutput(
+            asJson
+              ? res
+              : `Primary category set to "${res.stream.primaryCategory}" for tenant "${res.tenant.slug}".`,
+            asJson
+          );
+          return 0;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      printError('Usage: n1 category <list|add|remove|set-primary> [options]', asJson);
+      return 1;
+    }
+
     case 'status': {
       if (!requireInitialized(agent, workspace, asJson)) return 1;
       const state = agent.getState();
       const head = agent.store.getHead();
       const daemonStatus = agent.daemon.getStatus();
       const bridgeStatus = agent.getBridgeStatus();
+      const tenantInfo = agent.getTenantConfig();
       const summary = {
         workspaceRoot: workspace,
+        tenant: tenantInfo.tenant
+          ? {
+              slug: tenantInfo.tenant.slug,
+              name: tenantInfo.tenant.name,
+              ownerId: tenantInfo.tenant.ownerId
+            }
+          : null,
+        categories: tenantInfo.categories.map((c) => c.slug),
+        primaryCategory: tenantInfo.stream?.primaryCategory ?? null,
+        bridgeManifestPath: tenantInfo.manifestPath,
+        bridgeManifestValid: tenantInfo.manifestValid,
         head,
         daemon: daemonStatus,
         bridge: {
@@ -478,6 +1030,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const localIntegrity = initialized ? agent.store.verifyIntegrity() : null;
       const daemon = initialized ? agent.daemon.getStatus() : null;
       const bridge = initialized ? agent.getBridgeStatus() : null;
+      const tenantInfo = initialized ? agent.getTenantConfig() : null;
       const config = initialized ? agent.store.readConfig() : null;
       const backends = {
         directory: Boolean(config?.persistence.directory?.enabled),
@@ -511,6 +1064,10 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         platform: process.platform,
         workspaceRoot: workspace,
         initialized,
+        tenant: tenantInfo?.tenant ?? null,
+        categories: tenantInfo?.categories.map((c) => c.slug) ?? [],
+        primaryCategory: tenantInfo?.stream?.primaryCategory ?? null,
+        bridgeManifestValid: tenantInfo?.manifestValid ?? false,
         gitAvailable: Boolean(gitVersion),
         gitVersion,
         isGitRepository: inGitRepo,
@@ -1217,6 +1774,19 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           printOutput(status, true);
         } else {
           console.log(`Number One Real-Time Bridge (${workspace})`);
+          if (status.tenant) {
+            console.log(`  Tenant: ${status.tenant.slug} (${status.tenant.name}, owner: ${status.tenant.ownerId})`);
+          }
+          if (status.categories && status.categories.length > 0) {
+            console.log(
+              `  Categories (Bridge Groups): ${status.categories
+                .map((c) => (c === status.primaryCategory ? `${c} [primary]` : c))
+                .join(', ')}`
+            );
+          }
+          if (status.manifestPath) {
+            console.log(`  Bridge Manifest: ${status.manifestPath}`);
+          }
           console.log(`  Running: ${status.running ? `yes (PID ${status.pid ?? 'in-process'})` : 'no (zero-daemon direct/MCP mode available)'}`);
           console.log(`  Stream Head: seq #${status.streamHeadSeq}`);
           console.log(`  Installed Version: v${status.currentVersion} (${status.packageName})`);
@@ -1547,8 +2117,87 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         return result.applied || result.dryRun ? 0 : 1;
       }
 
+      if (sub === 'push' || sub === 'verify-flow') {
+        const projectsDirs = flagList(flags, 'projects-dir');
+        const explicitProjects = flagList(flags, 'project');
+        const extraPositionals = positionals.slice(1).filter(Boolean);
+        const workspaces = [...explicitProjects, ...extraPositionals];
+        const hasExplicitScope = projectsDirs.length > 0 || workspaces.length > 0;
+        const maxDepth = parseNonNegativeIntFlag(flagStr(flags, 'max-depth'), 'max-depth', 4);
+        const batchSize = parsePositiveIntFlag(flagStr(flags, 'batch-size'), 'batch-size');
+        const timeoutMs = parsePositiveIntFlag(flagStr(flags, 'timeout-ms'), 'timeout-ms');
+
+        let report: BridgeFleetFlowReport;
+        try {
+          report = await verifyMultiProjectBridgeFlow({
+            bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url'),
+            token: flagStr(flags, 'token'),
+            principal: flagStr(flags, 'principal'),
+            allowPrivateHosts:
+              flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+            workspaces: hasExplicitScope ? workspaces : [workspace],
+            projectsDirs,
+            maxDepth,
+            batchSize,
+            timeoutMs,
+            noPush: sub === 'verify-flow' && flagBool(flags, 'no-push'),
+            liveProbe: flagBool(flags, 'live-probe'),
+            dryRun: flagBool(flags, 'dry-run')
+          });
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+
+        if (asJson) {
+          printOutput(report, true);
+        } else {
+          const statusLabel = report.ok ? 'PASS' : 'FAIL';
+          console.log(`Number One Bridge Flow Verification [${statusLabel}] -> ${report.bridgeUrl}`);
+          if (report.bridgeHealth) {
+            console.log(
+              `  Bridge Health: ${report.bridgeHealth.status} (${report.bridgeHealth.service}${report.bridgeHealth.version ? ` v${report.bridgeHealth.version}` : ''}, journal seq #${report.bridgeHealth.journalLastSeq})`
+            );
+          }
+          if (report.actor) {
+            console.log(
+              `  Authenticated As: ${report.actor.principalId} (${report.actor.isSystemAdmin ? 'system_admin' : report.actor.authMethod})`
+            );
+          }
+          console.log(
+            `  SSE Control Plane: ${report.sseSnapshotVerified ? `verified (${report.sseVisibleStreamCount} visible stream(s))` : 'NOT VERIFIED'}${
+              report.liveProbeVerified !== null
+                ? ` | Live Probe: ${report.liveProbeVerified ? 'PASSED' : 'FAILED'}`
+                : ''
+            }`
+          );
+          console.log(
+            `  Projects: ${report.syncedProjectsCount}/${report.discoveredProjectsCount} flowing (tenants created: ${report.totals.tenantsProvisioned}, groups created: ${report.totals.groupsProvisioned}, repos registered: ${report.totals.reposRegistered}, events accepted: ${report.totals.eventsAccepted}, dup: ${report.totals.eventsDuplicate})`
+          );
+          for (const p of report.projects) {
+            const mark = p.ok ? 'OK  ' : 'FAIL';
+            const probeInfo =
+              p.liveProbeReceivedViaSse === null
+                ? ''
+                : ` | probe=${p.liveProbeReceivedViaSse ? 'sse-ok' : 'missed'}`;
+            console.log(
+              `    [${mark}] ${p.tenantSlug}/${p.primaryCategory}/${p.repoSlug} — local=${p.localEventsTotal} remote=${p.remoteTotalEvents} chain=${p.remoteChainIntegrity ?? 'n/a'} sse=${p.inSseSnapshot ? 'yes' : 'no'}${probeInfo}`
+            );
+            for (const w of p.warnings) {
+              console.log(`           warning: ${w}`);
+            }
+            if (p.error) {
+              console.log(`           error: ${p.error}`);
+            }
+          }
+          for (const e of report.errors) {
+            console.log(`  Error: ${e}`);
+          }
+        }
+        return report.ok ? 0 : 2;
+      }
+
       printError(
-        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update> [options]',
+        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update|push|verify-flow> [options]',
         asJson
       );
       return 1;

@@ -8,6 +8,12 @@ import { sha256Hex } from '../core/hash.js';
 import { ReplayEngine } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import {
+  buildBridgeBootstrapManifest,
+  getBridgeManifestPath,
+  readBridgeBootstrapManifest,
+  writeBridgeBootstrapManifest
+} from '../core/tenant.js';
+import {
   DirectiveRecord,
   LessonRecord,
   ReleaseRecord,
@@ -303,16 +309,25 @@ export function buildBridgeEnvelope(
     bridgeId: string;
     workspaceId: string;
     workspaceName: string;
+    tenantSlug?: string;
+    primaryCategory?: string;
+    categories?: string[];
     state: WorkspaceProjection | null;
   }
 ): BridgeEnvelope {
   const classified = classifyEventTopic(event);
+  const tenantSlug = context.tenantSlug ?? context.state?.tenant?.slug;
+  const primaryCategory = context.primaryCategory ?? context.state?.stream?.primaryCategory;
+  const categories = context.categories ?? context.state?.stream?.categories;
   const envelope: BridgeEnvelope = {
     schemaVersion: 1,
     messageId: generateUlid(),
     bridgeId: context.bridgeId,
     workspaceId: context.workspaceId,
     workspaceName: context.workspaceName,
+    ...(tenantSlug ? { tenantSlug } : {}),
+    ...(primaryCategory ? { primaryCategory } : {}),
+    ...(categories && categories.length > 0 ? { categories } : {}),
     topic: classified.topic,
     eventType: event.type,
     seq: event.seq,
@@ -426,6 +441,9 @@ export function queryBridgeEnvelopes(
   const bridgeId = options.bridgeId ?? 'direct-query';
   const workspaceId = cfg?.workspaceId ?? 'unknown';
   const workspaceName = cfg?.workspaceName ?? path.basename(store.workspaceRoot);
+  const tenantSlug = cfg?.tenant?.slug ?? state.tenant?.slug;
+  const primaryCategory = cfg?.stream?.primaryCategory ?? state.stream?.primaryCategory;
+  const categories = cfg?.stream?.categories ?? state.stream?.categories;
 
   const out: BridgeEnvelope[] = [];
   for (const ev of events) {
@@ -435,6 +453,9 @@ export function queryBridgeEnvelopes(
       bridgeId,
       workspaceId,
       workspaceName,
+      tenantSlug,
+      primaryCategory,
+      categories,
       state
     });
     if (
@@ -473,6 +494,10 @@ export function syncBridgeLiveFeedFiles(
   }
 
   const now = new Date().toISOString();
+  const cfg = store.readConfig();
+  const tenant = state.tenant ?? cfg?.tenant ?? null;
+  const primaryCategory = state.stream?.primaryCategory ?? cfg?.stream?.primaryCategory ?? null;
+  const categories = state.stream?.categories ?? cfg?.stream?.categories ?? [];
   const currentVersion = getInstalledNumberOneVersion();
   const packageName = getInstalledPackageName();
   const activeLessons = Object.values(state.lessons)
@@ -493,6 +518,7 @@ export function syncBridgeLiveFeedFiles(
     {
       schemaVersion: 1,
       updatedAt: now,
+      ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
       streamHeadSeq: state.lastSeq,
       lessonCount: activeLessons.length,
       lessons: activeLessons
@@ -505,6 +531,7 @@ export function syncBridgeLiveFeedFiles(
     {
       schemaVersion: 1,
       updatedAt: now,
+      ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
       streamHeadSeq: state.lastSeq,
       packageName,
       currentVersion,
@@ -519,6 +546,12 @@ export function syncBridgeLiveFeedFiles(
     '# Number One — Real-Time Bridge Feed',
     '',
     `- Updated At: \`${now}\``,
+    ...(tenant
+      ? [
+          `- Tenant: \`${tenant.slug}\` (${tenant.name})`,
+          `- Categories (Bridge Groups): ${categories.map((c) => `\`${c}\`${c === primaryCategory ? ' (primary)' : ''}`).join(', ') || 'none'}`
+        ]
+      : []),
     `- Stream Sequence: \`#${state.lastSeq}\``,
     `- Installed Number One Version: \`v${currentVersion}\``,
     ''
@@ -706,9 +739,12 @@ export class StreamBridge {
       });
       this.tailer.start();
 
-      // 2. Write initial live feed snapshot for file-based harnesses
+      // 2. Write initial live feed snapshot & Bridge auto-provisioning manifest
       if (this.options.syncLiveFeed !== false && cfg?.bridge?.syncLiveFeed !== false) {
         syncBridgeLiveFeedFiles(this.store, this.replayEngine.getCurrentState());
+      }
+      if (cfg && cfg.bridge?.autoProvision !== false) {
+        writeBridgeBootstrapManifest(this.store, cfg);
       }
 
       // 3. Start local IPC Unix socket / named pipe server
@@ -933,10 +969,14 @@ export class StreamBridge {
 
   public getStatus(): BridgeStatus {
     const initialized = this.store.isInitialized();
+    const cfg = initialized ? this.store.readConfig() : null;
     const state = initialized ? this.replayEngine.getCurrentState() : null;
     const headSeq = initialized ? this.store.getHead().lastSeq : 0;
     const currentVersion = getInstalledNumberOneVersion();
     const packageName = getInstalledPackageName();
+    const tenant = state?.tenant ?? cfg?.tenant ?? null;
+    const primaryCategory = state?.stream?.primaryCategory ?? cfg?.stream?.primaryCategory ?? null;
+    const categories = state?.stream?.categories ?? cfg?.stream?.categories ?? [];
 
     // Merge in-memory subscribers with cross-process presence registry (MCP servers, CLI subscribers, etc.)
     const harnessMap = new Map<string, BridgeClientInfo>();
@@ -967,6 +1007,10 @@ export class StreamBridge {
       workspaceRoot: this.store.workspaceRoot,
       currentVersion,
       packageName,
+      tenant: tenant ? { slug: tenant.slug, name: tenant.name, ownerId: tenant.ownerId } : null,
+      primaryCategory,
+      categories,
+      manifestPath: getBridgeManifestPath(this.store),
       lastPropagatedSeq: this.lastPropagatedSeq,
       streamHeadSeq: headSeq,
       totalMessagesPropagated: this.totalMessagesPropagated,
@@ -991,13 +1035,27 @@ export class StreamBridge {
       bridgeId: this.bridgeId,
       workspaceId: cfg?.workspaceId ?? 'unknown',
       workspaceName: cfg?.workspaceName ?? path.basename(this.store.workspaceRoot),
+      tenantSlug: cfg?.tenant?.slug ?? state.tenant?.slug,
+      primaryCategory: cfg?.stream?.primaryCategory ?? state.stream?.primaryCategory,
+      categories: cfg?.stream?.categories ?? state.stream?.categories,
       state
     });
 
     this.lastPropagatedSeq = Math.max(this.lastPropagatedSeq, event.seq);
 
+    if (event.type === 'workspace.attached' && cfg && cfg.bridge?.autoProvision !== false) {
+      try {
+        writeBridgeBootstrapManifest(this.store, cfg);
+        this.writeEndpointFile();
+      } catch (err) {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+
     if (
-      (envelope.topic === 'lessons' || envelope.topic === 'updates') &&
+      (envelope.topic === 'lessons' ||
+        envelope.topic === 'updates' ||
+        event.type === 'workspace.attached') &&
       this.options.syncLiveFeed !== false &&
       cfg?.bridge?.syncLiveFeed !== false
     ) {
@@ -1048,6 +1106,12 @@ export class StreamBridge {
       procStartTicks: readProcStartTicks(process.pid),
       workspaceRoot: this.store.workspaceRoot,
       workspaceId: cfg?.workspaceId ?? 'unknown',
+      ...(cfg?.tenant?.slug ? { tenantSlug: cfg.tenant.slug } : {}),
+      ...(cfg?.stream?.primaryCategory ? { primaryCategory: cfg.stream.primaryCategory } : {}),
+      ...(cfg?.stream?.categories && cfg.stream.categories.length > 0
+        ? { categories: cfg.stream.categories }
+        : {}),
+      manifestPath: getBridgeManifestPath(this.store),
       startedAt: this.startedAt ?? new Date().toISOString(),
       socketPath: this.activeSocketPath,
       httpUrl: this.activeHttpUrl,
@@ -1249,6 +1313,11 @@ export class StreamBridge {
           clientId,
           workspaceId: cfg?.workspaceId ?? 'unknown',
           workspaceName: cfg?.workspaceName ?? path.basename(this.store.workspaceRoot),
+          ...(cfg?.tenant?.slug ? { tenantSlug: cfg.tenant.slug } : {}),
+          ...(cfg?.stream?.primaryCategory ? { primaryCategory: cfg.stream.primaryCategory } : {}),
+          ...(cfg?.stream?.categories && cfg.stream.categories.length > 0
+            ? { categories: cfg.stream.categories }
+            : {}),
           currentVersion,
           streamHeadSeq: this.store.isInitialized() ? this.store.getHead().lastSeq : 0,
           topics,
@@ -1430,11 +1499,27 @@ export class StreamBridge {
             ok: true,
             bridgeId: status.bridgeId,
             currentVersion: status.currentVersion,
+            tenant: status.tenant ?? null,
+            primaryCategory: status.primaryCategory ?? null,
+            categories: status.categories ?? [],
             streamHeadSeq: status.streamHeadSeq,
             connectedHarnessesCount: status.connectedHarnesses.length,
             latestRelease: status.latestRelease
           })
         );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/manifest') {
+        const cfg = this.store.readConfig();
+        if (!cfg) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Workspace not initialized' }));
+          return;
+        }
+        const manifest = readBridgeBootstrapManifest(this.store) ?? buildBridgeBootstrapManifest(this.store, cfg);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(manifest));
         return;
       }
 
@@ -1544,6 +1629,11 @@ export class StreamBridge {
           clientId,
           workspaceId: cfg?.workspaceId ?? 'unknown',
           workspaceName: cfg?.workspaceName ?? path.basename(this.store.workspaceRoot),
+          ...(cfg?.tenant?.slug ? { tenantSlug: cfg.tenant.slug } : {}),
+          ...(cfg?.stream?.primaryCategory ? { primaryCategory: cfg.stream.primaryCategory } : {}),
+          ...(cfg?.stream?.categories && cfg.stream.categories.length > 0
+            ? { categories: cfg.stream.categories }
+            : {}),
           currentVersion,
           streamHeadSeq: state.lastSeq,
           topics,

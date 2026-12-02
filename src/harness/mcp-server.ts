@@ -338,6 +338,12 @@ const MCP_TOOLS = [
         recordEvent: { type: 'boolean' }
       }
     }
+  },
+  {
+    name: 'get_bridge_manifest',
+    description:
+      'Returns the workspace Tenant, Categories (NumberOne Bridge Groups), Stream registration metadata, and verified Bridge Auto-Provisioning Manifest (.numberone/bridge/manifest.json).',
+    inputSchema: { type: 'object', properties: {} }
   }
 ];
 
@@ -379,6 +385,13 @@ const MCP_RESOURCES = [
     mimeType: 'application/json'
   },
   {
+    uri: 'numberone://bridge-manifest',
+    name: 'Number One Bridge Tenant & Categories Manifest',
+    description:
+      'Self-describing Tenant, Categories (Bridge Groups), and Stream registration manifest (.numberone/bridge/manifest.json) for zero-config NumberOne Bridge consumption',
+    mimeType: 'application/json'
+  },
+  {
     uri: 'numberone://whitepaper-status',
     name: 'Living Whitepaper Drift & Ledger Status',
     description: 'Live zero-drift verification report for the workspace living whitepaper and sealed proof ledger',
@@ -391,7 +404,8 @@ const SUBSCRIBABLE_RESOURCE_URIS = new Set<string>([
   'numberone://state',
   'numberone://lessons',
   'numberone://updates',
-  'numberone://bridge-status'
+  'numberone://bridge-status',
+  'numberone://bridge-manifest'
 ]);
 
 /**
@@ -487,16 +501,26 @@ export class NumberOneMcpServer {
       bridgeId: `mcp-relay-${this.clientId}`,
       workspaceId: cfg?.workspaceId ?? 'unknown',
       workspaceName: cfg?.workspaceName ?? path.basename(this.agent.workspaceRoot),
+      tenantSlug: cfg?.tenant?.slug ?? state.tenant?.slug,
+      primaryCategory: cfg?.stream?.primaryCategory ?? state.stream?.primaryCategory,
+      categories: cfg?.stream?.categories ?? state.stream?.categories,
       state
     });
 
-    if (envelope.topic === 'stream') return;
+    if (envelope.topic === 'stream' && event.type !== 'workspace.attached') return;
 
     this.lastDeliveredSeq = Math.max(this.lastDeliveredSeq, envelope.seq);
     this.refreshPresence();
 
     const affectedUris: string[] = [];
-    if (envelope.topic === 'lessons') {
+    if (event.type === 'workspace.attached') {
+      affectedUris.push(
+        'numberone://bridge-manifest',
+        'numberone://bridge-status',
+        'numberone://brief',
+        'numberone://state'
+      );
+    } else if (envelope.topic === 'lessons') {
       affectedUris.push('numberone://lessons', 'numberone://brief', 'numberone://state');
     } else if (envelope.topic === 'updates') {
       affectedUris.push(
@@ -731,6 +755,13 @@ export class NumberOneMcpServer {
         text: JSON.stringify(this.agent.getBridgeStatus(), null, 2)
       };
     }
+    if (uri === 'numberone://bridge-manifest') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(this.agent.getBridgeManifest({ writeIfMissing: false }), null, 2)
+      };
+    }
     if (uri === 'numberone://whitepaper-status') {
       const status = this.agent.verifyWhitepaper();
       return { uri, mimeType: 'application/json', text: JSON.stringify(status, null, 2) };
@@ -962,6 +993,9 @@ export class NumberOneMcpServer {
           harness: this.clientHarness
         });
       }
+
+      case 'get_bridge_manifest':
+        return this.agent.getBridgeManifest({ writeIfMissing: false });
 
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

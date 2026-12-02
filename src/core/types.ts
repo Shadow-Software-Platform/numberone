@@ -343,9 +343,91 @@ export interface ReleaseRecord {
   appliedEventId?: string;
 }
 
+export interface TenantDefinition {
+  slug: string;
+  name: string;
+  description: string;
+  ownerId: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CategoryDefinition {
+  slug: string;
+  name: string;
+  description: string;
+  ownerId?: string;
+  tags: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface StreamRegistrationConfig {
+  slug: string;
+  name: string;
+  description: string;
+  ownerId: string;
+  primaryCategory: string;
+  categories: string[];
+  defaultBranch: string;
+  remoteUrl?: string;
+  tags: string[];
+}
+
+export interface BridgeBootstrapManifest {
+  schemaVersion: 1;
+  contract: 'numberone-bridge-bootstrap/v1';
+  generatedAt: string;
+  manifestDigest: string;
+  workspace: {
+    workspaceId: string;
+    workspaceName: string;
+    workspaceRoot: string;
+    eventsDir: string;
+    headPath: string;
+    configPath: string;
+  };
+  tenant: TenantDefinition;
+  categories: CategoryDefinition[];
+  stream: StreamRegistrationConfig & {
+    workspaceId: string;
+  };
+  bridgeBootstrap: {
+    autoCreateTenant: boolean;
+    autoCreateGroups: boolean;
+    autoRegisterRepo: boolean;
+    bridgeUrl: string | null;
+    tenant: {
+      slug: string;
+      name: string;
+      description: string;
+      ownerId: string;
+    };
+    groups: Array<{
+      slug: string;
+      name: string;
+      description: string;
+      ownerId: string;
+    }>;
+    repo: {
+      groupSlug: string;
+      slug: string;
+      name: string;
+      description: string;
+      ownerId: string;
+      workspaceId: string;
+      defaultBranch: string;
+      remoteUrl?: string;
+      tags: string[];
+    };
+  };
+}
+
 export interface BridgeConfig {
   enabled: boolean;
   socketPath?: string;
+  remoteUrl?: string;
+  autoProvision?: boolean;
   http?: {
     enabled: boolean;
     host: string;
@@ -382,6 +464,9 @@ export interface WorkspaceProjection {
   sessionsSeen: string[];
   currentBranch: string | null;
   lastCommitSha: string | null;
+  tenant: TenantDefinition | null;
+  categories: CategoryDefinition[];
+  stream: StreamRegistrationConfig | null;
   files: Record<string, FileHistoryRecord>;
   lessons: Record<string, LessonRecord>;
   decisions: Record<string, DecisionRecord>;
@@ -431,6 +516,9 @@ export interface NumberOneConfig {
   workspaceName: string;
   attachedAt: string;
   authoritativeMode: 'strict' | 'advisory';
+  tenant?: TenantDefinition;
+  categories?: CategoryDefinition[];
+  stream?: StreamRegistrationConfig;
   watcher: {
     debounceMs: number;
     ignore: string[];

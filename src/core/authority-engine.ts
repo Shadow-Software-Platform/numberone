@@ -504,12 +504,23 @@ export class AuthorityEngine {
     const unresolvedCrashes = state.crashes.filter((c) => !c.resolvedByEventId);
     const activeDecisions = Object.values(state.decisions).filter((d) => d.status === 'active');
 
+    const cfg = this.store.isInitialized() ? this.store.readConfig() : null;
+    const tenant = state.tenant ?? cfg?.tenant ?? null;
+    const stream = state.stream ?? cfg?.stream ?? null;
+    const categories = state.categories.length > 0 ? state.categories : (cfg?.categories ?? []);
+
     const lines: string[] = [
       `# Number One — System of Record Brief`,
       '',
       `Precedence: SoR Invariants & Directives supersede local session context on conflict.`,
       '',
       `- Workspace: \`${state.workspaceRoot}\``,
+      ...(tenant
+        ? [
+            `- Tenant: \`${tenant.slug}\` (${tenant.name}, owner: \`${tenant.ownerId}\`)`,
+            `- Categories (Bridge Groups): ${categories.map((c) => `\`${c.slug}\`${stream?.primaryCategory === c.slug ? ' (primary)' : ''}`).join(', ') || 'none'}`
+          ]
+        : []),
       `- Stream Position: seq #${state.lastSeq} (\`${state.lastEventHash.slice(0, 12)}\`)`,
       `- Branch / Commit: \`${state.currentBranch ?? 'unknown'}\` @ \`${state.lastCommitSha?.slice(0, 8) ?? 'none'}\``,
       `- Files Tracked: ${Object.values(state.files).filter((f) => f.status === 'exists').length}`,

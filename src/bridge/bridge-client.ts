@@ -288,6 +288,9 @@ export class BridgeClient {
           bridgeId,
           workspaceId: cfg?.workspaceId ?? 'unknown',
           workspaceName: cfg?.workspaceName ?? path.basename(this.store.workspaceRoot),
+          tenantSlug: cfg?.tenant?.slug ?? state.tenant?.slug,
+          primaryCategory: cfg?.stream?.primaryCategory ?? state.stream?.primaryCategory,
+          categories: cfg?.stream?.categories ?? state.stream?.categories,
           state
         });
         if (

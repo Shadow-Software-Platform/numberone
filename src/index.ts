@@ -8,6 +8,8 @@ export * from './core/lesson-engine.js';
 export * from './core/authority-engine.js';
 export * from './core/documentary.js';
 export * from './core/whitepaper.js';
+export * from './core/tenant.js';
+export * from './core/tenant-wizard.js';
 
 // Distributed Persistence Layer (.numberone + Directory/Worktree + GitHub + Jira)
 export * from './persistence/types.js';
@@ -47,6 +49,7 @@ export * from './bridge/release-monitor.js';
 export * from './bridge/stream-bridge.js';
 export * from './bridge/daemon.js';
 export * from './bridge/bridge-client.js';
+export * from './bridge/remote-bridge-sync.js';
 
 // Security, Resilience & Durability Utilities
 export * from './utils/redactor.js';

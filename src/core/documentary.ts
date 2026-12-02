@@ -82,6 +82,12 @@ export function buildWorkspaceDocumentary(
     `> Curated by **Number One** (Event-Sourced System of Record)`,
     '',
     `## Overview`,
+    ...(state.tenant
+      ? [
+          `- **Tenant**: \`${state.tenant.slug}\` (${state.tenant.name})`,
+          `- **Categories (Bridge Groups)**: ${state.categories.map((c) => `\`${c.slug}\`${state.stream?.primaryCategory === c.slug ? ' (primary)' : ''}`).join(', ') || 'none'}`
+        ]
+      : []),
     `- **Total Atomic Events**: ${events.length}`,
     `- **Harnesses Spanned**: ${state.harnessesSeen.join(', ') || 'none'}`,
     `- **Sessions Spanned**: ${state.sessionsSeen.length}`,

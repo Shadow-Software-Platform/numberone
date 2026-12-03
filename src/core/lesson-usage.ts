@@ -336,8 +336,8 @@ export function evaluateEventAgainstLessons(
     targetPaths: event.affectedPaths,
     tags: event.tags
   };
-  let surface: LessonTriggerSurface = options.defaultSurface ?? 'watcher';
-  let contextExcerpt = event.summary;
+  let surface: LessonTriggerSurface;
+  let contextExcerpt: string;
 
   switch (event.type) {
     case 'fs.created':

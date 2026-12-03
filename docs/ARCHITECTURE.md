@@ -33,11 +33,11 @@ Mutable distributed sync metadata (`storageManifest.remotes`) is intentionally e
 
 ## 2. Distributed Yet Integral Persistence
 
-| Event Category | `.numberone/` Local Stream | GitHub Adapter | Jira Scrum Adapter |
-|---|---|---|---|
-| `issue.*`, `lesson.*`, `decision.*`, `directive.*` | Canonical event + hash chain | Issue + Labels + Milestone + Projects v2 item + embedded `<!-- numberone:event -->` | Epic/Story/Bug/Task + Active Sprint + Officer Component + `numberone.event` Entity Property + Issue Links |
-| `crew.opinion`, `crew.challenge`, `crew.consensus`, `issue.resolved`, `chat.thinking` | Canonical event | Threaded Comment + Issue close/reopen | ADF Comment + Workflow Transition |
-| `fs.*`, raw unified diffs, full stdout/stderr, binary dumps | Canonical event + content-addressed `n1://fallback/<sha256>` blob | Referenced via `n1://fallback/<sha256>` pointers | Referenced via `n1://fallback/<sha256>` pointers in Entity Properties |
+| Event Category | `.numberone/` Local Stream | Git Stream Ref (`refs/numberone/stream`) | GitHub Issues / Projects v2 Adapter | Jira Scrum Adapter |
+|---|---|---|---|---|
+| `issue.opened`, `issue.updated`, `issue.resolved`, `issue.reopened` | Canonical event + hash chain | Persisted natively in Git via `git fast-import` (zero working-tree / branch changes) | Issue + Labels + Milestone + Projects v2 item + Threaded Comments / Close / Reopen (strictly capped at 65,536 chars with overflow blobs in `.numberone`) | Epic/Story/Bug/Task + Active Sprint + Officer Component + `numberone.event` Entity Property + Issue Links |
+| `lesson.*`, `decision.recorded`, `directive.*`, `crew.*`, `git.*`, `exec.*`, `workspace.*`, `chat.*` | Canonical event + hash chain | Persisted natively in Git (`streams/<workspaceId>/events/...`) & pushed to remote ref | Reserved for `issue.*` by default (`issueSyncMode: 'issues-only'`, preventing Issue tracker pollution; optional `governance` opt-in) | Synced per Jira adapter mapping |
+| `fs.*`, raw unified diffs, full stdout/stderr, binary dumps | Canonical event + content-addressed `n1://fallback/<sha256>` blob | Persisted natively in Git (`streams/<workspaceId>/blobs/...`, bounded by `maxBlobBytes`) | Referenced via `n1://fallback/<sha256>` pointers | Referenced via `n1://fallback/<sha256>` pointers in Entity Properties |
 
 ## 3. Real-Time Bridge Propagation (Lessons & Number One Updates)
 

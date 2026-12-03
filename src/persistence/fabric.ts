@@ -3,13 +3,20 @@ import { StreamStore } from '../core/stream-store.js';
 import { NumberOneConfig, StreamEvent } from '../core/types.js';
 import { atomicWriteJsonSync, readJsonSafe } from '../utils/fs-helpers.js';
 import { withFileLockAsync } from '../utils/lock.js';
+import { isGitRepository } from '../watchers/git-hooks.js';
 import { DirectoryPersistenceAdapter } from './directory-adapter.js';
+import { DEFAULT_GIT_STREAM_REF, GitPersistenceAdapter } from './git-adapter.js';
 import { GitHubPersistenceAdapter } from './github-adapter.js';
 import { JiraPersistenceAdapter } from './jira-adapter.js';
 import {
   DistributedIntegrityReport,
+  PermanentSyncError,
   PersistenceAdapter,
+  PushBatchContext,
+  PushEventContext,
+  PushEventOutcome,
   SyncLedger,
+  SyncLedgerEntry,
   SyncPullReport,
   SyncPushReport
 } from './types.js';
@@ -24,11 +31,35 @@ function createEmptyLedger(): SyncLedger {
   };
 }
 
+function classifyPermanentSyncError(err: unknown): { permanent: boolean; reason: string } {
+  if (err instanceof PermanentSyncError) {
+    return { permanent: true, reason: err.fallbackReason || 'remoteRejected' };
+  }
+  if (err && typeof err === 'object' && (err as { permanent?: unknown }).permanent === true) {
+    const r = (err as { fallbackReason?: unknown }).fallbackReason;
+    return { permanent: true, reason: typeof r === 'string' && r ? r : 'remoteRejected' };
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    if (
+      /\(422\)/.test(msg) &&
+      /body.*too long|maximum is 65536|validation failed|CONTENT_LIMIT_EXCEEDED|too large/i.test(msg)
+    ) {
+      return { permanent: true, reason: 'oversizedPayload' };
+    }
+    if (/\(413\)/.test(msg)) {
+      return { permanent: true, reason: 'payloadTooLarge' };
+    }
+  }
+  return { permanent: false, reason: '' };
+}
+
 /**
  * Distributed Persistence Fabric coordinating `.numberone/` local stream + fallback blobs
- * with external Scrum/Issue stores (Directory/Worktree, GitHub Projects/Issues, Jira Scrum).
- * Uses cross-process locking (`sync/.sync.lock`) and per-event ledger checkpointing to
- * prevent duplicate remote issues under concurrency or mid-sync crash recovery.
+ * with native Git stream refs (`refs/numberone/stream`) and external Scrum/Issue stores
+ * (Directory/Worktree, GitHub Issues/Projects v2, Jira Scrum).
+ * Uses cross-process locking (`sync/.sync.lock`) and per-event / atomic batch ledger
+ * checkpointing to prevent duplicate remote mutations under concurrency or crash recovery.
  */
 export class PersistenceFabric {
   private readonly store: StreamStore;
@@ -56,6 +87,41 @@ export class PersistenceFabric {
         this.adapters.push(new DirectoryPersistenceAdapter(config.persistence.directory));
       } catch {
         // Ignore malformed directory adapter config rather than crashing initialization
+      }
+    }
+    if (config.persistence.git?.enabled) {
+      try {
+        this.adapters.push(
+          new GitPersistenceAdapter({
+            ...config.persistence.git,
+            workspaceRoot: this.store.workspaceRoot,
+            workspaceId: config.workspaceId
+          })
+        );
+      } catch {
+        // Ignore malformed git stream adapter config rather than crashing initialization
+      }
+    } else if (
+      config.persistence.git === undefined &&
+      config.persistence.github?.enabled &&
+      config.persistence.github.persistStreamInGit !== false &&
+      isGitRepository(this.store.workspaceRoot)
+    ) {
+      // Automatically persist the full Number One stream in Git (`refs/numberone/stream`)
+      // alongside GitHub Issues sync so stream/telemetry events never pollute GitHub Issues.
+      try {
+        this.adapters.push(
+          new GitPersistenceAdapter({
+            enabled: true,
+            workspaceRoot: this.store.workspaceRoot,
+            workspaceId: config.workspaceId,
+            ref: config.persistence.github.gitStreamRef ?? DEFAULT_GIT_STREAM_REF,
+            remote: config.persistence.github.gitRemote ?? 'origin',
+            pushRemote: config.persistence.github.pushGitStream ?? true
+          })
+        );
+      } catch {
+        // Ignore invalid auto-paired git stream config rather than crashing initialization
       }
     }
     if (config.persistence.github?.enabled) {
@@ -107,13 +173,27 @@ export class PersistenceFabric {
     atomicWriteJsonSync(this.ledgerPath, ledger, 0o600);
   }
 
+  private getOrCreateLedgerEntry(ledger: SyncLedger, ev: StreamEvent): SyncLedgerEntry {
+    return (
+      ledger.events[ev.id] ?? {
+        eventId: ev.id,
+        seq: ev.seq,
+        eventHash: ev.hash,
+        remotes: {},
+        fallbackOnlyFields: [],
+        fallbackOnlyFieldsByBackend: {},
+        updatedAt: new Date().toISOString()
+      }
+    );
+  }
+
   public async syncPush(): Promise<SyncPushReport[]> {
     return withFileLockAsync(this.syncLockPath, async () => {
       const reports: SyncPushReport[] = [];
       const ledger = this.readLedger();
       const events = this.store.readAllEvents();
-      const workspaceName =
-        this.store.readConfig()?.workspaceName ?? path.basename(this.store.workspaceRoot);
+      const cfg = this.store.readConfig();
+      const workspaceName = cfg?.workspaceName ?? path.basename(this.store.workspaceRoot);
 
       for (const adapter of this.adapters) {
         if (!adapter.isConfigured()) {
@@ -137,8 +217,9 @@ export class PersistenceFabric {
           syncedUpToSeq: ledger.lastSyncedSeqByBackend[adapter.backend] ?? 0
         };
 
-        let sawFailure = false;
-        const failedEntityKeys = new Set<string>();
+        let sawRetryableFailure = false;
+        const retryablyFailedEntityKeys = new Set<string>();
+        const permanentlyFailedEntityKeys = new Set<string>();
 
         const resolveEntityKeyForEvent = (ev: StreamEvent): string | null => {
           const p = ev.payload;
@@ -149,50 +230,111 @@ export class PersistenceFabric {
           return ev.correlationId ? `corr:${ev.correlationId}` : null;
         };
 
-        for (const ev of events) {
+        const isAlreadySynced = (ev: StreamEvent): boolean =>
+          ledger.events[ev.id]?.remotes[adapter.backend]?.syncedHash === ev.hash;
+
+        const isAlreadyPermanentFallback = (ev: StreamEvent): boolean => {
           const existingEntry = ledger.events[ev.id];
-          if (existingEntry?.remotes[adapter.backend]?.syncedHash === ev.hash) {
-            if (!sawFailure) report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
+          if (!existingEntry || existingEntry.eventHash !== ev.hash) return false;
+          const backendFallbackFields = existingEntry.fallbackOnlyFieldsByBackend
+            ? (existingEntry.fallbackOnlyFieldsByBackend[adapter.backend] ?? [])
+            : (existingEntry.fallbackOnlyFields ?? []);
+          return backendFallbackFields.includes('fullEvent');
+        };
+
+        const pendingEvents = events.filter(
+          (ev) => !isAlreadySynced(ev) && !isAlreadyPermanentFallback(ev)
+        );
+
+        const baseContext: PushEventContext = {
+          ledger,
+          workspaceName,
+          workspaceId: cfg?.workspaceId,
+          workspaceRoot: this.store.workspaceRoot,
+          getBlobUtf8: (sha) => this.store.readBlobUtf8(sha),
+          getBlobBuffer: (sha) => this.store.readBlob(sha),
+          storeFallbackBlob: (key, content, contentType) =>
+            this.store.storeBlob(key, content, contentType)
+        };
+        const batchContext: PushBatchContext = {
+          ...baseContext,
+          pendingEvents
+        };
+
+        const usesBatchCommit = typeof adapter.commitPushBatch === 'function';
+        const stagedMutations: Array<{ ev: StreamEvent; outcome: PushEventOutcome }> = [];
+
+        if (adapter.beginPushBatch) {
+          try {
+            await adapter.beginPushBatch(batchContext);
+          } catch (err) {
+            report.failedCount++;
+            report.errors.push(
+              `Batch init for ${adapter.name} failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+            reports.push(report);
             continue;
           }
-          const backendFallbackFields = existingEntry?.fallbackOnlyFieldsByBackend
-            ? (existingEntry.fallbackOnlyFieldsByBackend[adapter.backend] ?? [])
-            : (existingEntry?.fallbackOnlyFields ?? []);
-          if (
-            existingEntry &&
-            backendFallbackFields.includes('fullEvent') &&
-            ev.seq <= (ledger.lastSyncedSeqByBackend[adapter.backend] ?? 0)
-          ) {
+        }
+
+        for (const ev of events) {
+          if (isAlreadySynced(ev) || isAlreadyPermanentFallback(ev)) {
+            if (!sawRetryableFailure) {
+              report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
+              ledger.lastSyncedSeqByBackend[adapter.backend] = report.syncedUpToSeq;
+            }
             continue;
           }
 
           const entityKey = resolveEntityKeyForEvent(ev);
-          if (entityKey && failedEntityKeys.has(entityKey)) {
-            // Skip dependent events whose parent entity failed in this run so we never create orphan issues
-            sawFailure = true;
+          if (!usesBatchCommit && entityKey && retryablyFailedEntityKeys.has(entityKey)) {
+            // Skip dependent events whose parent entity failed transiently so we never create orphan issues
+            sawRetryableFailure = true;
+            continue;
+          }
+          if (!usesBatchCommit && entityKey && permanentlyFailedEntityKeys.has(entityKey)) {
+            // Parent entity was permanently rejected; route dependent event to .numberone fallback without stalling watermark
+            const entry = this.getOrCreateLedgerEntry(ledger, ev);
+            const fallbackTags = ['fullEvent', 'parentRejected'];
+            entry.fallbackOnlyFieldsByBackend = entry.fallbackOnlyFieldsByBackend ?? {};
+            entry.fallbackOnlyFieldsByBackend[adapter.backend] = Array.from(
+              new Set([
+                ...(entry.fallbackOnlyFieldsByBackend[adapter.backend] ?? []),
+                ...fallbackTags
+              ])
+            );
+            entry.fallbackOnlyFields = Array.from(
+              new Set([...entry.fallbackOnlyFields, ...fallbackTags])
+            );
+            entry.updatedAt = new Date().toISOString();
+            ledger.events[ev.id] = entry;
+            report.fallbackOnlyCount++;
+            if (!sawRetryableFailure) {
+              report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
+              ledger.lastSyncedSeqByBackend[adapter.backend] = report.syncedUpToSeq;
+            }
             continue;
           }
 
           try {
-            const outcome = await adapter.pushEvent(ev, {
-              ledger,
-              workspaceName,
-              getBlobUtf8: (sha) => this.store.readBlobUtf8(sha)
-            });
+            const outcome = await adapter.pushEvent(ev, baseContext);
 
-            const entry = ledger.events[ev.id] ?? {
-              eventId: ev.id,
-              seq: ev.seq,
-              eventHash: ev.hash,
-              remotes: {},
-              fallbackOnlyFields: [],
-              fallbackOnlyFieldsByBackend: {},
-              updatedAt: new Date().toISOString()
-            };
+            if (outcome.deferred) {
+              continue;
+            }
 
+            if (usesBatchCommit && outcome.synced && outcome.ref) {
+              stagedMutations.push({ ev, outcome });
+              continue;
+            }
+
+            const entry = this.getOrCreateLedgerEntry(ledger, ev);
             entry.fallbackOnlyFieldsByBackend = entry.fallbackOnlyFieldsByBackend ?? {};
             entry.fallbackOnlyFieldsByBackend[adapter.backend] = Array.from(
-              new Set([...(entry.fallbackOnlyFieldsByBackend[adapter.backend] ?? []), ...outcome.fallbackFields])
+              new Set([
+                ...(entry.fallbackOnlyFieldsByBackend[adapter.backend] ?? []),
+                ...outcome.fallbackFields
+              ])
             );
             entry.fallbackOnlyFields = Array.from(
               new Set([...entry.fallbackOnlyFields, ...outcome.fallbackFields])
@@ -212,7 +354,7 @@ export class PersistenceFabric {
             }
 
             ledger.events[ev.id] = entry;
-            if (!sawFailure) {
+            if (!sawRetryableFailure) {
               report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
               ledger.lastSyncedSeqByBackend[adapter.backend] = report.syncedUpToSeq;
             }
@@ -222,11 +364,87 @@ export class PersistenceFabric {
               this.writeLedger(ledger);
             }
           } catch (err) {
-            sawFailure = true;
-            if (entityKey) failedEntityKeys.add(entityKey);
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const perm = classifyPermanentSyncError(err);
             report.failedCount++;
+            report.errors.push(`Event #${ev.seq} (${ev.id}): ${errMsg}`);
+
+            if (perm.permanent) {
+              if (entityKey) permanentlyFailedEntityKeys.add(entityKey);
+              // Permanently rejected payload (e.g. HTTP 422 body-too-long / validation failure):
+              // preserve in .numberone fallback so a single oversized/unpushable event never
+              // permanently stalls `syncedUpToSeq` for the rest of the stream.
+              const entry = this.getOrCreateLedgerEntry(ledger, ev);
+              const fallbackTags = ['fullEvent', perm.reason];
+              entry.fallbackOnlyFieldsByBackend = entry.fallbackOnlyFieldsByBackend ?? {};
+              entry.fallbackOnlyFieldsByBackend[adapter.backend] = Array.from(
+                new Set([
+                  ...(entry.fallbackOnlyFieldsByBackend[adapter.backend] ?? []),
+                  ...fallbackTags
+                ])
+              );
+              entry.fallbackOnlyFields = Array.from(
+                new Set([...entry.fallbackOnlyFields, ...fallbackTags])
+              );
+              entry.updatedAt = new Date().toISOString();
+              ledger.events[ev.id] = entry;
+              ledger.rejectedEventsByBackend = ledger.rejectedEventsByBackend ?? {};
+              ledger.rejectedEventsByBackend[adapter.backend] =
+                ledger.rejectedEventsByBackend[adapter.backend] ?? {};
+              ledger.rejectedEventsByBackend[adapter.backend]![ev.id] = {
+                seq: ev.seq,
+                reason: perm.reason,
+                error: errMsg,
+                rejectedAt: entry.updatedAt
+              };
+              report.fallbackOnlyCount++;
+              if (!sawRetryableFailure) {
+                report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
+                ledger.lastSyncedSeqByBackend[adapter.backend] = report.syncedUpToSeq;
+              }
+              this.writeLedger(ledger);
+            } else {
+              if (entityKey) retryablyFailedEntityKeys.add(entityKey);
+              sawRetryableFailure = true;
+            }
+          }
+        }
+
+        if (usesBatchCommit && adapter.commitPushBatch) {
+          try {
+            const batchResult = await adapter.commitPushBatch(batchContext);
+            for (const { ev, outcome } of stagedMutations) {
+              const finalRef = batchResult?.updatedRefsByEventId?.[ev.id] ?? outcome.ref!;
+              const entry = this.getOrCreateLedgerEntry(ledger, ev);
+              entry.fallbackOnlyFieldsByBackend = entry.fallbackOnlyFieldsByBackend ?? {};
+              entry.fallbackOnlyFieldsByBackend[adapter.backend] = Array.from(
+                new Set([
+                  ...(entry.fallbackOnlyFieldsByBackend[adapter.backend] ?? []),
+                  ...outcome.fallbackFields
+                ])
+              );
+              entry.fallbackOnlyFields = Array.from(
+                new Set([...entry.fallbackOnlyFields, ...outcome.fallbackFields])
+              );
+              entry.remotes[adapter.backend] = finalRef;
+              entry.updatedAt = new Date().toISOString();
+              ledger.events[ev.id] = entry;
+              this.store.attachRemoteRef(ev.id, adapter.backend, finalRef);
+              if (outcome.entityKey) {
+                ledger.entities[outcome.entityKey] = ledger.entities[outcome.entityKey] ?? {};
+                ledger.entities[outcome.entityKey]![adapter.backend] = finalRef;
+              }
+              report.pushedCount++;
+              if (!sawRetryableFailure) {
+                report.syncedUpToSeq = Math.max(report.syncedUpToSeq, ev.seq);
+                ledger.lastSyncedSeqByBackend[adapter.backend] = report.syncedUpToSeq;
+              }
+            }
+          } catch (batchErr) {
+            sawRetryableFailure = true;
+            report.failedCount += Math.max(1, stagedMutations.length);
             report.errors.push(
-              `Event #${ev.seq} (${ev.id}): ${err instanceof Error ? err.message : String(err)}`
+              `Batch commit for ${adapter.name} failed: ${batchErr instanceof Error ? batchErr.message : String(batchErr)}`
             );
           }
         }

@@ -23,6 +23,13 @@ import { NumberOneMcpServer } from './harness/mcp-server.js';
 import { NumberOneAgent } from './harness/number-one.js';
 import { installHarnessShims } from './harness/shims.js';
 import { HarnessHookEventName } from './harness/subprocess-bridge.js';
+import {
+  DEFAULT_GIT_STREAM_REF,
+  DEFAULT_GIT_STREAM_REMOTE,
+  validateGitRefName,
+  validateGitRemoteName
+} from './persistence/git-adapter.js';
+import { GitHubIssueSyncMode } from './persistence/github-adapter.js';
 import { atomicWriteFileSync, atomicWriteJsonSync, readTextFileSafe } from './utils/fs-helpers.js';
 import { resolveScopedEnvVar } from './utils/http.js';
 import { redactObjectDeep, redactSecrets } from './utils/redactor.js';
@@ -84,11 +91,15 @@ const BOOLEAN_FLAGS = new Set([
   'push-bridge',
   'inject-stdin',
   'with-hooks',
-  'write'
+  'write',
+  'git-stream',
+  'no-git-push',
+  'no-git-stream'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
 const VALID_GIT_HOOKS = new Set<string>(['post-commit', 'post-checkout', 'post-merge', 'pre-push']);
+const VALID_GITHUB_ISSUE_MODES = new Set<string>(['issues-only', 'governance', 'all-legacy']);
 const VALID_SEVERITIES = new Set<string>(['low', 'medium', 'high', 'critical']);
 const VALID_DIRECTIVE_SEVERITIES = new Set<string>(['advisory', 'mandatory', 'blocking']);
 const VALID_ISSUE_KINDS = new Set<string>([
@@ -506,7 +517,7 @@ REAL-TIME BRIDGE & NUMBER ONE UPDATES:
                          Verify all discovered project streams are flowing to Bridge (REST + SSE + hash chain)
 
 DISTRIBUTED PERSISTENCE & HARNESS INTEGRATION:
-  sync [push|pull|both]  Sync distributed stream with GitHub Issues/Projects v2 & Jira Scrum
+  sync [push|pull|both]  Sync stream natively to Git (refs/numberone/stream) & Scrum items (issue.*) to GitHub/Jira
   shims                  Install/refresh AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json
   shell-hook [bash|zsh]  Print shell hook for capturing terminal crashes automatically
   mcp                    Start JSON-RPC 2.0 MCP Server on stdio (with real-time Bridge push)
@@ -577,8 +588,91 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       let saveToProfile = flagBool(flags, 'save-profile');
       let setAsDefaultProfileTenant = flagBool(flags, 'default-tenant') || flagBool(flags, 'default');
 
+      const existingConfigForPersistence = agent.store.isInitialized() ? agent.store.readConfig() : null;
+      const persistenceOverride: NonNullable<Parameters<NumberOneAgent['attach']>[0]>['config'] = {};
+      const persistenceCfg: NonNullable<NonNullable<Parameters<NumberOneAgent['attach']>[0]>['config']>['persistence'] = {
+        ...(existingConfigForPersistence?.persistence ?? {})
+      };
+      let hasPersistenceOverride = false;
+
+      const dirScrum = flagStr(flags, 'directory-scrum');
+      if (dirScrum) {
+        persistenceCfg.directory = {
+          enabled: true,
+          targetDir: path.resolve(workspace, dirScrum),
+          projectKey: flagStr(flags, 'project-key') ?? persistenceCfg.directory?.projectKey
+        };
+        hasPersistenceOverride = true;
+      }
+
+      const gitStreamFlag = flagBool(flags, 'git-stream');
+      const noGitStreamFlag = flagBool(flags, 'no-git-stream');
+      const gitRefFlag = flagStr(flags, 'git-ref');
+      const gitRemoteFlag = flagStr(flags, 'git-remote');
+      const noGitPushFlag = flagBool(flags, 'no-git-push');
+      if (gitStreamFlag || gitRefFlag || gitRemoteFlag || noGitPushFlag || noGitStreamFlag) {
+        try {
+          const validatedRef = gitRefFlag ? validateGitRefName(gitRefFlag) : persistenceCfg.git?.ref ?? DEFAULT_GIT_STREAM_REF;
+          const validatedRemote =
+            gitRemoteFlag !== undefined
+              ? validateGitRemoteName(gitRemoteFlag)
+              : persistenceCfg.git?.remote ?? DEFAULT_GIT_STREAM_REMOTE;
+          persistenceCfg.git = {
+            ...(persistenceCfg.git ?? {}),
+            enabled: noGitStreamFlag ? false : true,
+            ref: validatedRef,
+            remote: validatedRemote,
+            pushRemote: noGitPushFlag ? false : persistenceCfg.git?.pushRemote ?? true
+          };
+          hasPersistenceOverride = true;
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      const ghRepoSpec = flagStr(flags, 'github');
+      const ghProjectNum = parsePositiveIntFlag(flagStr(flags, 'github-project'), 'github-project');
+      const ghIssuesModeRaw = flagStr(flags, 'github-issues-mode');
+      const ghIssuesMode = ghIssuesModeRaw
+        ? assertEnumFlag<GitHubIssueSyncMode>(
+            ghIssuesModeRaw,
+            VALID_GITHUB_ISSUE_MODES,
+            'github-issues-mode',
+            'issues-only'
+          )
+        : undefined;
+      if (ghRepoSpec || ghProjectNum !== undefined || ghIssuesMode !== undefined) {
+        let owner = persistenceCfg.github?.owner ?? '';
+        let repo = persistenceCfg.github?.repo ?? '';
+        if (ghRepoSpec) {
+          const parts = ghRepoSpec.split('/');
+          if (parts.length !== 2 || !parts[0] || !parts[1]) {
+            throw new CliInputError(`Invalid --github value "${ghRepoSpec}". Expected "owner/repo".`);
+          }
+          owner = parts[0];
+          repo = parts[1];
+        }
+        if (!owner || !repo) {
+          throw new CliInputError('Configuring GitHub persistence requires --github <owner/repo>.');
+        }
+        persistenceCfg.github = {
+          ...(persistenceCfg.github ?? {}),
+          enabled: true,
+          owner,
+          repo,
+          ...(ghProjectNum !== undefined ? { projectNumber: ghProjectNum } : {}),
+          ...(ghIssuesMode !== undefined ? { issueSyncMode: ghIssuesMode } : {}),
+          ...(noGitStreamFlag ? { persistStreamInGit: false } : {})
+        };
+        hasPersistenceOverride = true;
+      }
+
+      if (hasPersistenceOverride) {
+        persistenceOverride.persistence = persistenceCfg;
+      }
+
       if (flagBool(flags, 'interactive')) {
-        const existingConfig = agent.store.isInitialized() ? agent.store.readConfig() : null;
+        const existingConfig = existingConfigForPersistence;
         const wizard = await runInteractiveTenantWizard({
           workspaceRoot: workspace,
           defaultWorkspaceName: workspaceName ?? existingConfig?.workspaceName ?? path.basename(workspace),
@@ -605,6 +699,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           installShims: !flagBool(flags, 'no-shims'),
           backfillGitCommits: backfill,
           harness: flagStr(flags, 'harness') ?? 'cli',
+          ...(hasPersistenceOverride ? { config: persistenceOverride } : {}),
           tenant,
           tenantName,
           tenantDescription,
@@ -1126,10 +1221,29 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const bridge = initialized ? agent.getBridgeStatus() : null;
       const tenantInfo = initialized ? agent.getTenantConfig() : null;
       const config = initialized ? agent.store.readConfig() : null;
+      const gitAutoPaired = Boolean(
+        config?.persistence.git === undefined &&
+          config?.persistence.github?.enabled &&
+          config?.persistence.github.persistStreamInGit !== false &&
+          inGitRepo
+      );
       const backends = {
         directory: Boolean(config?.persistence.directory?.enabled),
+        git: {
+          enabled: Boolean(config?.persistence.git?.enabled || gitAutoPaired),
+          autoPairedWithGitHub: gitAutoPaired,
+          ref:
+            config?.persistence.git?.ref ??
+            config?.persistence.github?.gitStreamRef ??
+            DEFAULT_GIT_STREAM_REF,
+          remote:
+            config?.persistence.git?.remote ??
+            config?.persistence.github?.gitRemote ??
+            DEFAULT_GIT_STREAM_REMOTE
+        },
         github: {
           enabled: Boolean(config?.persistence.github?.enabled),
+          issueSyncMode: config?.persistence.github?.issueSyncMode ?? 'issues-only',
           tokenPresent: Boolean(
             resolveScopedEnvVar(
               config?.persistence.github?.tokenEnvVar,

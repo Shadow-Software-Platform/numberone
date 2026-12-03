@@ -4,12 +4,13 @@ import {
   DirectiveRecord,
   EventType,
   LessonRecord,
+  PromptTraceRecord,
   ReleaseRecord,
   StreamEvent,
   TaskStreamRecord
 } from '../core/types.js';
 
-export const BRIDGE_TOPICS = ['lessons', 'updates', 'directives', 'agents', 'tasks', 'stream'] as const;
+export const BRIDGE_TOPICS = ['lessons', 'updates', 'directives', 'prompts', 'agents', 'tasks', 'stream'] as const;
 export type BridgeTopic = (typeof BRIDGE_TOPICS)[number];
 
 export const BridgeTopicSchema = z.enum(BRIDGE_TOPICS);
@@ -59,6 +60,7 @@ export interface BridgeEnvelope {
   releaseAction?: ReleasePropagationAction;
   directive?: DirectiveRecord;
   directiveAction?: DirectivePropagationAction;
+  promptTrace?: PromptTraceRecord;
   agent?: AgentRecord;
   agentAction?: AgentPropagationAction;
   taskStream?: TaskStreamRecord;
@@ -136,6 +138,7 @@ export interface BridgeStatus {
   lessonsPropagated: number;
   updatesPropagated: number;
   directivesPropagated: number;
+  promptsPropagated: number;
   agentsPropagated?: number;
   tasksPropagated?: number;
   activeAgentsCount?: number;
@@ -146,6 +149,7 @@ export interface BridgeStatus {
   liveFeedPaths: {
     lessonsJson: string;
     updatesJson: string;
+    promptsJson: string;
     agentsJson: string;
     tasksJson: string;
     feedMarkdown: string;

@@ -579,6 +579,7 @@ export interface SubprocessEnrichmentPack {
     liveFeedPaths: {
       lessonsJson: string;
       updatesJson: string;
+      promptsJson: string;
       agentsJson: string;
       tasksJson: string;
       feedMarkdown: string;
@@ -640,6 +641,26 @@ export interface BridgeConfig {
   };
 }
 
+export interface PromptTraceRecord {
+  id: string;
+  eventId: string;
+  seq: number;
+  timestamp: string;
+  harness: string;
+  sessionId: string;
+  actor: Actor;
+  model?: string;
+  latencyMs?: number;
+  input: string;
+  inference: string;
+  output: string;
+  inputBlobHash?: string;
+  inferenceBlobHash?: string;
+  outputBlobHash?: string;
+  affectedPaths: string[];
+  tags: string[];
+}
+
 export interface WorkspaceProjection {
   projectionVersion: number;
   snapshotDigest?: string;
@@ -685,6 +706,7 @@ export interface WorkspaceProjection {
     thought: string;
     tags: string[];
   }>;
+  promptTraces: PromptTraceRecord[];
   agents: Record<string, AgentRecord>;
   taskStreams: Record<string, TaskStreamRecord>;
   officers: Record<OfficerRole, OfficerStateProjection>;

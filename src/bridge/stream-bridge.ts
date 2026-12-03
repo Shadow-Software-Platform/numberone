@@ -20,6 +20,7 @@ import {
   AgentRecord,
   DirectiveRecord,
   LessonRecord,
+  PromptTraceRecord,
   ReleaseRecord,
   StreamEvent,
   TaskStreamRecord,
@@ -122,6 +123,7 @@ interface InternalSubscriber {
 export function getBridgeLiveFeedPaths(store: StreamStore): {
   lessonsJson: string;
   updatesJson: string;
+  promptsJson: string;
   agentsJson: string;
   tasksJson: string;
   feedMarkdown: string;
@@ -129,6 +131,7 @@ export function getBridgeLiveFeedPaths(store: StreamStore): {
   return {
     lessonsJson: path.join(store.bridgeDir, 'live-lessons.json'),
     updatesJson: path.join(store.bridgeDir, 'live-updates.json'),
+    promptsJson: path.join(store.bridgeDir, 'live-prompts.json'),
     agentsJson: path.join(store.bridgeDir, 'live-agents.json'),
     tasksJson: path.join(store.bridgeDir, 'live-tasks.json'),
     feedMarkdown: path.join(store.bridgeDir, 'feed.md')
@@ -162,6 +165,19 @@ export function readLiveBridgeEndpoint(store: StreamStore): BridgeEndpointRecord
     return null;
   }
   return parsed.data;
+}
+
+function hasPromptTracePayload(event: StreamEvent): boolean {
+  if (event.type !== 'chat.turn') return false;
+  const p = event.payload ?? {};
+  return Boolean(
+    (typeof p.input === 'string' && p.input.trim().length > 0) ||
+      (typeof p.prompt === 'string' && p.prompt.trim().length > 0) ||
+      (typeof p.inference === 'string' && p.inference.trim().length > 0) ||
+      (typeof p.thinking === 'string' && p.thinking.trim().length > 0) ||
+      (typeof p.output === 'string' && p.output.trim().length > 0) ||
+      (typeof p.response === 'string' && p.response.trim().length > 0)
+  );
 }
 
 function classifyAgentAction(event: StreamEvent): AgentPropagationAction {
@@ -257,6 +273,17 @@ function classifyEventTopic(event: StreamEvent): {
       return { topic: 'directives', directiveAction: 'issued', agentAction, taskAction };
     case 'directive.superseded':
       return { topic: 'directives', directiveAction: 'superseded', agentAction, taskAction };
+    case 'chat.turn':
+      if (hasPromptTracePayload(event)) {
+        return { topic: 'prompts', agentAction, taskAction };
+      }
+      if (hasTask) {
+        return { topic: 'tasks', agentAction, taskAction };
+      }
+      if (hasAgent) {
+        return { topic: 'agents', agentAction };
+      }
+      return { topic: 'stream' };
     default:
       if (hasTask) {
         return { topic: 'tasks', agentAction, taskAction };
@@ -386,6 +413,67 @@ function extractDirectiveFromEventOrState(
     return state.directives[directiveId];
   }
   return undefined;
+}
+
+function extractPromptTraceFromEventOrState(
+  event: StreamEvent,
+  state: WorkspaceProjection | null
+): PromptTraceRecord | undefined {
+  if (state && Array.isArray(state.promptTraces)) {
+    const existing = state.promptTraces.find((t) => t.eventId === event.id);
+    if (existing) return existing;
+  }
+  if (!hasPromptTracePayload(event)) return undefined;
+  const p = event.payload ?? {};
+  const input =
+    typeof p.input === 'string'
+      ? p.input.trim()
+      : typeof p.prompt === 'string'
+        ? p.prompt.trim()
+        : '';
+  const inference =
+    typeof p.inference === 'string'
+      ? p.inference.trim()
+      : typeof p.thinking === 'string'
+        ? p.thinking.trim()
+        : typeof p.thought === 'string'
+          ? p.thought.trim()
+          : '';
+  const output =
+    typeof p.output === 'string'
+      ? p.output.trim()
+      : typeof p.response === 'string'
+        ? p.response.trim()
+        : '';
+  const promptId = typeof p.promptId === 'string' && p.promptId ? p.promptId : event.id;
+  const model = typeof p.model === 'string' && p.model.trim() ? p.model.trim() : undefined;
+  const latencyMs =
+    typeof p.latencyMs === 'number' && Number.isFinite(p.latencyMs) && p.latencyMs >= 0
+      ? Math.round(p.latencyMs)
+      : undefined;
+  const inputBlobHash = event.blobs.find((b) => b.key === 'promptInput')?.sha256;
+  const inferenceBlobHash = event.blobs.find((b) => b.key === 'promptInference')?.sha256;
+  const outputBlobHash = event.blobs.find((b) => b.key === 'promptOutput')?.sha256;
+
+  return {
+    id: promptId,
+    eventId: event.id,
+    seq: event.seq,
+    timestamp: event.timestamp,
+    harness: event.harness,
+    sessionId: event.sessionId,
+    actor: event.actor,
+    ...(model ? { model } : {}),
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
+    input: input.slice(0, 4000),
+    inference: inference.slice(0, 4000),
+    output: output.slice(0, 4000),
+    ...(inputBlobHash ? { inputBlobHash } : {}),
+    ...(inferenceBlobHash ? { inferenceBlobHash } : {}),
+    ...(outputBlobHash ? { outputBlobHash } : {}),
+    affectedPaths: event.affectedPaths,
+    tags: event.tags
+  };
 }
 
 function extractAgentFromEventOrState(
@@ -522,7 +610,6 @@ function extractTaskStreamFromEventOrState(
     recentEntries: []
   };
 }
-
 /**
  * Builds a canonical real-time `BridgeEnvelope` from any `StreamEvent` + hydrated projection.
  */
@@ -574,6 +661,8 @@ export function buildBridgeEnvelope(
   } else if (classified.topic === 'directives') {
     envelope.directiveAction = classified.directiveAction;
     envelope.directive = extractDirectiveFromEventOrState(event, context.state);
+  } else if (classified.topic === 'prompts') {
+    envelope.promptTrace = extractPromptTraceFromEventOrState(event, context.state);
   }
 
   if (classified.agentAction) {
@@ -670,6 +759,7 @@ export function queryBridgeEnvelopes(
           ...(topics.has('directives')
             ? (['directive.issued', 'directive.superseded'] as const)
             : []),
+          ...(topics.has('prompts') ? (['chat.turn'] as const) : []),
           ...(topics.has('agents') || topics.has('tasks')
             ? ([
                 'exec.started',
@@ -729,9 +819,9 @@ export function queryBridgeEnvelopes(
 }
 
 /**
- * Writes `.numberone/bridge/live-lessons.json`, `live-updates.json`, `live-agents.json`,
- * `live-tasks.json`, and `feed.md` atomically so file-based and non-MCP harnesses also stay
- * synchronized in real time.
+ * Writes `.numberone/bridge/live-lessons.json`, `live-updates.json`, `live-prompts.json`,
+ * `live-agents.json`, `live-tasks.json`, and `feed.md` atomically so file-based and non-MCP
+ * harnesses also stay synchronized in real time.
  */
 export function syncBridgeLiveFeedFiles(
   store: StreamStore,
@@ -739,6 +829,7 @@ export function syncBridgeLiveFeedFiles(
 ): {
   lessonsJson: string;
   updatesJson: string;
+  promptsJson: string;
   agentsJson: string;
   tasksJson: string;
   feedMarkdown: string;
@@ -761,6 +852,7 @@ export function syncBridgeLiveFeedFiles(
   const activeLessons = Object.values(state.lessons)
     .filter((l) => !l.supersededBy)
     .sort((a, b) => a.seq - b.seq);
+  const promptTraces = Array.isArray(state.promptTraces) ? state.promptTraces : [];
   const allAgents = Object.values(state.agents ?? {}).sort((a, b) => a.lastSeq - b.lastSeq);
   const activeAgents = allAgents.filter(
     (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
@@ -807,6 +899,19 @@ export function syncBridgeLiveFeedFiles(
       updateAvailable: Boolean(latestRelease?.updateAvailable),
       latestRelease,
       releases: Object.values(state.releases ?? {}).sort((a, b) => a.seq - b.seq)
+    },
+    0o600
+  );
+
+  atomicWriteJsonSync(
+    paths.promptsJson,
+    {
+      schemaVersion: 1,
+      updatedAt: now,
+      ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
+      streamHeadSeq: state.lastSeq,
+      promptCount: promptTraces.length,
+      prompts: promptTraces
     },
     0o600
   );
@@ -924,6 +1029,17 @@ export function syncBridgeLiveFeedFiles(
     }
   }
 
+  if (promptTraces.length > 0) {
+    mdLines.push(`## Recent Prompt Traces (${promptTraces.length})`);
+    for (const pt of promptTraces.slice(-10).reverse()) {
+      mdLines.push(`### [#${pt.seq}] ${pt.harness}${pt.model ? ` (${pt.model})` : ''}`);
+      if (pt.input) mdLines.push(`- **Input**: ${pt.input.replace(/\s+/g, ' ').slice(0, 240)}`);
+      if (pt.inference) mdLines.push(`- **Inference**: ${pt.inference.replace(/\s+/g, ' ').slice(0, 240)}`);
+      if (pt.output) mdLines.push(`- **Output**: ${pt.output.replace(/\s+/g, ' ').slice(0, 240)}`);
+      mdLines.push('');
+    }
+  }
+
   atomicWriteFileSync(paths.feedMarkdown, mdLines.join('\n') + '\n', 0o600);
   return paths;
 }
@@ -1013,6 +1129,7 @@ export class StreamBridge {
   private lessonsPropagated = 0;
   private updatesPropagated = 0;
   private directivesPropagated = 0;
+  private promptsPropagated = 0;
   private agentsPropagated = 0;
   private tasksPropagated = 0;
 
@@ -1366,6 +1483,7 @@ export class StreamBridge {
       lessonsPropagated: this.lessonsPropagated,
       updatesPropagated: this.updatesPropagated,
       directivesPropagated: this.directivesPropagated,
+      promptsPropagated: this.promptsPropagated,
       agentsPropagated: this.agentsPropagated,
       tasksPropagated: this.tasksPropagated,
       activeAgentsCount,
@@ -1435,6 +1553,7 @@ export class StreamBridge {
     if (
       (envelope.topic === 'lessons' ||
         envelope.topic === 'updates' ||
+        envelope.topic === 'prompts' ||
         envelope.topic === 'agents' ||
         envelope.topic === 'tasks' ||
         Boolean(envelope.agent) ||
@@ -1453,6 +1572,7 @@ export class StreamBridge {
     if (envelope.topic === 'lessons') this.lessonsPropagated += 1;
     else if (envelope.topic === 'updates') this.updatesPropagated += 1;
     else if (envelope.topic === 'directives') this.directivesPropagated += 1;
+    else if (envelope.topic === 'prompts') this.promptsPropagated += 1;
     if (envelope.topic === 'agents' || envelope.agent) this.agentsPropagated += 1;
     if (envelope.topic === 'tasks' || envelope.taskStream) this.tasksPropagated += 1;
 

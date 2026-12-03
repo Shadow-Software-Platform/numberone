@@ -130,14 +130,35 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
   if (isJsonLike) {
     const objects = parseJsonTranscriptObjects(raw);
     if (objects.length > 0 || absPath.endsWith('.jsonl') || absPath.endsWith('.json')) {
+      let pendingInput = '';
+      let pendingInference = '';
+
       for (const obj of objects) {
         const role = String(obj.role ?? obj.source ?? obj.type ?? 'unknown').toLowerCase();
         const timestamp = normalizeIsoTimestamp(obj.created_at ?? obj.timestamp);
+        const model =
+          typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined;
+        const latencyMs =
+          typeof obj.latencyMs === 'number' && Number.isFinite(obj.latencyMs) && obj.latencyMs >= 0
+            ? Math.round(obj.latencyMs)
+            : typeof obj.latency_ms === 'number' && Number.isFinite(obj.latency_ms) && obj.latency_ms >= 0
+              ? Math.round(obj.latency_ms)
+              : undefined;
 
-        // 1. Capture explicit intermediate thinking block (redact BEFORE slicing!)
-        const rawThinking = typeof obj.thinking === 'string' ? obj.thinking.trim() : '';
+        // 1. Capture explicit intermediate thinking / inference block (redact BEFORE slicing!)
+        const rawThinking =
+          typeof obj.inference === 'string'
+            ? obj.inference.trim()
+            : typeof obj.thinking === 'string'
+              ? obj.thinking.trim()
+              : typeof obj.thought === 'string'
+                ? obj.thought.trim()
+                : typeof obj.reasoning === 'string'
+                  ? obj.reasoning.trim()
+                  : '';
         const thinkingText = rawThinking ? redactSecrets(rawThinking) : '';
         if (thinkingText) {
+          pendingInference = pendingInference ? `${pendingInference}\n${thinkingText}` : thinkingText;
           const ev = store.append({
             type: 'chat.thinking',
             actor: { kind: 'ai-agent', id: harness, name: harness },
@@ -147,7 +168,7 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
             summary: `Thinking: ${thinkingText.slice(0, 140)}`,
             affectedPaths: extractPathsFromText(thinkingText),
             tags: ['transcript', 'thinking'],
-            payload: { thought: thinkingText.slice(0, 4000), sourceFile: absPath },
+            payload: { thought: thinkingText.slice(0, 4000), inference: thinkingText.slice(0, 4000), sourceFile: absPath },
             fallbackBlobs:
               thinkingText.length > 4000
                 ? [{ key: 'fullThinking', content: thinkingText, contentType: 'text/plain; charset=utf-8' }]
@@ -157,7 +178,19 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
           thinkingCount++;
         }
 
-        const rawContent = extractContentField(obj);
+        const explicitInput =
+          typeof obj.input === 'string'
+            ? obj.input.trim()
+            : typeof obj.prompt === 'string'
+              ? obj.prompt.trim()
+              : '';
+        const explicitOutput =
+          typeof obj.output === 'string'
+            ? obj.output.trim()
+            : typeof obj.response === 'string'
+              ? obj.response.trim()
+              : '';
+        const rawContent = extractContentField(obj) || explicitOutput || explicitInput;
         if (!rawContent) continue;
         const contentText = redactSecrets(rawContent);
         const paths = extractPathsFromText(contentText);
@@ -229,10 +262,53 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
           decisionCount++;
         }
 
-        // 5. Record conversational turn
+        // 5. Record conversational turn with correlated prompt input / inference / output
+        const isPromptExchange = Boolean(explicitInput && explicitOutput);
+        const isUserTurn = !isPromptExchange && (role.includes('user') || role.includes('human'));
+        const isAssistantTurn =
+          isPromptExchange ||
+          role.includes('assistant') ||
+          role.includes('model') ||
+          role.includes('agent');
+
+        const promptInput = isPromptExchange
+          ? redactSecrets(explicitInput)
+          : isUserTurn
+            ? contentText
+            : isAssistantTurn
+              ? pendingInput
+              : '';
+        const promptInference = isAssistantTurn ? thinkingText || pendingInference : '';
+        const promptOutput = isPromptExchange
+          ? redactSecrets(explicitOutput)
+          : isAssistantTurn
+            ? contentText
+            : '';
+
+        if (isUserTurn) {
+          pendingInput = contentText;
+          pendingInference = '';
+        } else if (isAssistantTurn) {
+          pendingInference = '';
+        }
+
+        const turnBlobs: Array<{ key: string; content: string; contentType: string }> = [];
+        if (contentText.length > 2000) {
+          turnBlobs.push({ key: 'fullTurn', content: contentText, contentType: 'text/plain; charset=utf-8' });
+        }
+        if (promptInput.length > 4000) {
+          turnBlobs.push({ key: 'promptInput', content: promptInput, contentType: 'text/plain; charset=utf-8' });
+        }
+        if (promptInference.length > 4000) {
+          turnBlobs.push({ key: 'promptInference', content: promptInference, contentType: 'text/plain; charset=utf-8' });
+        }
+        if (promptOutput.length > 4000) {
+          turnBlobs.push({ key: 'promptOutput', content: promptOutput, contentType: 'text/plain; charset=utf-8' });
+        }
+
         const turnEv = store.append({
           type: 'chat.turn',
-          actor: role.includes('user')
+          actor: isUserTurn
             ? { kind: 'human', id: 'user' }
             : { kind: 'ai-agent', id: harness },
           harness,
@@ -240,12 +316,17 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
           timestamp,
           summary: `[${role}] ${contentText.slice(0, 140)}`,
           affectedPaths: paths,
-          tags: ['transcript', 'chat', harness],
-          payload: { role, contentExcerpt: contentText.slice(0, 2000) },
-          fallbackBlobs:
-            contentText.length > 2000
-              ? [{ key: 'fullTurn', content: contentText, contentType: 'text/plain; charset=utf-8' }]
-              : []
+          tags: ['transcript', 'chat', ...(isAssistantTurn || isPromptExchange ? ['prompt'] : []), harness],
+          payload: {
+            role,
+            contentExcerpt: contentText.slice(0, 2000),
+            ...(promptInput ? { input: promptInput.slice(0, 4000) } : {}),
+            ...(promptInference ? { inference: promptInference.slice(0, 4000) } : {}),
+            ...(promptOutput ? { output: promptOutput.slice(0, 4000) } : {}),
+            ...(model ? { model } : {}),
+            ...(latencyMs !== undefined ? { latencyMs } : {})
+          },
+          fallbackBlobs: turnBlobs
         });
         eventsIngested.push(turnEv);
       }

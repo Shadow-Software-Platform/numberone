@@ -167,6 +167,32 @@ export interface AppendEventInput {
 
 export type OfficerRole = 'engineering' | 'security' | 'bridge';
 
+export const LESSON_SOURCE_KINDS = ['workspace', 'core', 'global', 'bridge'] as const;
+export type LessonSourceKind = (typeof LESSON_SOURCE_KINDS)[number];
+
+export const LESSON_TRIGGER_SURFACES = [
+  'consult',
+  'arbitrate',
+  'exec',
+  'enrichment',
+  'watcher',
+  'manual',
+  'mcp',
+  'hook'
+] as const;
+export type LessonTriggerSurface = (typeof LESSON_TRIGGER_SURFACES)[number];
+
+export const LESSON_TRIGGER_OUTCOMES = [
+  'applied',
+  'prevented_dead_end',
+  'blocked',
+  'overridden',
+  'matched_error',
+  'advised',
+  'enriched'
+] as const;
+export type LessonTriggerOutcome = (typeof LESSON_TRIGGER_OUTCOMES)[number];
+
 export interface LessonRecord {
   id: string;
   eventId: string;
@@ -184,8 +210,44 @@ export interface LessonRecord {
   severity: 'low' | 'medium' | 'high' | 'critical';
   verified: boolean;
   appliedCount: number;
+  lastAppliedAt?: string;
+  lastAppliedEventId?: string;
+  lastTriggerSurface?: LessonTriggerSurface;
+  lastTriggerOutcome?: LessonTriggerOutcome;
+  source?: LessonSourceKind;
   supersededBy?: string;
   sourceEventIds: string[];
+}
+
+export interface ConsumedLesson extends LessonRecord {
+  source: LessonSourceKind;
+  consumedAt: string;
+  sourceWorkspace?: string;
+  sourceBridgeUrl?: string;
+}
+
+export interface LessonUsageRecord {
+  id: string;
+  eventId: string;
+  seq: number;
+  timestamp: string;
+  lessonId: string;
+  lessonTitle: string;
+  lessonSource: LessonSourceKind;
+  surface: LessonTriggerSurface;
+  outcome: LessonTriggerOutcome;
+  score?: number;
+  matchReasons: string[];
+  context: string;
+  triggerEventId?: string;
+  triggerEventType?: EventType;
+  harness: string;
+  sessionId: string;
+  actor: Actor;
+  agentId?: string;
+  taskStreamId?: string;
+  affectedPaths: string[];
+  tags: string[];
 }
 
 export interface DecisionRecord {
@@ -680,6 +742,8 @@ export interface WorkspaceProjection {
   stream: StreamRegistrationConfig | null;
   files: Record<string, FileHistoryRecord>;
   lessons: Record<string, LessonRecord>;
+  lessonUsages: LessonUsageRecord[];
+  lessonUsageCounts: Record<string, number>;
   decisions: Record<string, DecisionRecord>;
   directives: Record<string, DirectiveRecord>;
   issues: Record<string, IssueRecord>;
@@ -744,6 +808,16 @@ export interface NumberOneConfig {
     streamOutput?: boolean;
     propagateInterception?: boolean;
     maxDepth?: number;
+  };
+  lessons?: {
+    continuousConsume?: boolean;
+    autoReportTriggers?: boolean;
+    consumeGlobalProfile?: boolean;
+    consumeRemoteBridge?: boolean;
+    ingestExternalLessons?: boolean;
+    pollIntervalMs?: number;
+    minAutoTriggerScore?: number;
+    triggerCooldownMs?: number;
   };
   persistence: {
     directory?: {

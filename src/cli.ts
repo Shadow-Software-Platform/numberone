@@ -8,6 +8,7 @@ import {
   verifyMultiProjectBridgeFlow
 } from './bridge/remote-bridge-sync.js';
 import { BRIDGE_TOPICS, BridgeEnvelope, BridgeTopic } from './bridge/types.js';
+import { readLessonConsumerStatusFile } from './core/lesson-consumer.js';
 import {
   addProfileCategory,
   listProfileTenants,
@@ -17,7 +18,20 @@ import {
   upsertProfileTenant
 } from './core/tenant.js';
 import { runInteractiveTenantWizard } from './core/tenant-wizard.js';
-import { AgentKind, EVENT_TYPES, EventType, OfficerRole, TaskStreamKind, TaskStreamStatus } from './core/types.js';
+import {
+  AgentKind,
+  EVENT_TYPES,
+  EventType,
+  LESSON_SOURCE_KINDS,
+  LESSON_TRIGGER_OUTCOMES,
+  LESSON_TRIGGER_SURFACES,
+  LessonSourceKind,
+  LessonTriggerOutcome,
+  LessonTriggerSurface,
+  OfficerRole,
+  TaskStreamKind,
+  TaskStreamStatus
+} from './core/types.js';
 import { KnowledgeUpdateProposal } from './crew/types.js';
 import { NumberOneMcpServer } from './harness/mcp-server.js';
 import { NumberOneAgent } from './harness/number-one.js';
@@ -94,7 +108,15 @@ const BOOLEAN_FLAGS = new Set([
   'write',
   'git-stream',
   'no-git-push',
-  'no-git-stream'
+  'no-git-stream',
+  'propagate-all',
+  'save-global',
+  'refresh-shims',
+  'ingest',
+  'no-auto-report',
+  'no-lesson-consumer',
+  'report',
+  'verified-only'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
@@ -119,6 +141,9 @@ const VALID_BRIDGE_TOPICS = new Set<string>(BRIDGE_TOPICS);
 const VALID_RELEASE_CHANNELS = new Set<string>(['latest', 'next', 'beta', 'rc']);
 const VALID_AGENT_KINDS = new Set<string>(['harness', 'subagent', 'chat', 'subprocess', 'worker', 'officer']);
 const VALID_TASK_KINDS = new Set<string>(['subprocess', 'subagent', 'chat', 'command', 'workflow']);
+const VALID_LESSON_SOURCES = new Set<string>(LESSON_SOURCE_KINDS);
+const VALID_LESSON_SURFACES = new Set<string>(LESSON_TRIGGER_SURFACES);
+const VALID_LESSON_OUTCOMES = new Set<string>(LESSON_TRIGGER_OUTCOMES);
 const VALID_HOOK_EVENTS = new Set<string>([
   'session-start',
   'chat-start',
@@ -474,13 +499,18 @@ TENANT, CATEGORIES & BRIDGE AUTO-PROVISIONING:
 
 INSTITUTIONAL MEMORY & AUTHORITY COMMANDS:
   brief                  Print Number One's authoritative System of Record (SoR) brief
-  consult --intent "..." Query lessons learned, failed attempts, and active directives
+  consult --intent "..." Query lessons learned, failed attempts, and active directives [--report]
   arbitrate --action ... Submit a proposed plan/action for authoritative Number One verdict
   think "<thought>"      Record intermediate AI/human thinking into the stream
   prompt --input ...     Store prompt input, inference (thinking), and output for Bridge consumption
   prompts [--limit N]    List stored prompt traces (input, inference, output) from the stream
   dead-end --approach .. Record a failed approach so it is never retried across sessions
   lesson --title ...     Capture a durable Lesson Learned [--propagate-all] [--propagate-to ...] [--save-global]
+  lesson used --id <ID>  Report that a lesson was used/triggered [--outcome applied|prevented_dead_end|...] [--context "..."]
+  lesson report          Show Lesson Usage & Trigger Report [--id ID] [--surface S] [--outcome O] [--source S]
+  lesson list            List all continuously consumed lessons (workspace, global, core, bridge) [--source S]
+  lesson watch           Continuously consume lessons & auto-report live triggers [--once] [--peer DIR] [--bridge-url URL]
+  lesson status          Show continuous lesson consumer status & trigger telemetry
   decision --title ...   Record an Architecture/Process Decision (ADR)
   directive --title ...  Issue an authoritative Number One directive superseding local context
   issue open|resolve     Track Scrum issues synced with .numberone / GitHub / Jira
@@ -1337,9 +1367,56 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
           }
         }
 
+        // Start continuous lesson consumer unless --no-lesson-consumer
+        const cfgLessons = agent.store.readConfig()?.lessons;
+        let lessonConsumerStarted = false;
+        if (!flagBool(flags, 'no-lesson-consumer') && cfgLessons?.continuousConsume !== false) {
+          try {
+            await agent.startLessonConsumer({
+              persistent: true,
+              profileDir: flagStr(flags, 'profile-dir'),
+              autoReportTriggers: !flagBool(flags, 'no-auto-report'),
+              ingestExternalLessons: flagBool(flags, 'ingest'),
+              onLessonConsumed: (ev) => {
+                if (asJson) {
+                  process.stdout.write(JSON.stringify({ kind: 'lesson.consumed', ...ev }) + '\n');
+                } else {
+                  console.log(
+                    `[Number One Lesson Consumed/${ev.source}] ${ev.lesson.title} (${ev.lesson.id})`
+                  );
+                }
+              },
+              onLessonTriggered: (notif) => {
+                if (asJson) {
+                  process.stdout.write(
+                    JSON.stringify({
+                      kind: 'lesson.triggered',
+                      persisted: notif.persisted,
+                      appliedCount: notif.appliedCount,
+                      usage: notif.usage
+                    }) + '\n'
+                  );
+                } else {
+                  console.log(
+                    `[Number One Lesson Triggered #${notif.appliedCount} | ${notif.usage.surface}/${notif.usage.outcome}] ${notif.lesson.title} (${notif.lesson.id}) — ${notif.usage.context}`
+                  );
+                }
+              }
+            });
+            lessonConsumerStarted = true;
+          } catch {
+            // Non-fatal: continue filesystem watching even if lesson consumer startup fails
+          }
+        }
+
         if (!asJson) {
+          const extras: string[] = [];
+          if (bridge) extras.push('real-time Bridge');
+          if (lessonConsumerStarted) {
+            extras.push(`continuous lesson consumer (${agent.getConsumedLessons().length} lessons)`);
+          }
           console.log(
-            `Number One watching ${workspace}${bridge ? ' (with real-time Bridge active)' : ''}... (Ctrl+C to stop)`
+            `Number One watching ${workspace}${extras.length > 0 ? ` (with ${extras.join(' + ')} active)` : ''}... (Ctrl+C to stop)`
           );
         }
 
@@ -1355,6 +1432,9 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
             process.removeListener('SIGINT', shutdown);
             process.removeListener('SIGTERM', shutdown);
             watcher.stop(true);
+            if (lessonConsumerStarted) {
+              agent.stopLessonConsumer();
+            }
             if (bridge) {
               void bridge.stop().finally(() => resolve());
             } else {
@@ -1419,6 +1499,16 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         allowPrivateHosts:
           flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1'
       });
+      const triggeredSummary = (res.triggeredLessons ?? []).map((t) => ({
+        eventId: t.event.id,
+        lessonId: t.lesson.id,
+        lessonTitle: t.lesson.title,
+        lessonSource: t.lessonSource,
+        surface: t.usage.surface,
+        outcome: t.usage.outcome,
+        appliedCount: t.appliedCount,
+        preventionRule: t.lesson.preventionRule
+      }));
       if (asJson) {
         printOutput(
           {
@@ -1432,12 +1522,22 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
             enrichmentDigest: res.enrichment?.enrichmentDigest ?? null,
             contextFilePath: res.materialized?.jsonPath ?? null,
             autoCapturedLessonId: res.autoCapturedLesson?.id ?? null,
+            triggeredLessons: triggeredSummary,
             bridgePush: res.bridgePush ?? null
           },
           true
         );
-      } else if (res.autoCapturedLesson) {
-        console.log(`\n[Number One] Auto-captured verified Lesson Learned: ${res.autoCapturedLesson.summary}`);
+      } else {
+        if (triggeredSummary.length > 0) {
+          for (const t of triggeredSummary) {
+            console.log(
+              `\n[Number One] Triggered Lesson (${t.lessonId} | ${t.outcome}, used ${t.appliedCount}x): ${t.lessonTitle}\n  Prevention: ${t.preventionRule}`
+            );
+          }
+        }
+        if (res.autoCapturedLesson) {
+          console.log(`\n[Number One] Auto-captured verified Lesson Learned: ${res.autoCapturedLesson.summary}`);
+        }
       }
       return res.exitCode ?? 1;
     }
@@ -1490,6 +1590,16 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         allowPrivateHosts:
           flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1'
       });
+      const triggeredSummary = (res.triggeredLessons ?? []).map((t) => ({
+        eventId: t.event.id,
+        lessonId: t.lesson.id,
+        lessonTitle: t.lesson.title,
+        lessonSource: t.lessonSource,
+        surface: t.usage.surface,
+        outcome: t.usage.outcome,
+        appliedCount: t.appliedCount,
+        preventionRule: t.lesson.preventionRule
+      }));
       if (asJson) {
         printOutput(
           {
@@ -1506,12 +1616,22 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
             chunkEventsCount: res.chunkEvents.length,
             endEventId: res.endEvent.id,
             autoCapturedLessonId: res.autoCapturedLesson?.id ?? null,
+            triggeredLessons: triggeredSummary,
             bridgePush: res.bridgePush ?? null
           },
           true
         );
-      } else if (res.autoCapturedLesson) {
-        console.log(`\n[Number One] Auto-captured verified Lesson Learned: ${res.autoCapturedLesson.summary}`);
+      } else {
+        if (triggeredSummary.length > 0) {
+          for (const t of triggeredSummary) {
+            console.log(
+              `\n[Number One] Triggered Lesson (${t.lessonId} | ${t.outcome}, used ${t.appliedCount}x): ${t.lessonTitle}\n  Prevention: ${t.preventionRule}`
+            );
+          }
+        }
+        if (res.autoCapturedLesson) {
+          console.log(`\n[Number One] Auto-captured verified Lesson Learned: ${res.autoCapturedLesson.summary}`);
+        }
       }
       return res.exitCode ?? 1;
     }
@@ -1832,11 +1952,317 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       return 0;
     }
 
+    case 'lessons':
     case 'lesson': {
+      const sub = (positionals[0] ?? '').toLowerCase();
+
+      if (sub === 'used' || sub === 'apply' || sub === 'trigger') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const lessonId = flagStr(flags, 'id') ?? positionals[1];
+        const lessonTitle = flagStr(flags, 'title');
+        if (!lessonId && !lessonTitle) {
+          printError(
+            'Usage: n1 lesson used (--id <lessonId> | --title "...") [--outcome applied|prevented_dead_end|blocked|overridden|matched_error|advised|enriched] [--surface manual|consult|arbitrate|exec|watcher|mcp|hook] [--context "..."] [--paths a,b] [--tags t1,t2]',
+            asJson
+          );
+          return 1;
+        }
+        const outcome = assertEnumFlag<LessonTriggerOutcome>(
+          flagStr(flags, 'outcome'),
+          VALID_LESSON_OUTCOMES,
+          'outcome',
+          'applied'
+        );
+        const surface = assertEnumFlag<LessonTriggerSurface>(
+          flagStr(flags, 'surface'),
+          VALID_LESSON_SURFACES,
+          'surface',
+          'manual'
+        );
+        const reported = agent.reportLessonUsed({
+          lessonId,
+          lessonTitle,
+          outcome,
+          surface,
+          context: flagStr(flags, 'context'),
+          triggerEventId: flagStr(flags, 'trigger-event'),
+          affectedPaths: flagList(flags, 'paths'),
+          tags: flagList(flags, 'tags'),
+          harness: flagStr(flags, 'harness') ?? 'cli',
+          sessionId: flagStr(flags, 'session'),
+          agentId: flagStr(flags, 'agent'),
+          taskStreamId: flagStr(flags, 'task-id'),
+          profileDir: flagStr(flags, 'profile-dir'),
+          pushToBridge: flagBool(flags, 'push-bridge') || undefined,
+          bridgeUrl: flagStr(flags, 'bridge-url'),
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1'
+        });
+        if (asJson) {
+          printOutput(reported, true);
+        } else {
+          console.log(
+            `[Number One] Reported lesson triggered (#${reported.appliedCount}): ${reported.lesson.title} (${reported.lesson.id}) [${reported.usage.surface}/${reported.usage.outcome}]`
+          );
+          console.log(`  Event: ${reported.event.id} (seq #${reported.event.seq})`);
+          console.log(`  Context: ${reported.usage.context}`);
+        }
+        return 0;
+      }
+
+      if (sub === 'report' || sub === 'usage' || sub === 'triggers') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const rawSurface = flagStr(flags, 'surface');
+        const surface = rawSurface
+          ? assertEnumFlag<LessonTriggerSurface>(rawSurface, VALID_LESSON_SURFACES, 'surface', 'manual')
+          : undefined;
+        const rawOutcome = flagStr(flags, 'outcome');
+        const outcome = rawOutcome
+          ? assertEnumFlag<LessonTriggerOutcome>(rawOutcome, VALID_LESSON_OUTCOMES, 'outcome', 'applied')
+          : undefined;
+        const rawSource = flagStr(flags, 'source');
+        const source = rawSource
+          ? assertEnumFlag<LessonSourceKind>(rawSource, VALID_LESSON_SOURCES, 'source', 'workspace')
+          : undefined;
+        const sinceSeqRaw = flagStr(flags, 'since-seq');
+        const sinceSeq =
+          sinceSeqRaw !== undefined ? parseNonNegativeIntFlag(sinceSeqRaw, 'since-seq', 0) : undefined;
+        const limit = parsePositiveIntFlag(flagStr(flags, 'limit'), 'limit') ?? 50;
+        const report = agent.getLessonUsageReport({
+          lessonId: flagStr(flags, 'id'),
+          surface,
+          outcome,
+          source,
+          harness: flagStr(flags, 'harness'),
+          sinceSeq,
+          limit,
+          profileDir: flagStr(flags, 'profile-dir')
+        });
+        if (asJson) {
+          printOutput(report, true);
+        } else {
+          process.stdout.write(report.markdown + '\n');
+        }
+        return 0;
+      }
+
+      if (sub === 'list') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const profileDir = flagStr(flags, 'profile-dir');
+        await agent.consumeLessonsNow({ profileDir });
+        const rawSource = flagStr(flags, 'source');
+        const source = rawSource
+          ? assertEnumFlag<LessonSourceKind>(rawSource, VALID_LESSON_SOURCES, 'source', 'workspace')
+          : undefined;
+        const lessons = agent.getConsumedLessons({
+          source,
+          verifiedOnly: flagBool(flags, 'verified-only'),
+          tag: flagStr(flags, 'tag'),
+          profileDir
+        });
+        if (asJson) {
+          printOutput(
+            {
+              totalCount: lessons.length,
+              consumedBySource: agent.getLessonConsumerStatus().consumedBySource,
+              lessons
+            },
+            true
+          );
+        } else if (lessons.length === 0) {
+          console.log('No consumed lessons found matching filter.');
+        } else {
+          for (const l of lessons) {
+            console.log(
+              `- [${l.source.toUpperCase()} | ${l.severity}${l.verified ? ', verified' : ''} | used ${l.appliedCount}x] ${l.title} (${l.id})\n  Prevention: ${l.preventionRule}`
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'status') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const profileDir = flagStr(flags, 'profile-dir');
+        await agent.consumeLessonsNow({ profileDir });
+        const liveStatus = agent.getLessonConsumerStatus();
+        const persistedStatus = readLessonConsumerStatusFile(agent.store);
+        const usageReport = agent.getLessonUsageReport({ profileDir, limit: 10 });
+        const payload = {
+          consumer: liveStatus,
+          persistedStatus,
+          totals: {
+            totalLessonsConsumed: usageReport.totalLessonsConsumed,
+            totalTriggers: usageReport.totalTriggers,
+            uniqueLessonsTriggered: usageReport.uniqueLessonsTriggered,
+            bySource: usageReport.bySource,
+            bySurface: usageReport.bySurface,
+            byOutcome: usageReport.byOutcome
+          }
+        };
+        if (asJson) {
+          printOutput(payload, true);
+        } else {
+          console.log(`Number One Lesson Consumer Status (${workspace})`);
+          console.log(
+            `  Consumed Lessons: ${usageReport.totalLessonsConsumed} (workspace=${liveStatus.consumedBySource.workspace}, global=${liveStatus.consumedBySource.global}, core=${liveStatus.consumedBySource.core}, bridge=${liveStatus.consumedBySource.bridge})`
+          );
+          console.log(
+            `  Lesson Triggers Recorded: ${usageReport.totalTriggers} across ${usageReport.uniqueLessonsTriggered} distinct lesson(s)`
+          );
+          console.log(`  Last Snapshot: ${persistedStatus?.lastConsumedAt ?? liveStatus.lastConsumedAt ?? 'none'}`);
+          if (usageReport.recentUsages.length > 0) {
+            const latest = usageReport.recentUsages[usageReport.recentUsages.length - 1]!;
+            console.log(
+              `  Latest Trigger: [seq #${latest.seq}] ${latest.lessonTitle} (${latest.lessonId}) [${latest.surface}/${latest.outcome}]`
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'watch' || sub === 'consume') {
+        if (!requireInitialized(agent, workspace, asJson)) return 1;
+        const pollIntervalMs = parsePositiveIntFlag(flagStr(flags, 'poll-ms'), 'poll-ms') ?? 250;
+        const minAutoTriggerScore = parsePositiveIntFlag(flagStr(flags, 'min-score'), 'min-score');
+        const cooldownRaw = flagStr(flags, 'cooldown-ms');
+        const triggerCooldownMs =
+          cooldownRaw !== undefined ? parseNonNegativeIntFlag(cooldownRaw, 'cooldown-ms', 30_000) : undefined;
+        const profileDir = flagStr(flags, 'profile-dir');
+        const peerWorkspaces = flagList(flags, 'peer');
+        const bridgeHttpUrl = flagStr(flags, 'bridge-http-url');
+        const remoteBridgeUrl = flagStr(flags, 'bridge-url');
+        const allowPrivateHosts =
+          flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1';
+        const ingestExternalLessons = flagBool(flags, 'ingest');
+        const autoReportTriggers = !flagBool(flags, 'no-auto-report');
+        const once = flagBool(flags, 'once');
+
+        const remoteBridge = remoteBridgeUrl
+          ? {
+              bridgeUrl: remoteBridgeUrl,
+              token: flagStr(flags, 'token'),
+              principal: flagStr(flags, 'principal'),
+              allowPrivateHosts
+            }
+          : undefined;
+
+        const consumerOpts = {
+          pollIntervalMs,
+          persistent: !once,
+          profileDir,
+          peerWorkspaces: peerWorkspaces.length > 0 ? peerWorkspaces : undefined,
+          bridgeHttpUrl,
+          bridgeHttpToken: flagStr(flags, 'bridge-http-token') ?? flagStr(flags, 'token'),
+          remoteBridge,
+          allowPrivateHosts,
+          ingestExternalLessons,
+          autoReportTriggers,
+          minAutoTriggerScore,
+          triggerCooldownMs,
+          pushToBridge: flagBool(flags, 'push-bridge') || undefined,
+          onLessonConsumed: (ev: { action: string; source: string; lesson: { id: string; title: string }; timestamp: string }) => {
+            if (once) return;
+            if (asJson) {
+              process.stdout.write(JSON.stringify({ kind: 'lesson.consumed', ...ev }) + '\n');
+            } else {
+              console.log(
+                `[${ev.timestamp}] CONSUMED (${ev.source}/${ev.action}): ${ev.lesson.title} (${ev.lesson.id})`
+              );
+            }
+          },
+          onLessonTriggered: (notif: {
+            persisted: boolean;
+            appliedCount: number;
+            lesson: { id: string; title: string; preventionRule: string };
+            usage: { seq: number; surface: string; outcome: string; context: string; timestamp: string };
+          }) => {
+            if (once) return;
+            if (asJson) {
+              process.stdout.write(
+                JSON.stringify({
+                  kind: 'lesson.triggered',
+                  persisted: notif.persisted,
+                  appliedCount: notif.appliedCount,
+                  usage: notif.usage
+                }) + '\n'
+              );
+            } else {
+              console.log(
+                `[${notif.usage.timestamp}] TRIGGERED #${notif.appliedCount} (${notif.usage.surface}/${notif.usage.outcome}): ${notif.lesson.title} (${notif.lesson.id}) — ${notif.usage.context}`
+              );
+            }
+          }
+        };
+
+        if (once) {
+          const status = await agent.startLessonConsumer(consumerOpts);
+          const syncRes = await agent.consumeLessonsNow({ profileDir, ingestExternalLessons });
+          const finalStatus = agent.getLessonConsumerStatus();
+          agent.stopLessonConsumer();
+          const out = {
+            status: finalStatus,
+            initialStatus: status,
+            sync: {
+              totalConsumed: syncRes.totalConsumed,
+              newlyConsumedCount: syncRes.newlyConsumed.length,
+              updatedCount: syncRes.updated.length,
+              ingestedCount: syncRes.ingestedEvents.length,
+              sourcesChecked: syncRes.sourcesChecked,
+              errors: syncRes.errors
+            },
+            lessons: agent.getConsumedLessons({ profileDir })
+          };
+          if (asJson) {
+            printOutput(out, true);
+          } else {
+            console.log(
+              `Consumed ${finalStatus.consumedLessonsCount} lesson(s) across [${syncRes.sourcesChecked.join(', ')}] (workspace=${finalStatus.consumedBySource.workspace}, global=${finalStatus.consumedBySource.global}, core=${finalStatus.consumedBySource.core}, bridge=${finalStatus.consumedBySource.bridge}).`
+            );
+            if (syncRes.errors.length > 0) {
+              console.log(`  Warnings: ${syncRes.errors.join('; ')}`);
+            }
+          }
+          return 0;
+        }
+
+        const status = await agent.startLessonConsumer(consumerOpts);
+        if (!asJson) {
+          console.log(
+            `Number One continuous lesson consumer active on ${workspace} (${status.consumedLessonsCount} lessons loaded; auto-report=${autoReportTriggers ? 'on' : 'off'})... (Ctrl+C to stop)`
+          );
+        }
+
+        await new Promise<void>((resolve) => {
+          const keepAlive = setInterval(() => {
+            // Keeps event loop alive while watching lesson sources
+          }, 60_000);
+          let shuttingDown = false;
+          const shutdown = () => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            clearInterval(keepAlive);
+            process.removeListener('SIGINT', shutdown);
+            process.removeListener('SIGTERM', shutdown);
+            agent.stopLessonConsumer();
+            resolve();
+          };
+          process.on('SIGINT', shutdown);
+          process.on('SIGTERM', shutdown);
+        });
+        return 0;
+      }
+
       const title = flagStr(flags, 'title');
       if (!title) {
         printError(
-          'Usage: n1 lesson --title "..." --problem "..." --root-cause "..." --resolution "..." --prevention "..." [--propagate-all] [--propagate-to dir1,dir2] [--save-global] [--refresh-shims]',
+          'Usage:\n' +
+            '  n1 lesson --title "..." --problem "..." --root-cause "..." --resolution "..." --prevention "..." [--propagate-all] [--propagate-to dir1,dir2] [--save-global] [--refresh-shims]\n' +
+            '  n1 lesson used (--id <ID> | --title "...") [--outcome applied|...] [--context "..."]\n' +
+            '  n1 lesson report [--id <ID>] [--surface S] [--outcome O] [--source S]\n' +
+            '  n1 lesson list [--source workspace|global|core|bridge]\n' +
+            '  n1 lesson watch [--once] [--peer DIR] [--bridge-url URL] [--ingest]\n' +
+            '  n1 lesson status',
           asJson
         );
         return 1;
@@ -2015,13 +2441,23 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
 
     case 'consult': {
       if (!requireInitialized(agent, workspace, asJson)) return 1;
-      const res = agent.consult({
-        intent: flagStr(flags, 'intent') ?? positionals.join(' '),
-        targetPaths: flagList(flags, 'paths'),
-        errorText: flagStr(flags, 'error'),
-        command: flagStr(flags, 'command'),
-        tags: flagList(flags, 'tags')
-      });
+      const minScore = parsePositiveIntFlag(flagStr(flags, 'min-score'), 'min-score');
+      const res = agent.consult(
+        {
+          intent: flagStr(flags, 'intent') ?? positionals.join(' '),
+          targetPaths: flagList(flags, 'paths'),
+          errorText: flagStr(flags, 'error'),
+          command: flagStr(flags, 'command'),
+          tags: flagList(flags, 'tags')
+        },
+        {
+          reportTriggers: flagBool(flags, 'report'),
+          minScore,
+          harness: flagStr(flags, 'harness') ?? 'cli',
+          sessionId: flagStr(flags, 'session'),
+          profileDir: flagStr(flags, 'profile-dir')
+        }
+      );
       printOutput(res, asJson);
       return 0;
     }
@@ -2362,6 +2798,10 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
     case 'bridge': {
       const sub = positionals[0] ?? 'status';
       const formatEnvelopeLine = (env: BridgeEnvelope): string => {
+        if (env.topic === 'lessons' && env.lessonAction === 'applied' && env.lessonUsage) {
+          const count = env.lesson?.appliedCount ?? 1;
+          return `[#${env.seq} LESSON/triggered #${count} | ${env.lessonUsage.surface}/${env.lessonUsage.outcome}] ${env.lessonUsage.lessonTitle} (${env.lessonUsage.lessonId}) — ${env.lessonUsage.context}`;
+        }
         if (env.topic === 'lessons' && env.lesson) {
           return `[#${env.seq} LESSON/${env.lessonAction ?? 'captured'}] ${env.lesson.title} (${env.lesson.severity}${env.lesson.verified ? ', verified' : ''}) — Prevention: ${env.lesson.preventionRule}`;
         }

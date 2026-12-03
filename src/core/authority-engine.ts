@@ -10,9 +10,14 @@ import { StreamStore } from './stream-store.js';
 import {
   DecisionRecord,
   DirectiveRecord,
+  LessonRecord,
+  LessonSourceKind,
+  LessonTriggerOutcome,
   StreamEvent,
   WorkspaceProjection
 } from './types.js';
+import { generateUlid } from './ulid.js';
+import { redactSecrets } from '../utils/redactor.js';
 import { compileSafeRegex, matchGlobLinear, MAX_REGEX_INPUT_LENGTH } from '../utils/safe-regex.js';
 
 export type AuthorityLevel =
@@ -45,12 +50,24 @@ export interface AuthorityConflict {
   authoritativeGuidance: string;
 }
 
+export interface ArbitrationTriggeredLesson {
+  lessonId: string;
+  title: string;
+  source: LessonSourceKind;
+  outcome: LessonTriggerOutcome;
+  score: number;
+  reasons: string[];
+  severity: LessonRecord['severity'];
+  usageEventId?: string;
+}
+
 export interface ArbitrationResult {
   verdict: ArbitrationVerdict;
   supersedesSessionContext: boolean;
   precedenceOrder: AuthorityLevel[];
   conflicts: AuthorityConflict[];
   relevantLessons: LessonMatch[];
+  triggeredLessons: ArbitrationTriggeredLesson[];
   applicableDirectives: DirectiveRecord[];
   applicableDecisions: DecisionRecord[];
   authoritativeSummary: string;
@@ -275,7 +292,11 @@ export class AuthorityEngine {
   public arbitrate(
     state: WorkspaceProjection,
     proposal: ArbitrationProposal,
-    options: { recordAuditEvent?: boolean } = {}
+    options: {
+      recordAuditEvent?: boolean;
+      reportLessonTriggers?: boolean;
+      extraLessons?: LessonRecord[];
+    } = {}
   ): ArbitrationResult {
     const conflicts: AuthorityConflict[] = [];
     const targetPaths = proposal.targetPaths ?? [];
@@ -353,12 +374,16 @@ export class AuthorityEngine {
     }
 
     // 2. Check verified lessons learned & previously failed approaches (L1)
-    const relevantLessons = this.lessonEngine.findRelevantLessons(state, {
-      intent: `${proposal.action} ${proposal.intent} ${proposal.proposedApproach ?? ''}`,
-      targetPaths,
-      command: proposal.command,
-      tags: proposal.tags
-    });
+    const relevantLessons = this.lessonEngine.findRelevantLessons(
+      state,
+      {
+        intent: `${proposal.action} ${proposal.intent} ${proposal.proposedApproach ?? ''}`,
+        targetPaths,
+        command: proposal.command,
+        tags: proposal.tags
+      },
+      options.extraLessons ?? []
+    );
 
     for (const match of relevantLessons) {
       const lesson = match.lesson;
@@ -460,11 +485,67 @@ export class AuthorityEngine {
 
     const supersedesSessionContext = verdict === 'BLOCK' || verdict === 'OVERRIDE';
 
+    // Collect every lesson triggered by conflicts (blocked/overridden) or high-confidence advisory match
+    const lessonById = new Map<string, LessonRecord>();
+    for (const m of relevantLessons) {
+      lessonById.set(m.lesson.id, m.lesson);
+    }
+    if (coreTestingLesson) {
+      lessonById.set(coreTestingLesson.id, coreTestingLesson);
+    }
+    const triggeredById = new Map<string, ArbitrationTriggeredLesson>();
+    for (const c of conflicts) {
+      if (c.sourceType !== 'lesson') continue;
+      const lessonRec = lessonById.get(c.sourceId);
+      const matchEntry = relevantLessons.find((m) => m.lesson.id === c.sourceId);
+      const outcome: LessonTriggerOutcome = c.severity === 'blocking' ? 'blocked' : 'overridden';
+      const prev = triggeredById.get(c.sourceId);
+      const resolvedSource: LessonSourceKind =
+        lessonRec?.source ??
+        (c.sourceId.startsWith('n1-core-')
+          ? 'core'
+          : c.sourceId.startsWith('glesson-')
+            ? 'global'
+            : 'workspace');
+      if (!prev || (outcome === 'blocked' && prev.outcome !== 'blocked')) {
+        triggeredById.set(c.sourceId, {
+          lessonId: c.sourceId,
+          title: lessonRec?.title ?? c.sourceId,
+          source: resolvedSource,
+          outcome,
+          score: matchEntry?.score ?? 100,
+          reasons: Array.from(new Set([...(matchEntry?.reasons ?? []), c.message])),
+          severity: lessonRec?.severity ?? (c.severity === 'blocking' ? 'critical' : 'high')
+        });
+      }
+    }
+    for (const m of relevantLessons.slice(0, 3)) {
+      if (m.score < 45 || triggeredById.has(m.lesson.id)) continue;
+      const resolvedSource: LessonSourceKind =
+        m.lesson.source ??
+        (m.lesson.id.startsWith('n1-core-')
+          ? 'core'
+          : m.lesson.id.startsWith('glesson-')
+            ? 'global'
+            : 'workspace');
+      triggeredById.set(m.lesson.id, {
+        lessonId: m.lesson.id,
+        title: m.lesson.title,
+        source: resolvedSource,
+        outcome: 'advised',
+        score: m.score,
+        reasons: m.reasons,
+        severity: m.lesson.severity
+      });
+    }
+    const triggeredLessons = Array.from(triggeredById.values());
+
     const authoritativeSummary = this.formatVerdictSummary(
       verdict,
       conflicts,
       relevantLessons.slice(0, 5),
-      applicableDirectives
+      applicableDirectives,
+      triggeredLessons
     );
 
     let recordedEvent: StreamEvent | undefined;
@@ -483,9 +564,60 @@ export class AuthorityEngine {
           supersedesSessionContext,
           conflicts,
           matchedLessonIds: relevantLessons.slice(0, 5).map((m) => m.lesson.id),
+          triggeredLessonIds: triggeredLessons.map((t) => t.lessonId),
           appliedDirectiveIds: applicableDirectives.map((d) => d.id)
         }
       });
+    }
+
+    const shouldReportLessons =
+      options.reportLessonTriggers !== false &&
+      (options.recordAuditEvent === true || options.reportLessonTriggers === true);
+    if (shouldReportLessons && triggeredLessons.length > 0 && this.store.isInitialized()) {
+      for (const trig of triggeredLessons) {
+        const lessonRec = lessonById.get(trig.lessonId);
+        const appliedEv = this.store.append({
+          type: 'lesson.applied',
+          actor: { kind: 'numberone', id: 'numberone', name: 'Number One' },
+          harness: proposal.harness ?? 'cli',
+          sessionId: proposal.sessionId,
+          causationId: recordedEvent?.id,
+          correlationId: trig.lessonId,
+          summary: redactSecrets(
+            `Lesson triggered [arbitrate/${trig.outcome}]: ${trig.title} — "${proposal.action}"`
+          ).slice(0, 260),
+          affectedPaths: targetPaths.length > 0 ? targetPaths : (lessonRec?.affectedPaths ?? []),
+          tags: Array.from(
+            new Set([
+              'lesson',
+              'lesson-applied',
+              'surface:arbitrate',
+              `outcome:${trig.outcome}`,
+              `source:${trig.source}`,
+              ...(proposal.tags ?? [])
+            ])
+          ),
+          payload: {
+            usageId: `luse_${generateUlid()}`,
+            lessonId: trig.lessonId,
+            lessonTitle: trig.title,
+            lessonSource: trig.source,
+            surface: 'arbitrate',
+            outcome: trig.outcome,
+            score: trig.score,
+            matchReasons: trig.reasons.slice(0, 12),
+            context: redactSecrets(
+              `Arbitrated "${proposal.action}" -> ${verdict} (${proposal.intent})`
+            ).slice(0, 600),
+            preventionRule: lessonRec?.preventionRule ?? trig.title,
+            resolution: lessonRec?.resolution ?? '',
+            severity: trig.severity,
+            verified: lessonRec?.verified ?? false,
+            ...(recordedEvent ? { triggerEventId: recordedEvent.id, triggerEventType: recordedEvent.type } : {})
+          }
+        });
+        trig.usageEventId = appliedEv.id;
+      }
     }
 
     return {
@@ -494,6 +626,7 @@ export class AuthorityEngine {
       precedenceOrder: AuthorityEngine.PRECEDENCE,
       conflicts,
       relevantLessons,
+      triggeredLessons,
       applicableDirectives,
       applicableDecisions,
       authoritativeSummary,
@@ -505,7 +638,8 @@ export class AuthorityEngine {
     verdict: ArbitrationVerdict,
     conflicts: AuthorityConflict[],
     lessons: LessonMatch[],
-    directives: DirectiveRecord[]
+    directives: DirectiveRecord[],
+    triggeredLessons: ArbitrationTriggeredLesson[] = []
   ): string {
     const lines: string[] = [
       `Verdict: ${verdict}`,
@@ -517,6 +651,13 @@ export class AuthorityEngine {
       for (const c of conflicts) {
         lines.push(`- [${c.level} | ${c.severity}] ${c.message}`);
         lines.push(`  Guidance: ${c.authoritativeGuidance} (event: ${c.eventId})`);
+      }
+    }
+
+    if (triggeredLessons.length > 0) {
+      lines.push('', `Triggered Lessons (${triggeredLessons.length}):`);
+      for (const t of triggeredLessons) {
+        lines.push(`- [${t.outcome.toUpperCase()} | ${t.severity}] ${t.title} (${t.lessonId})`);
       }
     }
 
@@ -600,11 +741,18 @@ export class AuthorityEngine {
       lines.push('');
     }
 
+    const usageCounts = state.lessonUsageCounts ?? {};
     const coreInvariants = getInstitutionalLessons();
     if (coreInvariants.length > 0) {
       lines.push(`## Core Number One Invariants (${coreInvariants.length})`);
       for (const inv of coreInvariants) {
-        lines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}**`);
+        const count =
+          Object.prototype.hasOwnProperty.call(usageCounts, inv.id) &&
+          typeof usageCounts[inv.id] === 'number'
+            ? usageCounts[inv.id]!
+            : 0;
+        const triggeredNote = count > 0 ? ` *(triggered ${count}x)*` : '';
+        lines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}** (\`${inv.id}\`)${triggeredNote}`);
         lines.push(`  - Prevention Rule: ${inv.preventionRule}`);
       }
       lines.push('');
@@ -622,11 +770,23 @@ export class AuthorityEngine {
     if (relevantLessons.length > 0) {
       lines.push(`## Lessons Learned (${relevantLessons.length}/${activeLessons.length})`);
       for (const l of relevantLessons) {
-        lines.push(`- **${l.title}** [${l.severity}${l.verified ? ', verified' : ''}]`);
+        const usedNote = l.appliedCount > 0 ? `, triggered ${l.appliedCount}x` : '';
+        lines.push(`- **${l.title}** (\`${l.id}\`) [${l.severity}${l.verified ? ', verified' : ''}${usedNote}]`);
         lines.push(`  - Prevention Rule: ${l.preventionRule}`);
         if (l.failedApproaches.length > 0) {
           lines.push(`  - Failed Approaches: ${l.failedApproaches.join('; ')}`);
         }
+      }
+      lines.push('');
+    }
+
+    const recentUsages = Array.isArray(state.lessonUsages) ? state.lessonUsages.slice(-8) : [];
+    if (recentUsages.length > 0) {
+      lines.push(`## Recent Lesson Triggers (${state.lessonUsages.length})`);
+      for (const u of [...recentUsages].reverse()) {
+        lines.push(
+          `- [#${u.seq}] **${u.lessonTitle}** (\`${u.lessonId}\`) [${u.surface} | ${u.outcome}]: ${u.context.slice(0, 180)}`
+        );
       }
       lines.push('');
     }

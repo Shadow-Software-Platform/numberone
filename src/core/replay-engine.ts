@@ -18,9 +18,18 @@ import {
   CategoryDefinition,
   DecisionRecord,
   DirectiveRecord,
+  EVENT_TYPES,
+  EventType,
   IssueRecord,
   KnowledgePractice,
+  LESSON_SOURCE_KINDS,
+  LESSON_TRIGGER_OUTCOMES,
+  LESSON_TRIGGER_SURFACES,
   LessonRecord,
+  LessonSourceKind,
+  LessonTriggerOutcome,
+  LessonTriggerSurface,
+  LessonUsageRecord,
   OfficerRole,
   OfficerStateProjection,
   PromptTraceRecord,
@@ -48,7 +57,7 @@ const OFFICER_DEFAULT_KPIS: Record<OfficerRole, string> = {
   bridge: 'continuous_delivery_score'
 };
 
-export const PROJECTION_VERSION = 7;
+export const PROJECTION_VERSION = 8;
 
 const MAX_THINKING_RECORDS = 250;
 const MAX_PROMPT_TRACES = 250;
@@ -60,6 +69,12 @@ const MAX_RELATED_EVENT_IDS = 100;
 const MAX_TASK_STREAM_ENTRIES = 50;
 const MAX_AGENT_RECORDS = 500;
 const MAX_TASK_STREAM_RECORDS = 500;
+const MAX_LESSON_USAGES = 500;
+
+const VALID_LESSON_SOURCES = new Set<string>(LESSON_SOURCE_KINDS);
+const VALID_LESSON_SURFACES = new Set<string>(LESSON_TRIGGER_SURFACES);
+const VALID_LESSON_OUTCOMES = new Set<string>(LESSON_TRIGGER_OUTCOMES);
+const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
 
 function nullRecord<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
@@ -112,6 +127,8 @@ export function createInitialProjection(workspaceRoot: string, rebuiltAt?: strin
     stream: null,
     files: nullRecord(),
     lessons: nullRecord(),
+    lessonUsages: [],
+    lessonUsageCounts: nullRecord<number>(),
     decisions: nullRecord(),
     directives: nullRecord(),
     issues: nullRecord(),
@@ -148,6 +165,8 @@ function hydrateCachedProjection(raw: WorkspaceProjection): WorkspaceProjection 
     eventCountsByType: hydrateNullRecord(raw.eventCountsByType),
     files: hydrateNullRecord(raw.files),
     lessons: hydrateNullRecord(raw.lessons),
+    lessonUsages: Array.isArray(raw.lessonUsages) ? raw.lessonUsages : [],
+    lessonUsageCounts: hydrateNullRecord(raw.lessonUsageCounts),
     decisions: hydrateNullRecord(raw.decisions),
     directives: hydrateNullRecord(raw.directives),
     issues: hydrateNullRecord(raw.issues),
@@ -946,6 +965,13 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
       const sev = p.severity;
       const severity: LessonRecord['severity'] =
         sev === 'low' || sev === 'medium' || sev === 'high' || sev === 'critical' ? sev : 'medium';
+      const priorAppliedCount = hasOwnSafe(state.lessonUsageCounts, lessonId)
+        ? state.lessonUsageCounts[lessonId]!
+        : 0;
+      const rawSource = asString(p.lessonSource, asString(p.source));
+      const source: LessonSourceKind = VALID_LESSON_SOURCES.has(rawSource)
+        ? (rawSource as LessonSourceKind)
+        : 'workspace';
       state.lessons[lessonId] = {
         id: lessonId,
         eventId: event.id,
@@ -962,7 +988,8 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
         tags: event.tags,
         severity,
         verified: privileged ? Boolean(p.verified) : false,
-        appliedCount: 0,
+        appliedCount: priorAppliedCount,
+        source,
         sourceEventIds: asStringArray(p.sourceEventIds)
       };
       break;
@@ -978,9 +1005,87 @@ export function applyEventToProjection(state: WorkspaceProjection, event: Stream
     }
 
     case 'lesson.applied': {
-      const lessonId = asString(p.lessonId);
-      if (hasOwnSafe(state.lessons, lessonId)) {
-        state.lessons[lessonId]!.appliedCount += 1;
+      const lessonId = asString(p.lessonId).slice(0, 160);
+      if (!lessonId || !isSafeRecordKey(lessonId)) break;
+
+      const existingLesson = hasOwnSafe(state.lessons, lessonId) ? state.lessons[lessonId] : undefined;
+      const rawSurface = asString(p.surface);
+      const surface: LessonTriggerSurface = VALID_LESSON_SURFACES.has(rawSurface)
+        ? (rawSurface as LessonTriggerSurface)
+        : 'manual';
+      const rawOutcome = asString(p.outcome);
+      const outcome: LessonTriggerOutcome = VALID_LESSON_OUTCOMES.has(rawOutcome)
+        ? (rawOutcome as LessonTriggerOutcome)
+        : 'applied';
+      const rawSource = asString(p.lessonSource, asString(p.source));
+      const lessonSource: LessonSourceKind = VALID_LESSON_SOURCES.has(rawSource)
+        ? (rawSource as LessonSourceKind)
+        : existingLesson
+          ? (existingLesson.source ?? 'workspace')
+          : lessonId.startsWith('n1-core-')
+            ? 'core'
+            : lessonId.startsWith('glesson-')
+              ? 'global'
+              : 'workspace';
+
+      state.lessonUsageCounts[lessonId] =
+        (hasOwnSafe(state.lessonUsageCounts, lessonId) ? state.lessonUsageCounts[lessonId]! : 0) + 1;
+
+      if (existingLesson) {
+        existingLesson.appliedCount += 1;
+        existingLesson.lastAppliedAt = event.timestamp;
+        existingLesson.lastAppliedEventId = event.id;
+        existingLesson.lastTriggerSurface = surface;
+        existingLesson.lastTriggerOutcome = outcome;
+      }
+
+      const rawTriggerType = asString(p.triggerEventType);
+      const triggerEventType: EventType | undefined = VALID_EVENT_TYPE_SET.has(rawTriggerType)
+        ? (rawTriggerType as EventType)
+        : undefined;
+      const rawScore =
+        typeof p.score === 'number' && Number.isFinite(p.score) ? Math.round(p.score) : undefined;
+      const rawAgentObj =
+        p.agent && typeof p.agent === 'object' && !Array.isArray(p.agent)
+          ? (p.agent as Record<string, unknown>)
+          : null;
+      const rawTaskObj =
+        p.taskStream && typeof p.taskStream === 'object' && !Array.isArray(p.taskStream)
+          ? (p.taskStream as Record<string, unknown>)
+          : null;
+      const agentId = asString(p.agentId, asString(rawAgentObj?.id)).slice(0, 128) || undefined;
+      const taskStreamId =
+        asString(p.taskStreamId, asString(rawTaskObj?.id)).slice(0, 128) || undefined;
+      const triggerEventId =
+        asString(p.triggerEventId, event.causationId ?? '').slice(0, 128) || undefined;
+
+      const usageRecord: LessonUsageRecord = {
+        id: asString(p.usageId, event.id).slice(0, 128),
+        eventId: event.id,
+        seq: event.seq,
+        timestamp: event.timestamp,
+        lessonId,
+        lessonTitle: asString(p.lessonTitle, existingLesson?.title ?? event.summary).slice(0, 240),
+        lessonSource,
+        surface,
+        outcome,
+        ...(rawScore !== undefined ? { score: rawScore } : {}),
+        matchReasons: asStringArray(p.matchReasons).slice(0, 12),
+        context: asString(p.context, event.summary).slice(0, 1000),
+        ...(triggerEventId ? { triggerEventId } : {}),
+        ...(triggerEventType ? { triggerEventType } : {}),
+        harness: event.harness,
+        sessionId: event.sessionId,
+        actor: event.actor,
+        ...(agentId ? { agentId } : {}),
+        ...(taskStreamId ? { taskStreamId } : {}),
+        affectedPaths: event.affectedPaths.slice(0, 40),
+        tags: event.tags.slice(0, 32)
+      };
+
+      state.lessonUsages.push(usageRecord);
+      if (state.lessonUsages.length > MAX_LESSON_USAGES) {
+        state.lessonUsages.splice(0, state.lessonUsages.length - MAX_LESSON_USAGES);
       }
       break;
     }

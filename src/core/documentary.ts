@@ -61,6 +61,7 @@ export function buildWorkspaceDocumentary(
 
     if (
       ev.type === 'lesson.captured' ||
+      ev.type === 'lesson.applied' ||
       ev.type === 'decision.recorded' ||
       ev.type === 'directive.issued' ||
       ev.type === 'exec.crashed' ||
@@ -92,6 +93,7 @@ export function buildWorkspaceDocumentary(
     `- **Harnesses Spanned**: ${state.harnessesSeen.join(', ') || 'none'}`,
     `- **Sessions Spanned**: ${state.sessionsSeen.length}`,
     `- **Lessons Captured**: ${Object.keys(state.lessons).length}`,
+    `- **Lessons Triggered / Applied**: ${state.lessonUsages?.length ?? 0}`,
     `- **Decisions Recorded**: ${Object.keys(state.decisions).length}`,
     `- **Authoritative Directives**: ${Object.values(state.directives).filter((d) => d.active).length} active / ${Object.keys(state.directives).length} total`,
     `- **Crashes Recorded**: ${state.crashes.length} (${state.crashes.filter((c) => c.resolvedByEventId).length} resolved)`,
@@ -112,6 +114,9 @@ export function buildWorkspaceDocumentary(
       }
       lines.push(`- **Resolution**: ${lesson.resolution}`);
       lines.push(`- **Prevention Rule**: ${lesson.preventionRule}`);
+      lines.push(
+        `- **Applied / Triggered**: ${lesson.appliedCount}x${lesson.lastAppliedAt ? ` (last: ${lesson.lastAppliedAt})` : ''}`
+      );
       lines.push('');
     }
   }

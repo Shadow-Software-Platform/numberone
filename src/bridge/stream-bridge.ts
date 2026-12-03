@@ -8,6 +8,7 @@ import { AuthorityEngine } from '../core/authority-engine.js';
 import { getInstitutionalLessons } from '../core/core-lessons.js';
 import { hashObject, sha256Hex } from '../core/hash.js';
 import { LessonEngine } from '../core/lesson-engine.js';
+import { buildLessonUsageReport } from '../core/lesson-usage.js';
 import { ReplayEngine } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import {
@@ -19,7 +20,14 @@ import {
 import {
   AgentRecord,
   DirectiveRecord,
+  LESSON_SOURCE_KINDS,
+  LESSON_TRIGGER_OUTCOMES,
+  LESSON_TRIGGER_SURFACES,
   LessonRecord,
+  LessonSourceKind,
+  LessonTriggerOutcome,
+  LessonTriggerSurface,
+  LessonUsageRecord,
   PromptTraceRecord,
   ReleaseRecord,
   StreamEvent,
@@ -295,6 +303,10 @@ function classifyEventTopic(event: StreamEvent): {
   }
 }
 
+const VALID_LESSON_SOURCES = new Set<string>(LESSON_SOURCE_KINDS);
+const VALID_LESSON_SURFACES = new Set<string>(LESSON_TRIGGER_SURFACES);
+const VALID_LESSON_OUTCOMES = new Set<string>(LESSON_TRIGGER_OUTCOMES);
+
 function extractLessonFromEventOrState(
   event: StreamEvent,
   state: WorkspaceProjection | null
@@ -303,6 +315,44 @@ function extractLessonFromEventOrState(
   const lessonId = typeof p.lessonId === 'string' && p.lessonId ? p.lessonId : event.id;
   if (state && Object.prototype.hasOwnProperty.call(state.lessons, lessonId)) {
     return state.lessons[lessonId];
+  }
+  const usageCount =
+    state?.lessonUsageCounts && Object.prototype.hasOwnProperty.call(state.lessonUsageCounts, lessonId)
+      ? state.lessonUsageCounts[lessonId]!
+      : event.type === 'lesson.applied'
+        ? 1
+        : 0;
+  const institutional = getInstitutionalLessons().find((l) => l.id === lessonId);
+  if (institutional) {
+    return {
+      ...institutional,
+      appliedCount: Math.max(institutional.appliedCount, usageCount)
+    };
+  }
+  if (event.type === 'lesson.applied') {
+    const sev = p.severity;
+    const severity: LessonRecord['severity'] =
+      sev === 'low' || sev === 'medium' || sev === 'high' || sev === 'critical' ? sev : 'medium';
+    return {
+      id: lessonId,
+      eventId: event.id,
+      seq: event.seq,
+      timestamp: event.timestamp,
+      title: typeof p.lessonTitle === 'string' && p.lessonTitle ? p.lessonTitle : event.summary,
+      problem: typeof p.problem === 'string' ? p.problem : event.summary,
+      rootCause: typeof p.rootCause === 'string' ? p.rootCause : 'Institutional lesson',
+      failedApproaches: [],
+      resolution: typeof p.resolution === 'string' ? p.resolution : '',
+      preventionRule:
+        typeof p.preventionRule === 'string' && p.preventionRule ? p.preventionRule : event.summary,
+      errorSignatures: [],
+      affectedPaths: event.affectedPaths,
+      tags: event.tags,
+      severity,
+      verified: Boolean(p.verified),
+      appliedCount: usageCount,
+      sourceEventIds: []
+    };
   }
   if (event.type !== 'lesson.captured') return undefined;
   const sev = p.severity;
@@ -333,10 +383,69 @@ function extractLessonFromEventOrState(
     tags: event.tags,
     severity,
     verified: Boolean(p.verified),
-    appliedCount: 0,
+    appliedCount: usageCount,
     sourceEventIds: Array.isArray(p.sourceEventIds)
       ? p.sourceEventIds.filter((x): x is string => typeof x === 'string')
       : []
+  };
+}
+
+function extractLessonUsageFromEventOrState(
+  event: StreamEvent,
+  state: WorkspaceProjection | null
+): LessonUsageRecord | undefined {
+  if (event.type !== 'lesson.applied') return undefined;
+  if (state && Array.isArray(state.lessonUsages)) {
+    const existing = state.lessonUsages.find((u) => u.eventId === event.id);
+    if (existing) return existing;
+  }
+  const p = event.payload ?? {};
+  const lessonId = typeof p.lessonId === 'string' && p.lessonId ? p.lessonId : '';
+  if (!lessonId) return undefined;
+  const rawSurface = typeof p.surface === 'string' ? p.surface : 'manual';
+  const surface: LessonTriggerSurface = VALID_LESSON_SURFACES.has(rawSurface)
+    ? (rawSurface as LessonTriggerSurface)
+    : 'manual';
+  const rawOutcome = typeof p.outcome === 'string' ? p.outcome : 'applied';
+  const outcome: LessonTriggerOutcome = VALID_LESSON_OUTCOMES.has(rawOutcome)
+    ? (rawOutcome as LessonTriggerOutcome)
+    : 'applied';
+  const rawSource =
+    typeof p.lessonSource === 'string'
+      ? p.lessonSource
+      : typeof p.source === 'string'
+        ? p.source
+        : 'workspace';
+  const lessonSource: LessonSourceKind = VALID_LESSON_SOURCES.has(rawSource)
+    ? (rawSource as LessonSourceKind)
+    : 'workspace';
+  return {
+    id: typeof p.usageId === 'string' && p.usageId ? p.usageId : event.id,
+    eventId: event.id,
+    seq: event.seq,
+    timestamp: event.timestamp,
+    lessonId,
+    lessonTitle: typeof p.lessonTitle === 'string' && p.lessonTitle ? p.lessonTitle : event.summary,
+    lessonSource,
+    surface,
+    outcome,
+    ...(typeof p.score === 'number' && Number.isFinite(p.score) ? { score: Math.round(p.score) } : {}),
+    matchReasons: Array.isArray(p.matchReasons)
+      ? p.matchReasons.filter((x): x is string => typeof x === 'string')
+      : [],
+    context: typeof p.context === 'string' && p.context ? p.context : event.summary,
+    ...(typeof p.triggerEventId === 'string' && p.triggerEventId
+      ? { triggerEventId: p.triggerEventId }
+      : event.causationId
+        ? { triggerEventId: event.causationId }
+        : {}),
+    harness: event.harness,
+    sessionId: event.sessionId,
+    actor: event.actor,
+    ...(typeof p.agentId === 'string' && p.agentId ? { agentId: p.agentId } : {}),
+    ...(typeof p.taskStreamId === 'string' && p.taskStreamId ? { taskStreamId: p.taskStreamId } : {}),
+    affectedPaths: event.affectedPaths,
+    tags: event.tags
   };
 }
 
@@ -655,6 +764,9 @@ export function buildBridgeEnvelope(
   if (classified.topic === 'lessons') {
     envelope.lessonAction = classified.lessonAction;
     envelope.lesson = extractLessonFromEventOrState(event, context.state);
+    if (event.type === 'lesson.applied') {
+      envelope.lessonUsage = extractLessonUsageFromEventOrState(event, context.state);
+    }
   } else if (classified.topic === 'updates') {
     envelope.releaseAction = classified.releaseAction;
     envelope.release = extractReleaseFromEventOrState(event, context.state);
@@ -871,7 +983,18 @@ export function syncBridgeLiveFeedFiles(
       }
     : null;
 
-  const institutionalLessons = getInstitutionalLessons();
+  const usageCounts = state.lessonUsageCounts ?? {};
+  const lessonUsages = Array.isArray(state.lessonUsages) ? state.lessonUsages : [];
+  const institutionalLessons = getInstitutionalLessons().map((l) => {
+    const count =
+      Object.prototype.hasOwnProperty.call(usageCounts, l.id) && typeof usageCounts[l.id] === 'number'
+        ? usageCounts[l.id]!
+        : l.appliedCount;
+    return {
+      ...l,
+      appliedCount: Math.max(l.appliedCount, count)
+    };
+  });
 
   atomicWriteJsonSync(
     paths.lessonsJson,
@@ -881,8 +1004,11 @@ export function syncBridgeLiveFeedFiles(
       ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
       streamHeadSeq: state.lastSeq,
       lessonCount: activeLessons.length,
+      usageCount: lessonUsages.length,
+      usageCountsByLessonId: usageCounts,
       lessons: activeLessons,
-      coreLessons: institutionalLessons
+      coreLessons: institutionalLessons,
+      recentUsages: lessonUsages.slice(-50)
     },
     0o600
   );
@@ -958,6 +1084,7 @@ export function syncBridgeLiveFeedFiles(
     `- Installed Number One Version: \`v${currentVersion}\``,
     `- Tracked Agents: ${activeAgents.length} active / ${allAgents.length} total`,
     `- Tracked Task Streams: ${activeTaskStreams.length} active / ${allTaskStreams.length} total`,
+    `- Lesson Triggers Recorded: ${lessonUsages.length}`,
     ''
   ];
 
@@ -1002,7 +1129,8 @@ export function syncBridgeLiveFeedFiles(
   if (institutionalLessons.length > 0) {
     mdLines.push(`## Core Number One Invariants (${institutionalLessons.length})`);
     for (const inv of institutionalLessons) {
-      mdLines.push(`### [L1 | ${inv.severity.toUpperCase()}] ${inv.title}`);
+      const usedNote = inv.appliedCount > 0 ? ` — triggered ${inv.appliedCount}x` : '';
+      mdLines.push(`### [L1 | ${inv.severity.toUpperCase()}] ${inv.title}${usedNote}`);
       mdLines.push(`- **Prevention Rule**: ${inv.preventionRule}`);
       if (inv.resolution) mdLines.push(`- **Resolution**: ${inv.resolution}`);
       mdLines.push('');
@@ -1014,8 +1142,9 @@ export function syncBridgeLiveFeedFiles(
     mdLines.push('_No active lessons captured yet._');
   } else {
     for (const l of activeLessons.slice(-25).reverse()) {
+      const usedNote = l.appliedCount > 0 ? `, used ${l.appliedCount}x` : '';
       mdLines.push(
-        `### [#${l.seq}] ${l.title} (${l.severity}${l.verified ? ', verified' : ''})`
+        `### [#${l.seq}] ${l.title} (${l.severity}${l.verified ? ', verified' : ''}${usedNote})`
       );
       mdLines.push(`- **Prevention Rule**: ${l.preventionRule}`);
       if (l.resolution) mdLines.push(`- **Resolution**: ${l.resolution}`);
@@ -1027,6 +1156,17 @@ export function syncBridgeLiveFeedFiles(
       }
       mdLines.push('');
     }
+  }
+
+  if (lessonUsages.length > 0) {
+    mdLines.push(`## Recent Lesson Triggers & Usage (${lessonUsages.length})`);
+    for (const u of lessonUsages.slice(-15).reverse()) {
+      const scoreNote = u.score !== undefined ? `, score=${u.score}` : '';
+      mdLines.push(
+        `- [#${u.seq}] **${u.lessonTitle}** (\`${u.lessonId}\`) [${u.surface} | ${u.outcome}${scoreNote}] via \`${u.harness}\`: ${u.context.replace(/\s+/g, ' ').slice(0, 220)}`
+      );
+    }
+    mdLines.push('');
   }
 
   if (promptTraces.length > 0) {
@@ -1127,6 +1267,7 @@ export class StreamBridge {
   private lastPropagatedSeq = 0;
   private totalMessagesPropagated = 0;
   private lessonsPropagated = 0;
+  private lessonUsagesPropagated = 0;
   private updatesPropagated = 0;
   private directivesPropagated = 0;
   private promptsPropagated = 0;
@@ -1481,6 +1622,7 @@ export class StreamBridge {
       streamHeadSeq: headSeq,
       totalMessagesPropagated: this.totalMessagesPropagated,
       lessonsPropagated: this.lessonsPropagated,
+      lessonUsagesPropagated: this.lessonUsagesPropagated,
       updatesPropagated: this.updatesPropagated,
       directivesPropagated: this.directivesPropagated,
       promptsPropagated: this.promptsPropagated,
@@ -1569,8 +1711,12 @@ export class StreamBridge {
       }
     }
 
-    if (envelope.topic === 'lessons') this.lessonsPropagated += 1;
-    else if (envelope.topic === 'updates') this.updatesPropagated += 1;
+    if (envelope.topic === 'lessons') {
+      this.lessonsPropagated += 1;
+      if (envelope.lessonAction === 'applied') {
+        this.lessonUsagesPropagated += 1;
+      }
+    } else if (envelope.topic === 'updates') this.updatesPropagated += 1;
     else if (envelope.topic === 'directives') this.directivesPropagated += 1;
     else if (envelope.topic === 'prompts') this.promptsPropagated += 1;
     if (envelope.topic === 'agents' || envelope.agent) this.agentsPropagated += 1;
@@ -2034,13 +2180,61 @@ export class StreamBridge {
       if (method === 'GET' && pathname === '/lessons') {
         const state = this.replayEngine.getCurrentState();
         const activeLessons = Object.values(state.lessons).filter((l) => !l.supersededBy);
+        const usageCounts = state.lessonUsageCounts ?? {};
+        const coreLessons = getInstitutionalLessons().map((l) => ({
+          ...l,
+          appliedCount: Math.max(
+            l.appliedCount,
+            Object.prototype.hasOwnProperty.call(usageCounts, l.id) &&
+              typeof usageCounts[l.id] === 'number'
+              ? usageCounts[l.id]!
+              : 0
+          )
+        }));
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(
           JSON.stringify({
             streamHeadSeq: state.lastSeq,
-            lessons: activeLessons
+            lessons: activeLessons,
+            coreLessons,
+            usageCount: Array.isArray(state.lessonUsages) ? state.lessonUsages.length : 0,
+            usageCountsByLessonId: usageCounts
           })
         );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/lessons/usage') {
+        const state = this.replayEngine.getCurrentState();
+        const lessonIdFilter = parsedUrl.searchParams.get('lessonId')?.trim() || undefined;
+        const surfaceRaw = parsedUrl.searchParams.get('surface')?.trim() || undefined;
+        const outcomeRaw = parsedUrl.searchParams.get('outcome')?.trim() || undefined;
+        const sourceRaw = parsedUrl.searchParams.get('source')?.trim() || undefined;
+        const harnessFilter = parsedUrl.searchParams.get('harness')?.trim() || undefined;
+        const rawLimit = parsedUrl.searchParams.get('limit')?.trim();
+        const limit =
+          rawLimit && /^\d+$/.test(rawLimit)
+            ? Math.max(1, Math.min(200, Number.parseInt(rawLimit, 10)))
+            : undefined;
+        const report = buildLessonUsageReport(this.store, state, {
+          lessonId: lessonIdFilter,
+          surface:
+            surfaceRaw && VALID_LESSON_SURFACES.has(surfaceRaw)
+              ? (surfaceRaw as LessonTriggerSurface)
+              : undefined,
+          outcome:
+            outcomeRaw && VALID_LESSON_OUTCOMES.has(outcomeRaw)
+              ? (outcomeRaw as LessonTriggerOutcome)
+              : undefined,
+          source:
+            sourceRaw && VALID_LESSON_SOURCES.has(sourceRaw)
+              ? (sourceRaw as LessonSourceKind)
+              : undefined,
+          harness: harnessFilter,
+          limit
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(report));
         return;
       }
 

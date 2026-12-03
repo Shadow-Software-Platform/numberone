@@ -99,7 +99,7 @@ export const BlobRefSchema = z.object({
 
 export type BlobRef = z.infer<typeof BlobRefSchema>;
 
-export const PersistenceBackendKindSchema = z.enum(['github', 'jira', 'directory']);
+export const PersistenceBackendKindSchema = z.enum(['github', 'jira', 'directory', 'git']);
 export type PersistenceBackendKind = z.infer<typeof PersistenceBackendKindSchema>;
 
 export const RemoteRecordRefSchema = z.object({
@@ -751,6 +751,15 @@ export interface NumberOneConfig {
       targetDir: string;
       projectKey?: string;
     };
+    git?: {
+      enabled: boolean;
+      ref?: string;
+      remote?: string;
+      pushRemote?: boolean;
+      requireRemotePush?: boolean;
+      includeBlobs?: boolean;
+      maxBlobBytes?: number;
+    };
     github?: {
       enabled: boolean;
       owner: string;
@@ -759,6 +768,11 @@ export interface NumberOneConfig {
       apiBaseUrl?: string;
       tokenEnvVar?: string;
       useGhCli?: boolean;
+      issueSyncMode?: 'issues-only' | 'governance' | 'all-legacy';
+      persistStreamInGit?: boolean;
+      gitStreamRef?: string;
+      gitRemote?: string;
+      pushGitStream?: boolean;
     };
     jira?: {
       enabled: boolean;

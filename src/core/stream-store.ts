@@ -383,6 +383,7 @@ export class StreamStore {
           : {}),
         persistence: {
           directory: config?.persistence?.directory ?? existing?.persistence?.directory,
+          git: config?.persistence?.git ?? existing?.persistence?.git,
           github: config?.persistence?.github ?? existing?.persistence?.github,
           jira: config?.persistence?.jira ?? existing?.persistence?.jira
         },

@@ -12,9 +12,10 @@ export * from './core/whitepaper.js';
 export * from './core/tenant.js';
 export * from './core/tenant-wizard.js';
 
-// Distributed Persistence Layer (.numberone + Directory/Worktree + GitHub + Jira)
+// Distributed Persistence Layer (.numberone + Directory/Worktree + Git Stream + GitHub + Jira)
 export * from './persistence/types.js';
 export * from './persistence/directory-adapter.js';
+export * from './persistence/git-adapter.js';
 export * from './persistence/github-adapter.js';
 export * from './persistence/jira-adapter.js';
 export * from './persistence/fabric.js';

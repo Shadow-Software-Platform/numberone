@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { RemoteRecordRef, StreamEvent } from '../core/types.js';
+import { BlobRef, RemoteRecordRef, StreamEvent } from '../core/types.js';
 import {
   isTrustedHostForAmbientToken,
   readResponseJsonBounded,
@@ -9,11 +9,16 @@ import {
 } from '../utils/http.js';
 import { redactSecrets } from '../utils/redactor.js';
 import {
+  PermanentSyncError,
   PersistenceAdapter,
   PulledExternalEvent,
   PushEventContext,
   PushEventOutcome
 } from './types.js';
+
+export const GITHUB_MAX_BODY_CHARS = 65_536;
+
+export type GitHubIssueSyncMode = 'issues-only' | 'governance' | 'all-legacy';
 
 export interface GitHubAdapterConfig {
   enabled: boolean;
@@ -25,6 +30,34 @@ export interface GitHubAdapterConfig {
   tokenEnvVar?: string;
   useGhCli?: boolean;
   allowPrivateHosts?: boolean;
+  /**
+   * Controls which Number One events mirror to GitHub Issues / Projects v2.
+   * - `'issues-only'` (default): Strictly Scrum/issue items (`issue.opened`, `issue.updated`, `issue.resolved`, `issue.reopened`).
+   * - `'governance'`: Issue items plus institutional governance (`issue.*`, `lesson.*`, `decision.*`, `directive.*`, `crew.*`).
+   * - `'all-legacy'`: Legacy behavior mirroring all non-high-frequency events.
+   */
+  issueSyncMode?: GitHubIssueSyncMode;
+  persistStreamInGit?: boolean;
+  gitStreamRef?: string;
+  gitRemote?: string;
+  pushGitStream?: boolean;
+}
+
+export class GitHubApiError extends Error {
+  public readonly status: number;
+  public readonly method: string;
+  public readonly apiPath: string;
+  public readonly responseText: string;
+
+  constructor(method: string, apiPath: string, status: number, responseText: string) {
+    const redacted = redactSecrets(responseText);
+    super(`GitHub API ${method} ${apiPath} failed (${status}): ${redacted.slice(0, 300)}`);
+    this.name = 'GitHubApiError';
+    this.status = status;
+    this.method = method;
+    this.apiPath = apiPath;
+    this.responseText = redacted;
+  }
 }
 
 export const GITHUB_LABELS: Array<{ name: string; color: string; description: string }> = [
@@ -41,12 +74,44 @@ export const GITHUB_LABELS: Array<{ name: string; color: string; description: st
   { name: 'n1:officer:bridge', color: 'bfdadc', description: 'Bridge Officer (Release & Continuous Delivery)' }
 ];
 
+const ISSUE_ONLY_LABEL_NAMES = new Set([
+  'n1:stream',
+  'n1:issue',
+  'n1:officer:engineering',
+  'n1:officer:security',
+  'n1:officer:bridge'
+]);
+
 const EMBEDDED_MARKER_PREFIX = 'numberone:event';
 const SAFE_GH_SEGMENT_RX = /^[A-Za-z0-9._-]{1,100}$/;
 const SAFE_NUMERIC_ID_RX = /^\d{1,20}$/;
 
 function isSafeGitHubSegment(value: string): boolean {
   return SAFE_GH_SEGMENT_RX.test(value) && value !== '.' && value !== '..';
+}
+
+function neutralizeHtmlComment(text: string): string {
+  return text.replaceAll('-->', '--\\>').replaceAll('--!>', '--!\\>');
+}
+
+function safeSliceChars(text: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  // Avoid splitting a UTF-16 surrogate pair
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function stripTrailingSlashes(url: string): string {
+  let end = url.length;
+  while (end > 0 && url.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  return end === url.length ? url : url.slice(0, end);
 }
 
 export interface GitHubEmbeddedMeta {
@@ -62,11 +127,229 @@ export interface GitHubEmbeddedMeta {
   fallbackFields: string[];
 }
 
+export interface BuildGitHubIssueBodyOptions {
+  maxChars?: number;
+  maxAffectedPaths?: number;
+  maxAffectedPathsChars?: number;
+  maxPayloadChars?: number;
+  maxBlobsListed?: number;
+  maxMetaBlobs?: number;
+  extraFallbackBlobs?: BlobRef[];
+}
+
+export interface BuildGitHubIssueBodyResult {
+  body: string;
+  fallbackFields: string[];
+  truncatedFields: string[];
+  truncated: boolean;
+  meta: GitHubEmbeddedMeta;
+}
+
+/**
+ * Determines whether a Number One stream event should be mirrored to GitHub Issues / Projects v2.
+ * Defaults to `'issues-only'` so raw stream/telemetry events persist natively in Git (`refs/numberone/stream`)
+ * instead of polluting the repository's GitHub Issues tracker.
+ */
+export function shouldSyncEventToGitHubIssues(
+  event: StreamEvent,
+  mode: GitHubIssueSyncMode = 'issues-only'
+): { sync: boolean; reason?: string } {
+  if (
+    event.type === 'workspace.snapshot' ||
+    event.type === 'fs.created' ||
+    event.type === 'fs.modified' ||
+    event.type === 'fs.deleted' ||
+    event.type === 'fs.renamed' ||
+    event.type === 'exec.started' ||
+    event.type === 'sync.pushed' ||
+    event.type === 'sync.pulled' ||
+    event.type === 'sync.reconciled'
+  ) {
+    return {
+      sync: false,
+      reason: `Routed to .numberone / Git stream persistence (high-frequency local event ${event.type})`
+    };
+  }
+
+  if (mode === 'all-legacy') {
+    return { sync: true };
+  }
+
+  if (
+    event.type === 'issue.opened' ||
+    event.type === 'issue.updated' ||
+    event.type === 'issue.resolved' ||
+    event.type === 'issue.reopened'
+  ) {
+    return { sync: true };
+  }
+
+  if (mode === 'governance') {
+    if (
+      event.type.startsWith('lesson.') ||
+      event.type === 'decision.recorded' ||
+      event.type.startsWith('directive.') ||
+      event.type.startsWith('crew.')
+    ) {
+      return { sync: true };
+    }
+    return {
+      sync: false,
+      reason: `GitHub Issues governance mode excludes telemetry/stream event ${event.type} (persisted in local .numberone / Git stream instead)`
+    };
+  }
+
+  return {
+    sync: false,
+    reason: `GitHub Issues sync is reserved for issue.* Scrum items (event ${event.type} persisted in local .numberone / Git stream instead)`
+  };
+}
+
 /**
  * Pure deterministic builder for GitHub Issue/Comment markdown body with embedded integrity block.
- * Neutralizes `-->` and `--!>` in payload previews and redacts metadata BEFORE JSON serialization.
+ * Strictly enforces GitHub's 65,536-character body limit, neutralizes `-->` and `--!>` in payload
+ * previews, redacts metadata BEFORE JSON serialization, and records any truncated fields as fallbackFields.
  */
-export function buildGitHubIssueBody(event: StreamEvent, fallbackFields: string[]): string {
+export function buildGitHubIssueBodyResult(
+  event: StreamEvent,
+  fallbackFields: string[],
+  options: BuildGitHubIssueBodyOptions = {}
+): BuildGitHubIssueBodyResult {
+  const maxChars = Math.max(
+    512,
+    Math.min(
+      typeof options.maxChars === 'number' && Number.isFinite(options.maxChars)
+        ? Math.floor(options.maxChars)
+        : GITHUB_MAX_BODY_CHARS,
+      GITHUB_MAX_BODY_CHARS
+    )
+  );
+  const maxAffectedPaths = Math.max(0, options.maxAffectedPaths ?? 50);
+  const maxAffectedPathsChars = Math.max(256, options.maxAffectedPathsChars ?? 4_000);
+  const maxPayloadChars = Math.min(
+    Math.max(128, options.maxPayloadChars ?? 6_000),
+    Math.max(256, maxChars - 1_536)
+  );
+  const maxBlobsListed = Math.max(0, options.maxBlobsListed ?? 30);
+  const maxMetaBlobs = Math.max(0, options.maxMetaBlobs ?? 32);
+
+  const truncatedFields: string[] = [];
+  const allFallbackFields = new Set<string>(
+    fallbackFields.map((f) => neutralizeHtmlComment(redactSecrets(f)).slice(0, 80)).filter(Boolean)
+  );
+  const markTruncated = (field: string): void => {
+    if (!truncatedFields.includes(field)) truncatedFields.push(field);
+    allFallbackFields.add(field);
+  };
+
+  // Deduplicate event blobs + optional overflow fallback blobs by sha256
+  const combinedBlobs: BlobRef[] = [];
+  const seenBlobSha = new Set<string>();
+  for (const b of event.blobs) {
+    if (!seenBlobSha.has(b.sha256)) {
+      seenBlobSha.add(b.sha256);
+      combinedBlobs.push(b);
+    }
+  }
+  for (const b of options.extraFallbackBlobs ?? []) {
+    if (!seenBlobSha.has(b.sha256)) {
+      seenBlobSha.add(b.sha256);
+      combinedBlobs.push(b);
+    }
+  }
+
+  const safeHarness = safeSliceChars(neutralizeHtmlComment(redactSecrets(event.harness)), 120);
+  const safeSessionId = safeSliceChars(neutralizeHtmlComment(redactSecrets(event.sessionId)), 120);
+  const safeActorId = safeSliceChars(neutralizeHtmlComment(redactSecrets(event.actor.id)), 200);
+
+  const lines: string[] = [
+    `## Number One Stream Event \`#${event.seq}\` (\`${event.type}\`)`,
+    '',
+    `- **Event ID**: \`${event.id}\``,
+    `- **Timestamp**: ${event.timestamp}`,
+    `- **Actor**: \`${event.actor.kind}:${safeActorId}\``,
+    `- **Harness / Session**: \`${safeHarness}\` / \`${safeSessionId}\``,
+    `- **Integrity Hash**: \`${event.hash}\``,
+    ''
+  ];
+
+  // Bounded Affected Paths section
+  if (event.affectedPaths.length > 0) {
+    const pathLines: string[] = [];
+    let usedPathChars = 0;
+    for (const rawPath of event.affectedPaths) {
+      if (pathLines.length >= maxAffectedPaths) break;
+      const safePath = safeSliceChars(neutralizeHtmlComment(redactSecrets(rawPath)), 300);
+      const formatted = `- \`${safePath}\``;
+      if (pathLines.length > 0 && usedPathChars + formatted.length + 1 > maxAffectedPathsChars) {
+        break;
+      }
+      pathLines.push(formatted);
+      usedPathChars += formatted.length + 1;
+    }
+    if (pathLines.length < event.affectedPaths.length) {
+      const omitted = event.affectedPaths.length - pathLines.length;
+      pathLines.push(
+        `- … and ${omitted} more path(s) (${event.affectedPaths.length} total; full list preserved in \`.numberone\`)`
+      );
+      markTruncated('affectedPaths');
+    }
+    lines.push('### Affected Paths', ...pathLines, '');
+  }
+
+  // Bounded Details (payload) section
+  const redactedPayloadJson = redactSecrets(JSON.stringify(event.payload, null, 2));
+  let payloadPreview: string;
+  if (redactedPayloadJson.length > maxPayloadChars) {
+    const omitted = redactedPayloadJson.length - maxPayloadChars;
+    payloadPreview =
+      neutralizeHtmlComment(safeSliceChars(redactedPayloadJson, maxPayloadChars)) +
+      `\n... [truncated ${omitted} chars; full payload preserved in .numberone]`;
+    markTruncated('payload');
+  } else {
+    payloadPreview = neutralizeHtmlComment(redactedPayloadJson);
+  }
+  lines.push('### Details', '```json', payloadPreview, '```', '');
+
+  // Bounded Fallback Integrity Pointers section
+  if (combinedBlobs.length > 0 || allFallbackFields.size > 0) {
+    const blobLines: string[] = [];
+    let usedBlobChars = 0;
+    for (const blob of combinedBlobs) {
+      if (blobLines.length >= maxBlobsListed) break;
+      const safeKey = safeSliceChars(neutralizeHtmlComment(redactSecrets(blob.key)), 120);
+      const formatted = `- **${safeKey}**: \`${blob.uri}\` (${blob.sizeBytes} bytes, ${blob.contentType})`;
+      if (blobLines.length > 0 && usedBlobChars + formatted.length + 1 > 4_000) break;
+      blobLines.push(formatted);
+      usedBlobChars += formatted.length + 1;
+    }
+    if (blobLines.length < combinedBlobs.length) {
+      const omittedBlobs = combinedBlobs.length - blobLines.length;
+      blobLines.push(`- … and ${omittedBlobs} more fallback blob(s) in \`.numberone\``);
+      markTruncated('blobs');
+    }
+    lines.push('### `.numberone` Fallback Integrity Pointers', ...blobLines);
+    if (allFallbackFields.size > 0) {
+      lines.push(`- **Local Fallback Fields**: ${Array.from(allFallbackFields).slice(0, 32).join(', ')}`);
+    }
+    lines.push('');
+  }
+
+  // Build bounded embedded integrity metadata footer (always valid JSON and never truncated)
+  const extraShas = new Set((options.extraFallbackBlobs ?? []).map((b) => b.sha256));
+  const metaBlobs: Array<{ key: string; uri: string; sha256: string }> = [];
+  for (const b of combinedBlobs) {
+    if (metaBlobs.length >= maxMetaBlobs && !extraShas.has(b.sha256)) continue;
+    metaBlobs.push({
+      key: safeSliceChars(neutralizeHtmlComment(redactSecrets(b.key)), 80),
+      uri: b.uri,
+      sha256: b.sha256
+    });
+  }
+  if (metaBlobs.length < combinedBlobs.length) {
+    markTruncated('blobs');
+  }
+
   const meta: GitHubEmbeddedMeta = {
     schemaVersion: 1,
     eventId: event.id,
@@ -74,47 +357,72 @@ export function buildGitHubIssueBody(event: StreamEvent, fallbackFields: string[
     type: event.type,
     hash: event.hash,
     prevHash: event.prevHash,
-    harness: redactSecrets(event.harness),
-    sessionId: redactSecrets(event.sessionId),
-    fallbackBlobs: event.blobs.map((b) => ({ key: redactSecrets(b.key), uri: b.uri, sha256: b.sha256 })),
-    fallbackFields: fallbackFields.map((f) => redactSecrets(f))
+    harness: safeHarness,
+    sessionId: safeSessionId,
+    fallbackBlobs: metaBlobs,
+    fallbackFields: Array.from(allFallbackFields).slice(0, 32)
   };
 
-  const payloadPreview = redactSecrets(JSON.stringify(event.payload, null, 2))
-    .slice(0, 6000)
-    .replaceAll('-->', '--\\>')
-    .replaceAll('--!>', '--!\\>');
-
-  const lines: string[] = [
-    `## Number One Stream Event \`#${event.seq}\` (\`${event.type}\`)`,
-    '',
-    `- **Event ID**: \`${event.id}\``,
-    `- **Timestamp**: ${event.timestamp}`,
-    `- **Actor**: \`${event.actor.kind}:${redactSecrets(event.actor.id)}\``,
-    `- **Harness / Session**: \`${meta.harness}\` / \`${meta.sessionId}\``,
-    `- **Integrity Hash**: \`${event.hash}\``,
-    ''
-  ];
-
-  if (event.affectedPaths.length > 0) {
-    lines.push(`### Affected Paths`, ...event.affectedPaths.map((p) => `- \`${p}\``), '');
+  const maxFooterChars = Math.min(8_192, Math.floor(maxChars * 0.5));
+  const buildFooter = (): string => `\n<!-- numberone:event ${JSON.stringify(meta)} -->`;
+  let footer = buildFooter();
+  while (footer.length > maxFooterChars && meta.fallbackBlobs.length > 0) {
+    meta.fallbackBlobs.pop();
+    markTruncated('blobs');
+    meta.fallbackFields = Array.from(allFallbackFields).slice(0, 32);
+    footer = buildFooter();
   }
 
-  lines.push('### Details', '```json', payloadPreview, '```', '');
+  let narrative = neutralizeHtmlComment(redactSecrets(lines.join('\n')));
+  let availableNarrative = maxChars - footer.length;
 
-  if (event.blobs.length > 0 || fallbackFields.length > 0) {
-    lines.push('### `.numberone` Fallback Integrity Pointers');
-    for (const blob of event.blobs) {
-      lines.push(`- **${redactSecrets(blob.key)}**: \`${blob.uri}\` (${blob.sizeBytes} bytes, ${blob.contentType})`);
+  if (narrative.length > availableNarrative) {
+    markTruncated('bodyTruncated');
+    meta.fallbackFields = Array.from(allFallbackFields).slice(0, 32);
+    footer = buildFooter();
+    availableNarrative = maxChars - footer.length;
+
+    const notice = `\n\n_[Truncated to fit GitHub's ${maxChars}-character body limit; full event preserved in \`.numberone\`]_`;
+    if (availableNarrative > notice.length) {
+      let cut = safeSliceChars(narrative, availableNarrative - notice.length);
+      // Close an unclosed fenced code block if slicing landed inside one
+      const fenceCount = (cut.match(/```/g) ?? []).length;
+      if (fenceCount % 2 === 1 && cut.length + 5 <= availableNarrative - notice.length) {
+        cut = `${cut}\n\`\`\``;
+      } else if (fenceCount % 2 === 1) {
+        cut = `${safeSliceChars(cut, Math.max(0, availableNarrative - notice.length - 5))}\n\`\`\``;
+      }
+      // Avoid leaving a dangling `--` or `--!` that could interact with HTML comment parsing
+      if (cut.endsWith('--!') || cut.endsWith('--')) {
+        cut = cut.slice(0, cut.length - (cut.endsWith('--!') ? 3 : 2));
+      }
+      narrative = `${cut}${notice}`;
+    } else {
+      narrative = safeSliceChars(narrative, Math.max(0, availableNarrative));
     }
-    if (fallbackFields.length > 0) {
-      lines.push(`- **Local Fallback Fields**: ${meta.fallbackFields.join(', ')}`);
-    }
-    lines.push('');
   }
 
-  const narrative = redactSecrets(lines.join('\n'));
-  return `${narrative}\n<!-- numberone:event ${JSON.stringify(meta)} -->`;
+  const finalBody = `${narrative}${footer}`;
+  return {
+    body: finalBody,
+    fallbackFields: Array.from(allFallbackFields),
+    truncatedFields,
+    truncated: truncatedFields.length > 0,
+    meta
+  };
+}
+
+/**
+ * Pure deterministic builder for GitHub Issue/Comment markdown body with embedded integrity block.
+ * Neutralizes `-->` and `--!>` in payload previews, redacts metadata BEFORE JSON serialization,
+ * and guarantees output length never exceeds GitHub's 65,536-character limit.
+ */
+export function buildGitHubIssueBody(
+  event: StreamEvent,
+  fallbackFields: string[],
+  options?: BuildGitHubIssueBodyOptions
+): string {
+  return buildGitHubIssueBodyResult(event, fallbackFields, options).body;
 }
 
 /**
@@ -201,12 +509,22 @@ export function buildGitHubProjectV2LookupQueries(owner: string, repo: string, n
   ];
 }
 
+function isGitHubBodyTooLongError(err: unknown): boolean {
+  if (err instanceof GitHubApiError && err.status === 422) {
+    return /body.*too long|maximum is 65536|too large|length/i.test(err.responseText);
+  }
+  return false;
+}
+
 /**
  * GitHub Issues + Labels + Milestones + Comments + Projects v2 persistence adapter.
+ * Defaults to `issueSyncMode: 'issues-only'` so only Scrum / issue-tracking items (`issue.*`)
+ * are mirrored to GitHub Issues while raw stream events persist natively in Git (`refs/numberone/stream`).
  */
 export class GitHubPersistenceAdapter implements PersistenceAdapter {
   public readonly backend = 'github' as const;
   public readonly name: string;
+  public readonly issueSyncMode: GitHubIssueSyncMode;
   private readonly config: GitHubAdapterConfig;
   private readonly apiBaseUrl: string;
   private readonly repoBasePath: string;
@@ -218,7 +536,8 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
 
   constructor(config: GitHubAdapterConfig) {
     this.config = config;
-    this.apiBaseUrl = (config.apiBaseUrl ?? 'https://api.github.com').replace(/\/$/, '');
+    this.apiBaseUrl = stripTrailingSlashes(config.apiBaseUrl ?? 'https://api.github.com');
+    this.issueSyncMode = config.issueSyncMode ?? 'issues-only';
     this.name = `github:${config.owner}/${config.repo}`;
     if (
       config.enabled &&
@@ -287,7 +606,7 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
     });
     if (!res.ok) {
       const txt = await readResponseTextBounded(res, 100_000).catch(() => '');
-      throw new Error(`GitHub API ${method} ${apiPath} failed (${res.status}): ${redactSecrets(txt).slice(0, 300)}`);
+      throw new GitHubApiError(method, apiPath, res.status, txt);
     }
     if (res.status === 204) return undefined as T;
     return await readResponseJsonBounded<T>(res, 5_000_000);
@@ -325,7 +644,12 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
       return;
     }
 
-    for (const label of GITHUB_LABELS) {
+    const targetLabels =
+      this.issueSyncMode === 'issues-only'
+        ? GITHUB_LABELS.filter((l) => ISSUE_ONLY_LABEL_NAMES.has(l.name))
+        : GITHUB_LABELS;
+
+    for (const label of targetLabels) {
       if (!this.availableLabels.has(label.name)) {
         try {
           const created = await this.request<{ name: string }>('POST', `${this.repoBasePath}/labels`, label);
@@ -416,29 +740,119 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
     return null;
   }
 
-  public async pushEvent(event: StreamEvent, context: PushEventContext): Promise<PushEventOutcome> {
-    await this.ensureTaxonomy();
+  private storeOverflowPayloadBlob(event: StreamEvent, context: PushEventContext): BlobRef | undefined {
+    if (!context.storeFallbackBlob) return undefined;
+    try {
+      const overflowPayload = JSON.stringify(
+        {
+          eventId: event.id,
+          seq: event.seq,
+          type: event.type,
+          summary: event.summary,
+          affectedPaths: event.affectedPaths,
+          payload: event.payload
+        },
+        null,
+        2
+      );
+      return context.storeFallbackBlob(
+        'github-overflow-payload',
+        overflowPayload,
+        'application/json'
+      );
+    } catch {
+      return undefined;
+    }
+  }
 
-    if (
-      event.type === 'workspace.snapshot' ||
-      event.type === 'fs.created' ||
-      event.type === 'fs.modified' ||
-      event.type === 'fs.deleted' ||
-      event.type === 'fs.renamed' ||
-      event.type === 'exec.started' ||
-      event.type === 'sync.pushed' ||
-      event.type === 'sync.pulled' ||
-      event.type === 'sync.reconciled'
-    ) {
+  private prepareBoundedBody(
+    event: StreamEvent,
+    baseFallbackFields: string[],
+    context: PushEventContext,
+    options?: BuildGitHubIssueBodyOptions
+  ): { bodyResult: BuildGitHubIssueBodyResult; overflowBlob?: BlobRef } {
+    const initial = buildGitHubIssueBodyResult(event, baseFallbackFields, options);
+    if (!initial.truncated) {
+      return { bodyResult: initial };
+    }
+    const overflowBlob = this.storeOverflowPayloadBlob(event, context);
+    if (!overflowBlob) {
+      return { bodyResult: initial };
+    }
+    const rebuilt = buildGitHubIssueBodyResult(event, initial.fallbackFields, {
+      ...options,
+      extraFallbackBlobs: [...(options?.extraFallbackBlobs ?? []), overflowBlob]
+    });
+    return { bodyResult: rebuilt, overflowBlob };
+  }
+
+  private async postWithBodyLimitRecovery<T>(
+    apiPath: string,
+    payloadBuilder: (body: string) => Record<string, unknown>,
+    event: StreamEvent,
+    baseFallbackFields: string[],
+    context: PushEventContext
+  ): Promise<{ response: T; fallbackFields: string[] }> {
+    const { bodyResult, overflowBlob } = this.prepareBoundedBody(event, baseFallbackFields, context);
+    try {
+      const response = await this.request<T>('POST', apiPath, payloadBuilder(bodyResult.body));
+      return { response, fallbackFields: bodyResult.fallbackFields };
+    } catch (err) {
+      if (isGitHubBodyTooLongError(err)) {
+        const extraBlob = overflowBlob ?? this.storeOverflowPayloadBlob(event, context);
+        const compact = buildGitHubIssueBodyResult(
+          event,
+          [...bodyResult.fallbackFields, 'compactBodyRetry'],
+          {
+            maxChars: 4_096,
+            maxAffectedPaths: 5,
+            maxAffectedPathsChars: 512,
+            maxPayloadChars: 512,
+            maxBlobsListed: 5,
+            maxMetaBlobs: 4,
+            extraFallbackBlobs: extraBlob ? [extraBlob] : []
+          }
+        );
+        try {
+          const response = await this.request<T>('POST', apiPath, payloadBuilder(compact.body));
+          return { response, fallbackFields: compact.fallbackFields };
+        } catch (retryErr) {
+          if (retryErr instanceof GitHubApiError && retryErr.status === 422) {
+            throw new PermanentSyncError(retryErr.message, 'oversizedBody', 422);
+          }
+          throw retryErr;
+        }
+      }
+      if (err instanceof GitHubApiError && err.status === 422) {
+        throw new PermanentSyncError(err.message, 'githubValidation422', 422);
+      }
+      throw err;
+    }
+  }
+
+  public async pushEvent(event: StreamEvent, context: PushEventContext): Promise<PushEventOutcome> {
+    // Check issue sync filter BEFORE calling ensureTaxonomy() so non-issue stream events
+    // make zero GitHub API calls and never pollute Issues or Labels.
+    const filterDecision = shouldSyncEventToGitHubIssues(event, this.issueSyncMode);
+    if (!filterDecision.sync) {
+      const localFallbackFields =
+        event.type === 'workspace.snapshot' ||
+        event.type.startsWith('fs.') ||
+        event.type === 'exec.started' ||
+        event.type.startsWith('sync.')
+          ? ['fullEvent', 'rawDiffs', 'blobs']
+          : ['fullEvent'];
       return {
         synced: false,
-        fallbackFields: ['fullEvent', 'rawDiffs', 'blobs'],
-        skippedReason: `Routed to .numberone fallback ledger (high-frequency local event ${event.type})`
+        fallbackFields: localFallbackFields,
+        skippedReason: filterDecision.reason
       };
     }
 
-    const fallbackFields: string[] = [];
-    if (event.blobs.length > 0) fallbackFields.push('blobs');
+    await this.ensureTaxonomy();
+
+    const baseFallbackFields: string[] = [];
+    if (event.blobs.length > 0) baseFallbackFields.push('blobs');
 
     const entityKey = this.resolveParentEntityKey(event);
     const existingEntityRef = entityKey ? context.ledger.entities[entityKey]?.[this.backend] : undefined;
@@ -463,12 +877,15 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
         throw new Error(`Invalid GitHub issue number in sync ledger: "${rawNum}"`);
       }
       const issueNumber = encodeURIComponent(rawNum);
-      const comment = await this.request<{ id: number; html_url: string }>(
-        'POST',
+      const { response: comment, fallbackFields } = await this.postWithBodyLimitRecovery<{
+        id: number;
+        html_url: string;
+      }>(
         `${this.repoBasePath}/issues/${issueNumber}/comments`,
-        {
-          body: buildGitHubIssueBody(event, fallbackFields)
-        }
+        (body) => ({ body }),
+        event,
+        baseFallbackFields,
+        context
       );
 
       // Best-effort state transition after comment creation so comment ref is never lost on PATCH error
@@ -507,21 +924,25 @@ export class GitHubPersistenceAdapter implements PersistenceAdapter {
     const milestoneNumber = milestoneName ? await this.ensureMilestone(milestoneName) : undefined;
 
     const desiredLabels = labelsForGitHubEvent(event).filter((l) => this.availableLabels.has(l));
-    const title = `[N1 #${event.seq}] ${event.summary}`.slice(0, 240);
+    const title = redactSecrets(`[N1 #${event.seq}] ${event.summary}`).slice(0, 240);
 
-    const payload: Record<string, unknown> = {
-      title,
-      body: buildGitHubIssueBody(event, fallbackFields)
-    };
-    if (desiredLabels.length > 0) payload.labels = desiredLabels;
-    if (milestoneNumber !== undefined) payload.milestone = milestoneNumber;
-
-    const created = await this.request<{
+    const { response: created, fallbackFields } = await this.postWithBodyLimitRecovery<{
       id: number;
       node_id?: string;
       number: number;
       html_url: string;
-    }>('POST', `${this.repoBasePath}/issues`, payload);
+    }>(
+      `${this.repoBasePath}/issues`,
+      (body) => {
+        const payload: Record<string, unknown> = { title, body };
+        if (desiredLabels.length > 0) payload.labels = desiredLabels;
+        if (milestoneNumber !== undefined) payload.milestone = milestoneNumber;
+        return payload;
+      },
+      event,
+      baseFallbackFields,
+      context
+    );
 
     if (created.node_id && this.config.projectNumber) {
       await this.attachToProjectV2(created.node_id);

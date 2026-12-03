@@ -20,7 +20,9 @@ import {
 import { AuthorityEngine } from '../core/authority-engine.js';
 import { getInstitutionalLessons } from '../core/core-lessons.js';
 import { hashObject } from '../core/hash.js';
+import { reportLessonUsed, ReportLessonUsedResult } from '../core/lesson-consumer.js';
 import { LessonEngine } from '../core/lesson-engine.js';
+import { collectConsumedLessons } from '../core/lesson-usage.js';
 import { ReplayEngine } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import { getBridgeManifestPath } from '../core/tenant.js';
@@ -29,6 +31,8 @@ import {
   AgentKind,
   AgentRecord,
   AgentStatus,
+  LESSON_TRIGGER_OUTCOMES,
+  LessonTriggerOutcome,
   StreamEvent,
   SubprocessEnrichmentPack,
   TaskStreamEnrichmentMeta,
@@ -52,6 +56,8 @@ const SAFE_ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 const MAX_CONTEXT_BUNDLE_FILES = 100;
 const DEFAULT_MAX_SUBPROCESS_DEPTH = 8;
 const TASK_MARKER_PREFIX = '::n1-task::';
+const LESSON_USED_MARKER_PREFIX = '::n1-lesson-used::';
+const VALID_LESSON_OUTCOMES = new Set<string>(LESSON_TRIGGER_OUTCOMES);
 const INTERCEPTOR_BYPASS_KEY = Symbol.for('numberone.subprocess.interceptor.bypass');
 
 export function isSubprocessInterceptorBypassed(): boolean {
@@ -247,7 +253,9 @@ function buildCompactPromptPreamble(pack: Omit<SubprocessEnrichmentPack, 'prompt
   if (pack.relevantLessons.length > 0) {
     lines.push(`## Relevant Lessons Learned (${pack.relevantLessons.length})`);
     for (const l of pack.relevantLessons.slice(0, 10)) {
-      lines.push(`- **${l.title}** [${l.severity}${l.verified ? ', verified' : ''}]: ${l.preventionRule}`);
+      lines.push(
+        `- **${l.title}** (\`${l.id}\`) [${l.severity}${l.verified ? ', verified' : ''}]: ${l.preventionRule}`
+      );
       if (l.failedApproaches.length > 0) {
         lines.push(`  - Avoid dead ends: ${l.failedApproaches.join(' | ')}`);
       }
@@ -259,7 +267,9 @@ function buildCompactPromptPreamble(pack: Omit<SubprocessEnrichmentPack, 'prompt
   if (coreInvariants.length > 0) {
     lines.push(`## Core Number One Invariants (${coreInvariants.length})`);
     for (const inv of coreInvariants.slice(0, 8)) {
-      lines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}**: ${inv.preventionRule}`);
+      lines.push(
+        `- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}** (\`${inv.id}\`): ${inv.preventionRule}`
+      );
     }
     lines.push('');
   }
@@ -296,6 +306,9 @@ function buildCompactPromptPreamble(pack: Omit<SubprocessEnrichmentPack, 'prompt
 
   lines.push(
     `> Full context JSON is available at \`$N1_CONTEXT_FILE\` and live Bridge feed at \`${pack.bridge.liveFeedPaths.feedMarkdown}\`.`
+  );
+  lines.push(
+    `> Whenever you apply or trigger a lesson above, report it via \`n1 lesson used --id <lessonId> --context "..."\`, MCP \`report_lesson_used\`, or an inline \`::n1-lesson-used::{"lessonId":"<id>","outcome":"applied","context":"..."}\` line.`
   );
   lines.push('<!-- NUMBERONE:ENRICHMENT:END -->');
   return redactSecrets(lines.join('\n'));
@@ -1187,6 +1200,71 @@ function parseInlineTaskMarkers(
   return results;
 }
 
+export interface InlineLessonUsedMarker {
+  lessonId?: string;
+  lessonTitle?: string;
+  outcome: LessonTriggerOutcome;
+  context?: string;
+  affectedPaths?: string[];
+  tags?: string[];
+}
+
+function parseInlineLessonUsedMarkers(text: string): InlineLessonUsedMarker[] {
+  const results: InlineLessonUsedMarker[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const idx = line.indexOf(LESSON_USED_MARKER_PREFIX);
+    if (idx === -1) continue;
+    const rawJson = line.slice(idx + LESSON_USED_MARKER_PREFIX.length).trim();
+    if (!rawJson || rawJson.length > 4096) continue;
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const rawLessonId =
+        typeof parsed.lessonId === 'string' && parsed.lessonId.trim()
+          ? parsed.lessonId.trim()
+          : typeof parsed.id === 'string' && parsed.id.trim()
+            ? parsed.id.trim()
+            : undefined;
+      const rawLessonTitle =
+        typeof parsed.lessonTitle === 'string' && parsed.lessonTitle.trim()
+          ? parsed.lessonTitle.trim()
+          : typeof parsed.title === 'string' && parsed.title.trim()
+            ? parsed.title.trim()
+            : undefined;
+      if (!rawLessonId && !rawLessonTitle) continue;
+      const rawOutcome = typeof parsed.outcome === 'string' ? parsed.outcome.trim() : 'applied';
+      const outcome: LessonTriggerOutcome = VALID_LESSON_OUTCOMES.has(rawOutcome)
+        ? (rawOutcome as LessonTriggerOutcome)
+        : 'applied';
+      const context =
+        typeof parsed.context === 'string' && parsed.context.trim()
+          ? redactSecrets(parsed.context.trim()).slice(0, 600)
+          : undefined;
+      const affectedPaths = Array.isArray(parsed.affectedPaths)
+        ? parsed.affectedPaths
+            .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            .slice(0, 20)
+        : undefined;
+      const tags = Array.isArray(parsed.tags)
+        ? parsed.tags
+            .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+            .slice(0, 10)
+        : undefined;
+      results.push({
+        lessonId: rawLessonId ? redactSecrets(rawLessonId).slice(0, 160) : undefined,
+        lessonTitle: rawLessonTitle ? redactSecrets(rawLessonTitle).slice(0, 240) : undefined,
+        outcome,
+        context,
+        affectedPaths,
+        tags
+      });
+    } catch {
+      // ignore malformed markers
+    }
+  }
+  return results;
+}
+
 export interface SubprocessSpawnOptions extends EnrichmentBuildOptions {
   command: string;
   argv?: string[];
@@ -1231,6 +1309,7 @@ export interface SubprocessRunResult {
   chunkEvents: StreamEvent[];
   endEvent: StreamEvent;
   autoCapturedLesson?: StreamEvent;
+  triggeredLessons: ReportLessonUsedResult[];
   bridgePush?: RemoteIncrementalPushResult;
 }
 
@@ -1397,21 +1476,65 @@ export async function spawnEnrichedSubprocess(
   const stdoutBuf = new BoundedStreamBuffer(maxCaptureBytes);
   const stderrBuf = new BoundedStreamBuffer(maxCaptureBytes);
   const chunkEvents: StreamEvent[] = [];
+  const triggeredLessons: ReportLessonUsedResult[] = [];
+  const reportedInlineMarkerKeys = new Set<string>();
+  const reportedTriggerLessonIds = new Set<string>();
   let pendingStdout = '';
   let pendingStderr = '';
   let lastFlushMs = startedAt;
   let timedOut = false;
   let childPid: number | undefined;
 
+  const recordInlineLessonMarkers = (rawText: string) => {
+    const lessonMarkers = parseInlineLessonUsedMarkers(rawText);
+    for (const lm of lessonMarkers) {
+      const dedupeKey = `${lm.lessonId ?? ''}|${lm.lessonTitle ?? ''}|${lm.outcome}|${lm.context ?? ''}`;
+      if (reportedInlineMarkerKeys.has(dedupeKey)) continue;
+      reportedInlineMarkerKeys.add(dedupeKey);
+      try {
+        const reported = reportLessonUsed(store, replayEngine, {
+          lessonId: lm.lessonId,
+          lessonTitle: lm.lessonTitle,
+          surface: 'exec',
+          outcome: lm.outcome,
+          context:
+            lm.context ??
+            `Inline subprocess marker from ${pack.lineage.agentName} (${safeCommand.slice(0, 120)})`,
+          triggerEventId: startEvent.id,
+          triggerEventType: startEvent.type,
+          affectedPaths: lm.affectedPaths ?? options.focusPaths,
+          tags: Array.from(new Set(['inline-marker', ...(lm.tags ?? [])])),
+          harness: pack.lineage.harness,
+          sessionId: pack.lineage.sessionId,
+          agentId: pack.lineage.agentId,
+          taskStreamId: pack.lineage.taskStreamId,
+          actor,
+          syncLiveFeed: false,
+          pushToBridge: false
+        });
+        reportedTriggerLessonIds.add(reported.lesson.id);
+        triggeredLessons.push(reported);
+      } catch {
+        // Ignore unknown lesson references emitted by child output
+      }
+    }
+  };
+
   const emitPendingChunks = (force = false) => {
     if (!shouldStreamOutput || chunkEvents.length >= maxChunkEvents) return;
     const now = Date.now();
     if (!force && now - lastFlushMs < streamFlushIntervalMs) return;
     const prevChunkCount = chunkEvents.length;
+    const prevTriggerCount = triggeredLessons.length;
 
     const flushChannel = (channel: 'stdout' | 'stderr', raw: string) => {
       const trimmed = redactSecrets(raw).trim();
-      if (!trimmed || chunkEvents.length >= maxChunkEvents) return;
+      if (!trimmed) return;
+
+      // Capture structured inline ::n1-lesson-used:: markers regardless of chunk budget
+      recordInlineLessonMarkers(trimmed);
+
+      if (chunkEvents.length >= maxChunkEvents) return;
 
       // Check for structured inline ::n1-task:: progress markers
       const markers = parseInlineTaskMarkers(trimmed);
@@ -1459,7 +1582,7 @@ export async function spawnEnrichedSubprocess(
       // Emit bounded output stream chunk (skipping pure marker-only lines)
       const nonMarkerLines = trimmed
         .split(/\r?\n/)
-        .filter((l) => !l.includes(TASK_MARKER_PREFIX))
+        .filter((l) => !l.includes(TASK_MARKER_PREFIX) && !l.includes(LESSON_USED_MARKER_PREFIX))
         .join('\n')
         .trim();
       if (!nonMarkerLines || chunkEvents.length >= maxChunkEvents) return;
@@ -1515,7 +1638,7 @@ export async function spawnEnrichedSubprocess(
       flushChannel('stderr', s);
     }
     lastFlushMs = now;
-    if (chunkEvents.length > prevChunkCount) {
+    if (chunkEvents.length > prevChunkCount || triggeredLessons.length > prevTriggerCount) {
       if (cfg?.bridge?.syncLiveFeed !== false) {
         try {
           syncBridgeLiveFeedFiles(store, replayEngine.getCurrentState());
@@ -1779,9 +1902,12 @@ export async function spawnEnrichedSubprocess(
     fallbackBlobs
   });
 
+  // Capture any ::n1-lesson-used:: markers emitted when streamOutput was disabled or split across chunks
+  recordInlineLessonMarkers(`${stdout}\n${stderr}`);
+
   let autoCapturedLesson: StreamEvent | undefined;
+  const lessonEngine = new LessonEngine(store);
   if (succeeded) {
-    const lessonEngine = new LessonEngine(store);
     const correlation = lessonEngine.detectFailureToFixCorrelation(endEvent);
     if (correlation) {
       autoCapturedLesson = store.append({
@@ -1800,6 +1926,58 @@ export async function spawnEnrichedSubprocess(
           verified: true
         }
       });
+    }
+  } else if (cfg?.lessons?.autoReportTriggers !== false) {
+    try {
+      const preState = replayEngine.getCurrentState();
+      const consumed = collectConsumedLessons(store, preState, {
+        includeGlobalProfile: cfg?.lessons?.consumeGlobalProfile !== false,
+        includeCore: true
+      });
+      const matches = lessonEngine.findRelevantLessons(
+        preState,
+        {
+          command: safeCommand,
+          errorText: `${errorSignature}\n${stderr.slice(-1500)}`.trim(),
+          targetPaths: affectedPaths,
+          tags: options.tags
+        },
+        consumed
+      );
+      const minScore = cfg?.lessons?.minAutoTriggerScore ?? 45;
+      const qualifying = matches
+        .filter(
+          (m) =>
+            !reportedTriggerLessonIds.has(m.lesson.id) &&
+            (m.reasons.some((r) => r.startsWith('Matched error signature')) || m.score >= minScore)
+        )
+        .slice(0, 3);
+      for (const m of qualifying) {
+        const consumedMatch = consumed.find((c) => c.id === m.lesson.id);
+        const reported = reportLessonUsed(store, replayEngine, {
+          lesson: m.lesson,
+          lessonSource: consumedMatch?.source ?? m.lesson.source ?? 'workspace',
+          surface: 'exec',
+          outcome: 'matched_error',
+          score: m.score,
+          matchReasons: m.reasons,
+          context: `Command "${safeCommand.slice(0, 120)}" ${crashed ? 'crashed' : 'failed'}: ${errorSignature.slice(0, 180)}`,
+          triggerEventId: endEvent.id,
+          triggerEventType: endEvent.type,
+          affectedPaths,
+          tags: ['auto-triggered', crashed ? 'crash' : 'failure'],
+          harness: pack.lineage.harness,
+          sessionId: pack.lineage.sessionId,
+          agentId: pack.lineage.agentId,
+          taskStreamId: pack.lineage.taskStreamId,
+          syncLiveFeed: false,
+          pushToBridge: false
+        });
+        reportedTriggerLessonIds.add(reported.lesson.id);
+        triggeredLessons.push(reported);
+      }
+    } catch {
+      // Non-fatal auto-trigger evaluation
     }
   }
 
@@ -1846,6 +2024,7 @@ export async function spawnEnrichedSubprocess(
     chunkEvents,
     endEvent,
     autoCapturedLesson,
+    triggeredLessons,
     bridgePush
   };
 }

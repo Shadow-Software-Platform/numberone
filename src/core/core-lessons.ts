@@ -49,6 +49,7 @@ export const CORE_NUMBER_ONE_LESSONS: ReadonlyArray<LessonRecord> = Object.freez
     severity: 'critical' as const,
     verified: true,
     appliedCount: 0,
+    source: 'core' as const,
     sourceEventIds: ['n1-core-invariant-001']
   })
 ]);
@@ -299,6 +300,7 @@ export function globalEntryToLessonRecord(entry: GlobalLessonEntry): LessonRecor
     severity: entry.severity,
     verified: entry.verified,
     appliedCount: 0,
+    source: 'global',
     sourceEventIds: [`global:${entry.id}`]
   };
 }

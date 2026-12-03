@@ -381,6 +381,14 @@ export class StreamStore {
               }
             }
           : {}),
+        ...(config?.lessons || existing?.lessons
+          ? {
+              lessons: {
+                ...(existing?.lessons ?? {}),
+                ...(config?.lessons ?? {})
+              }
+            }
+          : {}),
         persistence: {
           directory: config?.persistence?.directory ?? existing?.persistence?.directory,
           git: config?.persistence?.git ?? existing?.persistence?.git,

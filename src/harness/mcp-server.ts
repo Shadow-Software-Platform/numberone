@@ -8,7 +8,17 @@ import {
 import { buildBridgeEnvelope } from '../bridge/stream-bridge.js';
 import { StreamTailWatcher } from '../bridge/stream-tailer.js';
 import { BRIDGE_TOPICS, BridgeTopic, PropagatedReleaseInfo } from '../bridge/types.js';
-import { OfficerRole, StreamEvent } from '../core/types.js';
+import { ContinuousLessonConsumer, LessonConsumeEvent } from '../core/lesson-consumer.js';
+import {
+  LESSON_SOURCE_KINDS,
+  LESSON_TRIGGER_OUTCOMES,
+  LESSON_TRIGGER_SURFACES,
+  LessonSourceKind,
+  LessonTriggerOutcome,
+  LessonTriggerSurface,
+  OfficerRole,
+  StreamEvent
+} from '../core/types.js';
 import { generateUlid } from '../core/ulid.js';
 import { KnowledgeUpdateProposal } from '../crew/types.js';
 import { redactSecrets } from '../utils/redactor.js';
@@ -46,6 +56,9 @@ const MCP_LOG_LEVEL_RANK: Record<string, number> = {
 };
 
 const VALID_BRIDGE_TOPIC_SET = new Set<string>(BRIDGE_TOPICS);
+const VALID_LESSON_SOURCE_SET = new Set<string>(LESSON_SOURCE_KINDS);
+const VALID_LESSON_SURFACE_SET = new Set<string>(LESSON_TRIGGER_SURFACES);
+const VALID_LESSON_OUTCOME_SET = new Set<string>(LESSON_TRIGGER_OUTCOMES);
 
 /**
  * Non-privileged stream event types that an L4 AI session over MCP may record directly.
@@ -106,7 +119,7 @@ const MCP_TOOLS = [
   {
     name: 'consult_number_one',
     description:
-      'Consults institutional memory (lessons learned, past failed attempts, unresolved crashes, active directives) before acting to avoid reinventing the wheel.',
+      'Consults institutional memory (workspace, global profile, core invariants, and continuously consumed lessons, past failed attempts, unresolved crashes, active directives) before acting and reports matched lessons.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -114,7 +127,8 @@ const MCP_TOOLS = [
         targetPaths: { type: 'array', items: { type: 'string' } },
         errorText: { type: 'string' },
         command: { type: 'string' },
-        tags: { type: 'array', items: { type: 'string' } }
+        tags: { type: 'array', items: { type: 'string' } },
+        reportTriggers: { type: 'boolean' }
       }
     }
   },
@@ -198,6 +212,57 @@ const MCP_TOOLS = [
         affectedPaths: { type: 'array', items: { type: 'string' } },
         tags: { type: 'array', items: { type: 'string' } },
         severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] }
+      }
+    }
+  },
+  {
+    name: 'report_lesson_used',
+    description:
+      'Reports that a particular consumed lesson (workspace, global profile, core invariant, or Bridge lesson) was used or triggered, appending an immutable lesson.applied event and propagating over Bridge.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lessonId: { type: 'string' },
+        lessonTitle: { type: 'string' },
+        outcome: { type: 'string', enum: [...LESSON_TRIGGER_OUTCOMES] },
+        surface: { type: 'string', enum: [...LESSON_TRIGGER_SURFACES] },
+        context: { type: 'string' },
+        affectedPaths: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' } },
+        agentId: { type: 'string' },
+        taskStreamId: { type: 'string' },
+        sessionId: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'get_lesson_usage_report',
+    description:
+      'Returns the structured Lesson Usage & Trigger Report showing which consumed lessons have been triggered/applied, counts by surface/outcome/source, and recent trigger records.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lessonId: { type: 'string' },
+        surface: { type: 'string', enum: [...LESSON_TRIGGER_SURFACES] },
+        outcome: { type: 'string', enum: [...LESSON_TRIGGER_OUTCOMES] },
+        source: { type: 'string', enum: [...LESSON_SOURCE_KINDS] },
+        harness: { type: 'string' },
+        sinceSeq: { type: 'number' },
+        limit: { type: 'number' }
+      }
+    }
+  },
+  {
+    name: 'list_consumed_lessons',
+    description:
+      'Refreshes and returns all continuously consumed lessons (workspace stream, global user profile, and built-in core Number One invariants) hydrated with live applied/trigger counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', enum: [...LESSON_SOURCE_KINDS] },
+        verifiedOnly: { type: 'boolean' },
+        tag: { type: 'string' },
+        refresh: { type: 'boolean' }
       }
     }
   },
@@ -477,7 +542,13 @@ const MCP_RESOURCES = [
   {
     uri: 'numberone://lessons',
     name: 'Institutional Memory Lessons',
-    description: 'Captured lessons learned and dead-ends avoided (supports real-time resources/subscribe)',
+    description: 'Continuously consumed lessons learned (workspace, global profile, core invariants) with live trigger counts (supports real-time resources/subscribe)',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'numberone://lesson-usage',
+    name: 'Lesson Usage & Trigger Report',
+    description: 'Live audit report of triggered/applied lessons, counts by surface/outcome/source, and recent trigger events (supports real-time resources/subscribe)',
     mimeType: 'application/json'
   },
   {
@@ -535,6 +606,7 @@ const SUBSCRIBABLE_RESOURCE_URIS = new Set<string>([
   'numberone://brief',
   'numberone://state',
   'numberone://lessons',
+  'numberone://lesson-usage',
   'numberone://prompts',
   'numberone://updates',
   'numberone://agents',
@@ -567,6 +639,7 @@ export class NumberOneMcpServer {
   private lastDeliveredSeq = 0;
   private notificationSink: ((notif: JsonRpcNotification) => void) | null = null;
   private tailer: StreamTailWatcher | null = null;
+  private globalLessonConsumer: ContinuousLessonConsumer | null = null;
 
   constructor(agent: NumberOneAgent) {
     this.agent = agent;
@@ -576,7 +649,8 @@ export class NumberOneMcpServer {
   }
 
   /**
-   * Attaches a live StreamTailWatcher to the workspace event store so lessons and Number One
+   * Attaches a live StreamTailWatcher to the workspace event store AND a lightweight
+   * ContinuousLessonConsumer on the global user profile so lessons, triggers, and Number One
    * updates produced by ANY process or harness are pushed over MCP in real time.
    */
   public startBridgeRelay(
@@ -598,6 +672,33 @@ export class NumberOneMcpServer {
       onEvent: (ev) => this.handleLiveStreamEvent(ev)
     });
     this.tailer.start();
+
+    const globalConsumer = new ContinuousLessonConsumer(this.agent.store, this.agent.replayEngine);
+    this.globalLessonConsumer = globalConsumer;
+    void globalConsumer
+      .start({
+        pollIntervalMs: Math.max(100, pollIntervalMs),
+        persistent: false,
+        consumeGlobalProfile: true,
+        autoReportTriggers: false,
+        ingestExternalLessons: false,
+        syncLiveFeed: false,
+        persistStatus: false,
+        onLessonConsumed: (ev) => {
+          if (this.globalLessonConsumer !== globalConsumer) return;
+          if (ev.source === 'global') {
+            this.handleExternalLessonConsumed(ev);
+          }
+        }
+      })
+      .then(() => {
+        if (this.globalLessonConsumer !== globalConsumer) {
+          globalConsumer.stop();
+        }
+      })
+      .catch(() => {
+        // Non-fatal global profile lesson relay startup error
+      });
   }
 
   public stopBridgeRelay(): void {
@@ -605,8 +706,47 @@ export class NumberOneMcpServer {
       this.tailer.stop();
       this.tailer = null;
     }
+    if (this.globalLessonConsumer) {
+      this.globalLessonConsumer.stop();
+      this.globalLessonConsumer = null;
+    }
     this.notificationSink = null;
     removeHarnessPresence(this.agent.store, this.clientId);
+  }
+
+  private handleExternalLessonConsumed(ev: LessonConsumeEvent): void {
+    if (!this.notificationSink) return;
+    const affectedUris = [
+      'numberone://lessons',
+      'numberone://brief',
+      'numberone://enrichment'
+    ];
+    for (const uri of affectedUris) {
+      if (this.subscribedUris.has(uri)) {
+        this.notificationSink({
+          jsonrpc: '2.0',
+          method: 'notifications/resources/updated',
+          params: { uri }
+        });
+      }
+    }
+    if (this.logNotificationsEnabled && MCP_LOG_LEVEL_RANK.notice! >= this.logLevelRank) {
+      this.notificationSink({
+        jsonrpc: '2.0',
+        method: 'notifications/message',
+        params: {
+          level: 'notice',
+          logger: 'numberone.lesson-consumer',
+          data: {
+            topic: 'lessons',
+            lessonAction: ev.action,
+            source: ev.source,
+            lesson: ev.lesson,
+            timestamp: ev.timestamp
+          }
+        }
+      });
+    }
   }
 
   private refreshPresence(): void {
@@ -682,6 +822,10 @@ export class NumberOneMcpServer {
       affectedUris.add('numberone://brief');
       affectedUris.add('numberone://enrichment');
       affectedUris.add('numberone://state');
+      if (event.type === 'lesson.applied') {
+        affectedUris.add('numberone://lesson-usage');
+        affectedUris.add('numberone://bridge-status');
+      }
     } else if (envelope.topic === 'updates') {
       affectedUris.add('numberone://updates');
       affectedUris.add('numberone://brief');
@@ -899,8 +1043,18 @@ export class NumberOneMcpServer {
       return { uri, mimeType: 'text/markdown', text: this.agent.buildDocumentary().markdown };
     }
     if (uri === 'numberone://lessons') {
-      const state = this.agent.getState();
-      return { uri, mimeType: 'application/json', text: JSON.stringify(Object.values(state.lessons), null, 2) };
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(this.agent.getConsumedLessons(), null, 2)
+      };
+    }
+    if (uri === 'numberone://lesson-usage') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(this.agent.getLessonUsageReport(), null, 2)
+      };
     }
     if (uri === 'numberone://prompts') {
       return { uri, mimeType: 'application/json', text: JSON.stringify(this.agent.getPromptTraces(), null, 2) };
@@ -991,13 +1145,20 @@ export class NumberOneMcpServer {
         );
 
       case 'consult_number_one':
-        return this.agent.consult({
-          intent: typeof args.intent === 'string' ? args.intent : undefined,
-          targetPaths: Array.isArray(args.targetPaths) ? (args.targetPaths as string[]) : undefined,
-          errorText: typeof args.errorText === 'string' ? args.errorText : undefined,
-          command: typeof args.command === 'string' ? args.command : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined
-        });
+        return this.agent.consult(
+          {
+            intent: typeof args.intent === 'string' ? args.intent : undefined,
+            targetPaths: Array.isArray(args.targetPaths) ? (args.targetPaths as string[]) : undefined,
+            errorText: typeof args.errorText === 'string' ? args.errorText : undefined,
+            command: typeof args.command === 'string' ? args.command : undefined,
+            tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined
+          },
+          {
+            reportTriggers: args.reportTriggers !== false,
+            surface: 'mcp',
+            harness: this.clientHarness
+          }
+        );
 
       case 'arbitrate_action':
         return this.agent.arbitrate(
@@ -1083,6 +1244,105 @@ export class NumberOneMcpServer {
           actor: { kind: 'ai-agent', id: 'mcp-client' },
           harness: 'mcp'
         });
+
+      case 'report_lesson_used': {
+        // Security (L4 trust boundary): attribute to ai-agent, validate enums, never accept external URLs/paths
+        const lessonId =
+          typeof args.lessonId === 'string' && args.lessonId.trim() ? args.lessonId.trim() : undefined;
+        const lessonTitle =
+          typeof args.lessonTitle === 'string' && args.lessonTitle.trim()
+            ? args.lessonTitle.trim()
+            : undefined;
+        if (!lessonId && !lessonTitle) {
+          throw new Error('report_lesson_used requires either lessonId or lessonTitle.');
+        }
+        const rawOutcome = typeof args.outcome === 'string' ? args.outcome.trim() : 'applied';
+        if (!VALID_LESSON_OUTCOME_SET.has(rawOutcome)) {
+          throw new Error(
+            `Invalid outcome "${rawOutcome}". Allowed: ${LESSON_TRIGGER_OUTCOMES.join(', ')}`
+          );
+        }
+        const rawSurface = typeof args.surface === 'string' ? args.surface.trim() : 'mcp';
+        if (!VALID_LESSON_SURFACE_SET.has(rawSurface)) {
+          throw new Error(
+            `Invalid surface "${rawSurface}". Allowed: ${LESSON_TRIGGER_SURFACES.join(', ')}`
+          );
+        }
+        return this.agent.reportLessonUsed({
+          lessonId,
+          lessonTitle,
+          outcome: rawOutcome as LessonTriggerOutcome,
+          surface: rawSurface as LessonTriggerSurface,
+          context: typeof args.context === 'string' ? redactSecrets(args.context) : undefined,
+          affectedPaths: Array.isArray(args.affectedPaths)
+            ? args.affectedPaths.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          tags: Array.isArray(args.tags)
+            ? args.tags.filter((v): v is string => typeof v === 'string')
+            : undefined,
+          agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+          taskStreamId: typeof args.taskStreamId === 'string' ? args.taskStreamId : undefined,
+          sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
+          harness: this.clientHarness,
+          actor: { kind: 'ai-agent', id: this.clientHarness, name: this.clientHarness }
+        });
+      }
+
+      case 'get_lesson_usage_report': {
+        const rawSurface = typeof args.surface === 'string' ? args.surface.trim() : undefined;
+        const rawOutcome = typeof args.outcome === 'string' ? args.outcome.trim() : undefined;
+        const rawSource = typeof args.source === 'string' ? args.source.trim() : undefined;
+        const sinceSeq =
+          typeof args.sinceSeq === 'number' && Number.isFinite(args.sinceSeq)
+            ? Math.max(0, Math.floor(args.sinceSeq))
+            : undefined;
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
+            ? Math.min(200, Math.floor(args.limit))
+            : 50;
+        return this.agent.getLessonUsageReport({
+          lessonId: typeof args.lessonId === 'string' ? args.lessonId.trim() : undefined,
+          surface:
+            rawSurface && VALID_LESSON_SURFACE_SET.has(rawSurface)
+              ? (rawSurface as LessonTriggerSurface)
+              : undefined,
+          outcome:
+            rawOutcome && VALID_LESSON_OUTCOME_SET.has(rawOutcome)
+              ? (rawOutcome as LessonTriggerOutcome)
+              : undefined,
+          source:
+            rawSource && VALID_LESSON_SOURCE_SET.has(rawSource)
+              ? (rawSource as LessonSourceKind)
+              : undefined,
+          harness: typeof args.harness === 'string' ? args.harness.trim() : undefined,
+          sinceSeq,
+          limit
+        });
+      }
+
+      case 'list_consumed_lessons': {
+        // Security (L4 trust boundary): never accept external URLs or filesystem paths from MCP args
+        if (args.refresh !== false) {
+          await this.agent.consumeLessonsNow();
+        }
+        const rawSource = typeof args.source === 'string' ? args.source.trim() : undefined;
+        const source =
+          rawSource && VALID_LESSON_SOURCE_SET.has(rawSource)
+            ? (rawSource as LessonSourceKind)
+            : undefined;
+        const lessons = this.agent.getConsumedLessons({
+          source,
+          verifiedOnly: args.verifiedOnly === true,
+          tag: typeof args.tag === 'string' ? args.tag.trim() : undefined
+        });
+        const status = this.agent.getLessonConsumerStatus();
+        return {
+          totalCount: lessons.length,
+          consumedBySource: status.consumedBySource,
+          consumerStatus: status,
+          lessons
+        };
+      }
 
       case 'issue_directive':
         // Security (L1 > L2 > L4 hierarchy): untrusted MCP sessions may only submit

@@ -77,20 +77,40 @@ export class LessonEngine {
 
   /**
    * Scores and retrieves relevant historical lessons for a proposed task, path, command, or error.
+   * Merges workspace lessons, built-in core/global institutional lessons, and any extra
+   * continuously-consumed lessons (e.g., from peer workspaces or a remote Bridge).
    */
-  public findRelevantLessons(state: WorkspaceProjection, query: ConsultationQuery): LessonMatch[] {
+  public findRelevantLessons(
+    state: WorkspaceProjection,
+    query: ConsultationQuery,
+    extraLessons: LessonRecord[] = []
+  ): LessonMatch[] {
     const queryPaths = (query.targetPaths ?? []).map(normalizePath);
     const queryText = [query.intent ?? '', query.errorText ?? '', query.command ?? ''].join(' ');
+    const queryTextLower = queryText.toLowerCase();
     const queryTokens = tokenize(queryText);
     const queryTags = new Set((query.tags ?? []).map((t) => t.toLowerCase()));
 
     const matches: LessonMatch[] = [];
     const workspaceLessons = Object.values(state.lessons).filter((l) => !l.supersededBy);
+    const seenIds = new Set(workspaceLessons.map((l) => l.id));
     const seenTitleKeys = new Set(workspaceLessons.map((l) => normalizeLessonKey(l.title)));
-    const candidateLessons = [...workspaceLessons];
+    const candidateLessons: LessonRecord[] = [...workspaceLessons];
+
+    for (const extra of extraLessons) {
+      if (extra.supersededBy) continue;
+      const key = normalizeLessonKey(extra.title);
+      if (!seenIds.has(extra.id) && !seenTitleKeys.has(key)) {
+        seenIds.add(extra.id);
+        seenTitleKeys.add(key);
+        candidateLessons.push(extra);
+      }
+    }
+
     for (const inst of getInstitutionalLessons()) {
       const key = normalizeLessonKey(inst.title);
-      if (!seenTitleKeys.has(key)) {
+      if (!seenIds.has(inst.id) && !seenTitleKeys.has(key)) {
+        seenIds.add(inst.id);
         seenTitleKeys.add(key);
         candidateLessons.push(inst);
       }
@@ -100,6 +120,13 @@ export class LessonEngine {
       if (lesson.supersededBy) continue;
       let score = 0;
       const reasons: string[] = [];
+
+      // 0. Direct lesson ID reference
+      const cleanId = lesson.id.trim().toLowerCase();
+      if (cleanId.length >= 6 && queryTextLower.includes(cleanId)) {
+        score += 80;
+        reasons.push(`Direct lesson reference: ${lesson.id}`);
+      }
 
       // 1. Exact or prefix path overlap
       for (const lp of lesson.affectedPaths.map(normalizePath)) {
@@ -122,6 +149,15 @@ export class LessonEngine {
           if (cleanSig.length >= 4 && haystack.includes(cleanSig)) {
             score += 55;
             reasons.push(`Matched historical error signature: "${sig}"`);
+          }
+        }
+
+        // 2b. Failed approach / dead-end match
+        for (const failed of lesson.failedApproaches) {
+          const cleanFailed = failed.trim().toLowerCase();
+          if (cleanFailed.length >= 8 && haystack.includes(cleanFailed)) {
+            score += 50;
+            reasons.push(`Matched recorded failed approach: "${failed}"`);
           }
         }
       }
@@ -174,6 +210,37 @@ export class LessonEngine {
     }
 
     return matches.sort((a, b) => b.score - a.score);
+  }
+
+  /**
+   * Resolves a lesson by exact ID or case-insensitive title match across workspace,
+   * institutional (core + global profile), and extra continuously-consumed lessons.
+   */
+  public findLessonByIdOrTitle(
+    state: WorkspaceProjection,
+    idOrTitle: string,
+    extraLessons: LessonRecord[] = []
+  ): LessonRecord | null {
+    const query = idOrTitle.trim();
+    if (!query) return null;
+    const normalizedTitle = normalizeLessonKey(query);
+
+    const all: LessonRecord[] = [
+      ...Object.values(state.lessons),
+      ...extraLessons,
+      ...getInstitutionalLessons()
+    ];
+
+    const exactId = all.find((l) => l.id === query);
+    if (exactId) return exactId;
+
+    const exactTitle = all.find((l) => !l.supersededBy && normalizeLessonKey(l.title) === normalizedTitle);
+    if (exactTitle) return exactTitle;
+
+    const partialTitle = all.find(
+      (l) => !l.supersededBy && normalizeLessonKey(l.title).includes(normalizedTitle)
+    );
+    return partialTitle ?? null;
   }
 
   /**

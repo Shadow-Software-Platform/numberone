@@ -17,7 +17,8 @@ import {
   queryBridgeEnvelopes,
   readLiveBridgeEndpoint,
   StreamBridge,
-  StreamBridgeOptions
+  StreamBridgeOptions,
+  syncBridgeLiveFeedFiles
 } from '../bridge/stream-bridge.js';
 import {
   BridgeFleetFlowOptions,
@@ -55,7 +56,21 @@ import {
   WhitepaperSyncResult,
   WhitepaperVerifyResult
 } from '../core/whitepaper.js';
+import {
+  ContinuousLessonConsumer,
+  LessonConsumerOptions,
+  LessonConsumerStatus,
+  LessonConsumeSyncResult,
+  reportLessonUsed,
+  ReportLessonUsedInput,
+  ReportLessonUsedResult
+} from '../core/lesson-consumer.js';
 import { ConsultationQuery, LessonEngine, LessonMatch } from '../core/lesson-engine.js';
+import {
+  buildLessonUsageReport,
+  LessonUsageReport,
+  LessonUsageReportOptions
+} from '../core/lesson-usage.js';
 import { ReplayEngine, ReplayOptions } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import {
@@ -78,6 +93,9 @@ import {
   AppendEventInput,
   BridgeBootstrapManifest,
   CategoryDefinition,
+  ConsumedLesson,
+  LessonSourceKind,
+  LessonTriggerSurface,
   NumberOneConfig,
   OfficerRole,
   PromptTraceRecord,
@@ -236,6 +254,7 @@ export class NumberOneAgent {
   public readonly store: StreamStore;
   public readonly replayEngine: ReplayEngine;
   public readonly lessonEngine: LessonEngine;
+  public readonly lessonConsumer: ContinuousLessonConsumer;
   public readonly authority: AuthorityEngine;
   public readonly persistence: PersistenceFabric;
   public readonly roster: Record<OfficerRole, CrewOfficer>;
@@ -251,6 +270,7 @@ export class NumberOneAgent {
     this.store = new StreamStore(this.workspaceRoot);
     this.replayEngine = new ReplayEngine(this.store);
     this.lessonEngine = new LessonEngine(this.store);
+    this.lessonConsumer = new ContinuousLessonConsumer(this.store, this.replayEngine);
     this.authority = new AuthorityEngine(this.store, this.lessonEngine);
     this.hasCustomAdapters = Boolean(customAdapters && customAdapters.length > 0);
     this.persistence = new PersistenceFabric(this.store, customAdapters);
@@ -616,6 +636,90 @@ export class NumberOneAgent {
     });
   }
 
+  /**
+   * Starts continuous real-time lesson consumption across workspace stream, global user profile,
+   * built-in core invariants, optional peer workspaces, and local/remote Bridge sources, and
+   * automatically monitors live workspace activity to report when lessons are triggered/used.
+   */
+  public async startLessonConsumer(
+    options: LessonConsumerOptions = {}
+  ): Promise<LessonConsumerStatus> {
+    return this.lessonConsumer.start(options);
+  }
+
+  /**
+   * Stops the active continuous lesson consumer and persists its latest status snapshot.
+   */
+  public stopLessonConsumer(): void {
+    this.lessonConsumer.stop();
+  }
+
+  /**
+   * Returns live telemetry for this agent's continuous lesson consumer (consumed counts by source,
+   * evaluated event counts, recent triggers, and active watchers).
+   */
+  public getLessonConsumerStatus(): LessonConsumerStatus {
+    return this.lessonConsumer.getStatus();
+  }
+
+  /**
+   * Returns all currently consumed lessons across workspace, Bridge/peers, global profile,
+   * and built-in core invariants, hydrated with live usage counts.
+   */
+  public getConsumedLessons(filter?: {
+    source?: LessonSourceKind;
+    verifiedOnly?: boolean;
+    tag?: string;
+    profileDir?: string;
+  }): ConsumedLesson[] {
+    return this.lessonConsumer.getConsumedLessons(filter);
+  }
+
+  /**
+   * Performs an immediate consumption sync across all configured lesson sources.
+   */
+  public async consumeLessonsNow(options?: {
+    profileDir?: string;
+    ingestExternalLessons?: boolean;
+  }): Promise<LessonConsumeSyncResult> {
+    return this.lessonConsumer.consumeNow(options);
+  }
+
+  /**
+   * Reports that a particular lesson was used or triggered: appends a canonical SHA-256
+   * hash-chained `lesson.applied` event, updates live Bridge feeds (`live-lessons.json` +
+   * `feed.md`), notifies active consumer listeners, and optionally pushes to remote Bridge.
+   */
+  public reportLessonUsed(input: ReportLessonUsedInput): ReportLessonUsedResult {
+    const extraLessons = [
+      ...(input.extraLessons ?? []),
+      ...this.lessonConsumer.getExtraLessons()
+    ];
+    const result = reportLessonUsed(this.store, this.replayEngine, {
+      ...input,
+      extraLessons
+    });
+    this.lessonConsumer.notifyExternalTrigger(result);
+    return result;
+  }
+
+  /**
+   * Returns a structured analytics & audit report of consumed lessons and recorded lesson
+   * triggers/usages (totals, breakdowns by surface/outcome/source, top triggered lessons,
+   * recent usage history, and rendered Markdown summary).
+   */
+  public getLessonUsageReport(options?: LessonUsageReportOptions): LessonUsageReport {
+    const state = this.getState();
+    const extraLessons = [
+      ...(options?.extraLessons ?? []),
+      ...this.lessonConsumer.getExtraLessons()
+    ];
+    return buildLessonUsageReport(this.store, state, {
+      ...options,
+      extraLessons
+    });
+  }
+
   public recordDecision(input: {
     title: string;
     decision: string;
@@ -743,27 +847,131 @@ export class NumberOneAgent {
     return this.replayEngine.getCurrentState();
   }
 
-  public consult(query: ConsultationQuery): {
+  public consult(
+    query: ConsultationQuery,
+    options?: {
+      reportTriggers?: boolean;
+      minScore?: number;
+      maxTriggers?: number;
+      surface?: LessonTriggerSurface;
+      harness?: string;
+      sessionId?: string;
+      agentId?: string;
+      taskStreamId?: string;
+      profileDir?: string;
+    }
+  ): {
     lessons: LessonMatch[];
     failedAttempts: WorkspaceProjection['failedAttempts'];
     activeDirectives: WorkspaceProjection['directives'][string][];
     unresolvedCrashes: WorkspaceProjection['crashes'];
+    reportedTriggers: ReportLessonUsedResult[];
   } {
     const state = this.getState();
+    const consumed = this.lessonConsumer.getConsumedLessons({ profileDir: options?.profileDir });
+    const lessons = this.lessonEngine.findRelevantLessons(state, query, consumed);
+    const reportedTriggers: ReportLessonUsedResult[] = [];
+
+    const shouldReport =
+      this.store.isInitialized() &&
+      (options?.reportTriggers === true ||
+        (this.lessonConsumer.isRunning() && options?.reportTriggers !== false));
+
+    if (shouldReport && lessons.length > 0) {
+      const minScore = options?.minScore ?? 40;
+      const maxTriggers = Math.max(1, Math.min(10, options?.maxTriggers ?? 3));
+      const contextBits = [
+        query.intent ? `intent="${query.intent.slice(0, 120)}"` : '',
+        query.command ? `command="${query.command.slice(0, 120)}"` : '',
+        query.errorText ? `error="${query.errorText.slice(0, 120)}"` : '',
+        query.targetPaths && query.targetPaths.length > 0
+          ? `paths=${query.targetPaths.slice(0, 4).join(',')}`
+          : ''
+      ].filter(Boolean);
+      const consultContext =
+        contextBits.length > 0
+          ? `Consultation matched (${contextBits.join('; ')})`
+          : 'Consultation matched institutional lesson';
+
+      for (const match of lessons.filter((m) => m.score >= minScore).slice(0, maxTriggers)) {
+        const matchedConsumed = consumed.find((c) => c.id === match.lesson.id);
+        const reported = this.reportLessonUsed({
+          lesson: match.lesson,
+          lessonSource: matchedConsumed?.source ?? match.lesson.source ?? 'workspace',
+          surface: options?.surface ?? 'consult',
+          outcome: 'advised',
+          score: match.score,
+          matchReasons: match.reasons,
+          context: consultContext,
+          affectedPaths: query.targetPaths,
+          tags: query.tags,
+          harness: options?.harness ?? 'consult',
+          sessionId: options?.sessionId,
+          agentId: options?.agentId,
+          taskStreamId: options?.taskStreamId,
+          profileDir: options?.profileDir
+        });
+        reportedTriggers.push(reported);
+      }
+    }
+
     return {
-      lessons: this.lessonEngine.findRelevantLessons(state, query),
+      lessons,
       failedAttempts: this.lessonEngine.findRelevantFailedAttempts(state, query),
       activeDirectives: Object.values(state.directives).filter((d) => d.active),
-      unresolvedCrashes: state.crashes.filter((c) => !c.resolvedByEventId)
+      unresolvedCrashes: state.crashes.filter((c) => !c.resolvedByEventId),
+      reportedTriggers
     };
   }
 
   public arbitrate(
     proposal: ArbitrationProposal,
-    options?: { recordAuditEvent?: boolean }
+    options?: {
+      recordAuditEvent?: boolean;
+      reportLessonTriggers?: boolean;
+    }
   ): ArbitrationResult {
     const state = this.getState();
-    return this.authority.arbitrate(state, proposal, options);
+    const consumed = this.lessonConsumer.getConsumedLessons();
+    const result = this.authority.arbitrate(state, proposal, {
+      ...options,
+      extraLessons: consumed
+    });
+
+    if (
+      this.store.isInitialized() &&
+      result.triggeredLessons.some((t) => Boolean(t.usageEventId))
+    ) {
+      const nextState = this.getState();
+      const cfg = this.store.readConfig();
+      if (cfg?.bridge?.syncLiveFeed !== false) {
+        try {
+          syncBridgeLiveFeedFiles(this.store, nextState);
+        } catch {
+          // non-fatal
+        }
+      }
+      if (!this.lessonConsumer.isRunning()) {
+        for (const t of result.triggeredLessons) {
+          if (!t.usageEventId) continue;
+          const ev = this.store.query({ types: ['lesson.applied'] }).find((e) => e.id === t.usageEventId);
+          const usage = nextState.lessonUsages.find((u) => u.eventId === t.usageEventId);
+          const lesson =
+            nextState.lessons[t.lessonId] ?? consumed.find((c) => c.id === t.lessonId);
+          if (ev && usage && lesson) {
+            this.lessonConsumer.notifyExternalTrigger({
+              event: ev,
+              usage,
+              lesson,
+              lessonSource: usage.lessonSource,
+              appliedCount: nextState.lessonUsageCounts[t.lessonId] ?? lesson.appliedCount
+            });
+          }
+        }
+      }
+    }
+
+    return result;
   }
 
   public getAuthoritativeBrief(focusPaths: string[] = []): string {
@@ -968,6 +1176,7 @@ export class NumberOneAgent {
       : null;
 
     const lessonCount = state ? Object.keys(state.lessons).length : 0;
+    const lessonUsageCount = state && Array.isArray(state.lessonUsages) ? state.lessonUsages.length : 0;
     const releaseCount = state ? Object.keys(state.releases ?? {}).length : 0;
     const directiveCount = state ? Object.keys(state.directives).length : 0;
     const promptCount = state && Array.isArray(state.promptTraces) ? state.promptTraces.length : 0;
@@ -995,8 +1204,15 @@ export class NumberOneAgent {
       lastPropagatedSeq: headSeq,
       streamHeadSeq: headSeq,
       totalMessagesPropagated:
-        lessonCount + releaseCount + directiveCount + promptCount + allAgents.length + allTasks.length,
+        lessonCount +
+        lessonUsageCount +
+        releaseCount +
+        directiveCount +
+        promptCount +
+        allAgents.length +
+        allTasks.length,
       lessonsPropagated: lessonCount,
+      lessonUsagesPropagated: lessonUsageCount,
       updatesPropagated: releaseCount,
       directivesPropagated: directiveCount,
       promptsPropagated: promptCount,

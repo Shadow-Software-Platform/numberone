@@ -4,6 +4,7 @@ import {
   DirectiveRecord,
   EventType,
   LessonRecord,
+  LessonUsageRecord,
   PromptTraceRecord,
   ReleaseRecord,
   StreamEvent,
@@ -56,6 +57,7 @@ export interface BridgeEnvelope {
   affectedPaths: string[];
   lesson?: LessonRecord;
   lessonAction?: LessonPropagationAction;
+  lessonUsage?: LessonUsageRecord;
   release?: PropagatedReleaseInfo;
   releaseAction?: ReleasePropagationAction;
   directive?: DirectiveRecord;
@@ -136,6 +138,7 @@ export interface BridgeStatus {
   streamHeadSeq: number;
   totalMessagesPropagated: number;
   lessonsPropagated: number;
+  lessonUsagesPropagated?: number;
   updatesPropagated: number;
   directivesPropagated: number;
   promptsPropagated: number;

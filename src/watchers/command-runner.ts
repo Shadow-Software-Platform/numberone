@@ -1,3 +1,4 @@
+import { ReportLessonUsedResult } from '../core/lesson-consumer.js';
 import { ReplayEngine } from '../core/replay-engine.js';
 import { StreamStore } from '../core/stream-store.js';
 import {
@@ -70,6 +71,7 @@ export interface CommandRunResult {
   startEvent: StreamEvent;
   endEvent: StreamEvent;
   autoCapturedLesson?: StreamEvent;
+  triggeredLessons?: ReportLessonUsedResult[];
   agent?: AgentRecord;
   taskStream?: TaskStreamRecord;
   enrichment?: SubprocessEnrichmentPack;
@@ -82,7 +84,8 @@ export interface CommandRunResult {
  * Executes a workspace command with Number One subprocess enrichment, first-class
  * agent & task stream tracking, bounded stdout/stderr memory capture, optional timeout,
  * parent signal forwarding, shell-free `argv` support, automatic secret redaction,
- * crash -> fix lesson correlation, and seamless Bridge production.
+ * crash -> fix lesson correlation, automatic error-to-lesson trigger reporting,
+ * and seamless Bridge production.
  */
 export async function runWatchedCommand(
   store: StreamStore,
@@ -132,6 +135,7 @@ export async function runWatchedCommand(
     startEvent: res.startEvent,
     endEvent: res.endEvent,
     autoCapturedLesson: res.autoCapturedLesson,
+    triggeredLessons: res.triggeredLessons,
     agent: res.agent,
     taskStream: res.taskStream,
     enrichment: res.enrichment,

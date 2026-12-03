@@ -6,6 +6,8 @@ export * from './core/stream-store.js';
 export * from './core/replay-engine.js';
 export * from './core/lesson-engine.js';
 export * from './core/core-lessons.js';
+export * from './core/lesson-usage.js';
+export * from './core/lesson-consumer.js';
 export * from './core/authority-engine.js';
 export * from './core/documentary.js';
 export * from './core/whitepaper.js';

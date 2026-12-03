@@ -1,23 +1,33 @@
 import { z } from 'zod';
 import {
+  AgentRecord,
   DirectiveRecord,
   EventType,
   LessonRecord,
   PromptTraceRecord,
   ReleaseRecord,
-  StreamEvent
+  StreamEvent,
+  TaskStreamRecord
 } from '../core/types.js';
 
-export const BRIDGE_TOPICS = ['lessons', 'updates', 'directives', 'prompts', 'stream'] as const;
+export const BRIDGE_TOPICS = ['lessons', 'updates', 'directives', 'prompts', 'agents', 'tasks', 'stream'] as const;
 export type BridgeTopic = (typeof BRIDGE_TOPICS)[number];
 
 export const BridgeTopicSchema = z.enum(BRIDGE_TOPICS);
 
-export type BridgeTransportKind = 'in-process' | 'mcp' | 'socket' | 'sse' | 'cli';
+export type BridgeTransportKind = 'in-process' | 'mcp' | 'socket' | 'sse' | 'cli' | 'subprocess';
 
 export type LessonPropagationAction = 'captured' | 'verified' | 'applied' | 'superseded';
 export type ReleasePropagationAction = 'available' | 'applied';
 export type DirectivePropagationAction = 'issued' | 'superseded';
+export type AgentPropagationAction = 'spawned' | 'updated' | 'completed' | 'failed' | 'crashed';
+export type TaskStreamPropagationAction =
+  | 'started'
+  | 'progress'
+  | 'output'
+  | 'completed'
+  | 'failed'
+  | 'crashed';
 
 export interface PropagatedReleaseInfo extends ReleaseRecord {
   currentVersion: string;
@@ -30,6 +40,9 @@ export interface BridgeEnvelope {
   bridgeId: string;
   workspaceId: string;
   workspaceName: string;
+  tenantSlug?: string;
+  primaryCategory?: string;
+  categories?: string[];
   topic: BridgeTopic;
   eventType: EventType;
   seq: number;
@@ -48,6 +61,10 @@ export interface BridgeEnvelope {
   directive?: DirectiveRecord;
   directiveAction?: DirectivePropagationAction;
   promptTrace?: PromptTraceRecord;
+  agent?: AgentRecord;
+  agentAction?: AgentPropagationAction;
+  taskStream?: TaskStreamRecord;
+  taskAction?: TaskStreamPropagationAction;
   payload: Record<string, unknown>;
 }
 
@@ -61,6 +78,9 @@ export interface BridgeClientInfo {
   lastSeenAt: string;
   lastDeliveredSeq: number;
   topics: BridgeTopic[];
+  agentId?: string;
+  parentAgentId?: string;
+  taskStreamId?: string;
 }
 
 export const BridgeEndpointRecordSchema = z.object({
@@ -70,6 +90,10 @@ export const BridgeEndpointRecordSchema = z.object({
   procStartTicks: z.string().nullable().optional(),
   workspaceRoot: z.string().min(1),
   workspaceId: z.string().min(1),
+  tenantSlug: z.string().min(1).optional(),
+  primaryCategory: z.string().min(1).optional(),
+  categories: z.array(z.string().min(1)).optional(),
+  manifestPath: z.string().min(1).optional(),
   startedAt: z.string().min(1),
   socketPath: z.string().min(1).nullable().optional(),
   httpUrl: z.string().min(1).nullable().optional(),
@@ -100,6 +124,14 @@ export interface BridgeStatus {
   workspaceRoot: string;
   currentVersion: string;
   packageName: string;
+  tenant?: {
+    slug: string;
+    name: string;
+    ownerId: string;
+  } | null;
+  primaryCategory?: string | null;
+  categories?: string[];
+  manifestPath?: string;
   lastPropagatedSeq: number;
   streamHeadSeq: number;
   totalMessagesPropagated: number;
@@ -107,6 +139,10 @@ export interface BridgeStatus {
   updatesPropagated: number;
   directivesPropagated: number;
   promptsPropagated: number;
+  agentsPropagated?: number;
+  tasksPropagated?: number;
+  activeAgentsCount?: number;
+  activeTaskStreamsCount?: number;
   connectedHarnesses: BridgeClientInfo[];
   socketPath: string | null;
   httpUrl: string | null;
@@ -114,6 +150,8 @@ export interface BridgeStatus {
     lessonsJson: string;
     updatesJson: string;
     promptsJson: string;
+    agentsJson: string;
+    tasksJson: string;
     feedMarkdown: string;
   };
   latestRelease: PropagatedReleaseInfo | null;
@@ -239,7 +277,7 @@ export const BridgeWireClientMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('subscribe'),
     harness: z.string().min(1).max(128).default('unknown'),
     clientId: z.string().min(1).max(128).optional(),
-    topics: z.array(BridgeTopicSchema).min(1).max(4).optional(),
+    topics: z.array(BridgeTopicSchema).min(1).max(BRIDGE_TOPICS.length).optional(),
     sinceSeq: z.number().int().nonnegative().optional(),
     tags: z.array(z.string().max(128)).max(32).optional(),
     pathPrefixes: z.array(z.string().max(512)).max(32).optional(),
@@ -263,6 +301,9 @@ export type BridgeWireServerMessage =
       clientId: string;
       workspaceId: string;
       workspaceName: string;
+      tenantSlug?: string;
+      primaryCategory?: string;
+      categories?: string[];
       currentVersion: string;
       streamHeadSeq: number;
       topics: BridgeTopic[];

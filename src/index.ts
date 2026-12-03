@@ -8,6 +8,8 @@ export * from './core/lesson-engine.js';
 export * from './core/authority-engine.js';
 export * from './core/documentary.js';
 export * from './core/whitepaper.js';
+export * from './core/tenant.js';
+export * from './core/tenant-wizard.js';
 
 // Distributed Persistence Layer (.numberone + Directory/Worktree + GitHub + Jira)
 export * from './persistence/types.js';
@@ -33,8 +35,10 @@ export * from './crew/bridge-officer.js';
 export * from './crew/party-mode.js';
 export * from './crew/evolution-engine.js';
 
-// Harness-Agnostic Orchestrator, Shims, MCP Server
+// Harness-Agnostic Orchestrator, Shims, MCP Server, Subprocess Enrichment & Interception
 export * from './harness/shims.js';
+export * from './harness/subprocess-bridge.js';
+export * from './harness/subprocess-interceptor.js';
 export * from './harness/number-one.js';
 export * from './harness/mcp-server.js';
 
@@ -47,6 +51,7 @@ export * from './bridge/release-monitor.js';
 export * from './bridge/stream-bridge.js';
 export * from './bridge/daemon.js';
 export * from './bridge/bridge-client.js';
+export * from './bridge/remote-bridge-sync.js';
 
 // Security, Resilience & Durability Utilities
 export * from './utils/redactor.js';

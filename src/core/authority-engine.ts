@@ -504,12 +504,23 @@ export class AuthorityEngine {
     const unresolvedCrashes = state.crashes.filter((c) => !c.resolvedByEventId);
     const activeDecisions = Object.values(state.decisions).filter((d) => d.status === 'active');
 
+    const cfg = this.store.isInitialized() ? this.store.readConfig() : null;
+    const tenant = state.tenant ?? cfg?.tenant ?? null;
+    const stream = state.stream ?? cfg?.stream ?? null;
+    const categories = state.categories.length > 0 ? state.categories : (cfg?.categories ?? []);
+
     const lines: string[] = [
       `# Number One — System of Record Brief`,
       '',
       `Precedence: SoR Invariants & Directives supersede local session context on conflict.`,
       '',
       `- Workspace: \`${state.workspaceRoot}\``,
+      ...(tenant
+        ? [
+            `- Tenant: \`${tenant.slug}\` (${tenant.name}, owner: \`${tenant.ownerId}\`)`,
+            `- Categories (Bridge Groups): ${categories.map((c) => `\`${c.slug}\`${stream?.primaryCategory === c.slug ? ' (primary)' : ''}`).join(', ') || 'none'}`
+          ]
+        : []),
       `- Stream Position: seq #${state.lastSeq} (\`${state.lastEventHash.slice(0, 12)}\`)`,
       `- Branch / Commit: \`${state.currentBranch ?? 'unknown'}\` @ \`${state.lastCommitSha?.slice(0, 8) ?? 'none'}\``,
       `- Files Tracked: ${Object.values(state.files).filter((f) => f.status === 'exists').length}`,
@@ -586,6 +597,34 @@ export class AuthorityEngine {
       lines.push(`## Open Issues (${openIssues.length})`);
       for (const issue of openIssues.slice(-10)) {
         lines.push(`- **[${issue.priority} | ${issue.kind}] ${issue.title}** (${issue.status})`);
+      }
+      lines.push('');
+    }
+
+    const activeAgents = Object.values(state.agents ?? {}).filter(
+      (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+    );
+    const activeTaskStreams = Object.values(state.taskStreams ?? {}).filter(
+      (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+    );
+
+    if (activeAgents.length > 0 || activeTaskStreams.length > 0) {
+      lines.push(
+        `## Active Agents & Task Streams (${activeAgents.length} agent(s), ${activeTaskStreams.length} task stream(s))`
+      );
+      for (const a of activeAgents.slice(-10)) {
+        const parentNote = a.parentAgentId ? `, parent: \`${a.parentAgentId}\`` : '';
+        const taskNote = a.taskStreamId ? `, task: \`${a.taskStreamId}\`` : '';
+        lines.push(
+          `- **Agent \`${a.id}\`** (${a.name}, role: \`${a.role}\`, kind: \`${a.kind}\`, harness: \`${a.harness}\`, status: \`${a.status}\`${parentNote}${taskNote})`
+        );
+      }
+      for (const t of activeTaskStreams.slice(-10)) {
+        const pct = t.progressPct !== undefined ? `, ${t.progressPct}%` : '';
+        const parentNote = t.parentTaskStreamId ? `, parent: \`${t.parentTaskStreamId}\`` : '';
+        lines.push(
+          `- **Task Stream \`${t.id}\`** [${t.kind} | ${t.status}${pct}]: ${t.title} *(agent: \`${t.agentId}\`${parentNote})*`
+        );
       }
       lines.push('');
     }

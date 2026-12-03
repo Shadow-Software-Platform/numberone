@@ -8,6 +8,8 @@ import {
   readTextFileSafe
 } from '../utils/fs-helpers.js';
 
+import { installClaudeHarnessHooks } from './subprocess-bridge.js';
+
 const BEGIN_MARKER = '<!-- NUMBERONE:BEGIN -->';
 const END_MARKER = '<!-- NUMBERONE:END -->';
 
@@ -48,7 +50,8 @@ function buildAuthoritativeShimBlock(workspaceName: string): string {
     '3. **Arbitrate high-impact changes**: run `n1 arbitrate` (or MCP `arbitrate_action`) and `n1 party` before architectural, security, infrastructure, or release changes.',
     '4. **Record intermediate context**: log rejected approaches (`n1 dead-end`), reasoning (`n1 think`), lessons (`n1 lesson`), and decisions (`n1 decision`).',
     '5. **Run verification commands via `n1 exec -- <cmd>`** so crashes and subsequent fixes are correlated into verified lessons.',
-    '6. **Stay synced via the real-time Bridge**: subscribe to `numberone://lessons` and `numberone://updates` over MCP (or inspect `.numberone/bridge/feed.md` / `n1 bridge subscribe`) to receive newly produced lessons and Number One release updates immediately.',
+    '6. **Stay synced via the real-time Bridge**: subscribe to `numberone://lessons`, `numberone://updates`, `numberone://agents`, and `numberone://task-streams` over MCP (or inspect `.numberone/bridge/feed.md` / `n1 bridge subscribe`) to receive newly produced lessons, agents, task streams, and Number One release updates immediately.',
+    '7. **Enrich every starting chat, subagent & spawned subprocess**: check `$N1_CONTEXT_FILE` / `$N1_BRIEF_FILE` (or MCP `get_enrichment_context`) at startup, spawn subprocesses via `n1 spawn -- <cmd>` (or enable transparent interception via `eval "$(n1 hook env --intercept)"`), and report subagent & task stream lifecycle via MCP `register_agent` / `emit_task_stream_event` so every child process is enriched with Number One data and produced seamlessly to Bridge.',
     END_MARKER
   ].join('\n');
 }
@@ -85,7 +88,7 @@ function upsertManagedSection(
 export function installHarnessShims(
   workspaceRoot: string,
   workspaceName: string,
-  targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp'> = [
+  targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp' | 'claude-hooks'> = [
     'agents',
     'claude',
     'cursor',
@@ -156,6 +159,11 @@ export function installHarnessShims(
     existing.mcpServers = mcpServers;
     atomicWriteFileSync(p, JSON.stringify(existing, null, 2) + '\n');
     updatedFiles.push('.mcp.json');
+  }
+
+  if (targets.includes('claude-hooks')) {
+    installClaudeHarnessHooks(resolvedRoot);
+    updatedFiles.push('.claude/settings.json');
   }
 
   return { updatedFiles };

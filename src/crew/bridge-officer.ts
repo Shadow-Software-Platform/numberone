@@ -51,11 +51,12 @@ export class BridgeOfficer extends BaseBridgeOfficer {
         id: 'cd-automated-test-suite',
         title: 'Comprehensive Automated Test Suite',
         category: 'tests',
-        description: 'Maintain unit, integration, and end-to-end automated tests executable via a single command.',
+        description:
+          'Never release or deploy features without committed unit, integration, and end-to-end automated test suites executable via a single command.',
         ruleType: 'methodology',
         targetKpi: this.mainKpiName,
         weight: 25,
-        evidenceSummary: 'Fast deterministic tests replace manual QA bottlenecks.',
+        evidenceSummary: 'Fast deterministic automated test suites prevent untested regressions from reaching production.',
         evidenceSources: ['DORA Capabilities: Continuous Testing'],
         version: 1,
         active: true

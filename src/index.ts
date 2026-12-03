@@ -5,6 +5,7 @@ export * from './core/hash.js';
 export * from './core/stream-store.js';
 export * from './core/replay-engine.js';
 export * from './core/lesson-engine.js';
+export * from './core/core-lessons.js';
 export * from './core/authority-engine.js';
 export * from './core/documentary.js';
 export * from './core/whitepaper.js';
@@ -37,6 +38,7 @@ export * from './crew/evolution-engine.js';
 
 // Harness-Agnostic Orchestrator, Shims, MCP Server, Subprocess Enrichment & Interception
 export * from './harness/shims.js';
+export * from './harness/lesson-propagation.js';
 export * from './harness/subprocess-bridge.js';
 export * from './harness/subprocess-interceptor.js';
 export * from './harness/number-one.js';

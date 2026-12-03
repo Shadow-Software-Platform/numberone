@@ -467,7 +467,7 @@ INSTITUTIONAL MEMORY & AUTHORITY COMMANDS:
   arbitrate --action ... Submit a proposed plan/action for authoritative Number One verdict
   think "<thought>"      Record intermediate AI/human thinking into the stream
   dead-end --approach .. Record a failed approach so it is never retried across sessions
-  lesson --title ...     Capture a durable Lesson Learned
+  lesson --title ...     Capture a durable Lesson Learned [--propagate-all] [--propagate-to ...] [--save-global]
   decision --title ...   Record an Architecture/Process Decision (ADR)
   directive --title ...  Issue an authoritative Number One directive superseding local context
   issue open|resolve     Track Scrum issues synced with .numberone / GitHub / Jira
@@ -1668,7 +1668,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const title = flagStr(flags, 'title');
       if (!title) {
         printError(
-          'Usage: n1 lesson --title "..." --problem "..." --root-cause "..." --resolution "..." --prevention "..."',
+          'Usage: n1 lesson --title "..." --problem "..." --root-cause "..." --resolution "..." --prevention "..." [--propagate-all] [--propagate-to dir1,dir2] [--save-global] [--refresh-shims]',
           asJson
         );
         return 1;
@@ -1679,7 +1679,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         'severity',
         'medium'
       );
-      const ev = agent.captureLesson({
+      const lessonPayload = {
         title,
         problem: flagStr(flags, 'problem') ?? title,
         rootCause: flagStr(flags, 'root-cause') ?? 'Documented root cause',
@@ -1691,7 +1691,23 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         tags: flagList(flags, 'tags'),
         severity,
         harness: flagStr(flags, 'harness') ?? 'cli'
-      });
+      };
+      const propagateAll = flagBool(flags, 'propagate-all');
+      const propagateTo = flagList(flags, 'propagate-to');
+      const saveGlobal = flagBool(flags, 'save-global');
+      const refreshShims = flagBool(flags, 'refresh-shims');
+      if (propagateAll || propagateTo.length > 0 || saveGlobal) {
+        const report = agent.propagateLesson(lessonPayload, {
+          workspaceRoots: propagateTo,
+          includeKnownWorkspaces: propagateAll,
+          saveToProfile: true,
+          refreshExistingShims: refreshShims,
+          profileDir: flagStr(flags, 'profile-dir')
+        });
+        printOutput(report, asJson);
+        return report.errorCount > 0 ? 1 : 0;
+      }
+      const ev = agent.captureLesson(lessonPayload);
       printOutput(ev, asJson);
       return 0;
     }

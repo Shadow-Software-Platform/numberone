@@ -52,6 +52,7 @@ function buildAuthoritativeShimBlock(workspaceName: string): string {
     '5. **Run verification commands via `n1 exec -- <cmd>`** so crashes and subsequent fixes are correlated into verified lessons.',
     '6. **Stay synced via the real-time Bridge**: subscribe to `numberone://lessons`, `numberone://updates`, `numberone://agents`, and `numberone://task-streams` over MCP (or inspect `.numberone/bridge/feed.md` / `n1 bridge subscribe`) to receive newly produced lessons, agents, task streams, and Number One release updates immediately.',
     '7. **Enrich every starting chat, subagent & spawned subprocess**: check `$N1_CONTEXT_FILE` / `$N1_BRIEF_FILE` (or MCP `get_enrichment_context`) at startup, spawn subprocesses via `n1 spawn -- <cmd>` (or enable transparent interception via `eval "$(n1 hook env --intercept)"`), and report subagent & task stream lifecycle via MCP `register_agent` / `emit_task_stream_event` so every child process is enriched with Number One data and produced seamlessly to Bridge.',
+    '8. **Never release or deploy features without automated testing suites**: every feature, API route, UI workflow, and deployment/upgrade script MUST include committed unit, integration, and end-to-end automated tests verified green in CI before merge or release.',
     END_MARKER
   ].join('\n');
 }

@@ -18,6 +18,7 @@ import {
   syncBridgeLiveFeedFiles
 } from '../bridge/stream-bridge.js';
 import { AuthorityEngine } from '../core/authority-engine.js';
+import { getInstitutionalLessons } from '../core/core-lessons.js';
 import { hashObject } from '../core/hash.js';
 import { LessonEngine } from '../core/lesson-engine.js';
 import { ReplayEngine } from '../core/replay-engine.js';
@@ -250,6 +251,15 @@ function buildCompactPromptPreamble(pack: Omit<SubprocessEnrichmentPack, 'prompt
       if (l.failedApproaches.length > 0) {
         lines.push(`  - Avoid dead ends: ${l.failedApproaches.join(' | ')}`);
       }
+    }
+    lines.push('');
+  }
+
+  const coreInvariants = getInstitutionalLessons();
+  if (coreInvariants.length > 0) {
+    lines.push(`## Core Number One Invariants (${coreInvariants.length})`);
+    for (const inv of coreInvariants.slice(0, 8)) {
+      lines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}**: ${inv.preventionRule}`);
     }
     lines.push('');
   }

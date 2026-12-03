@@ -114,6 +114,13 @@ import {
   IngestTranscriptOptions,
   ingestTranscriptFile
 } from '../watchers/transcript-ingestor.js';
+import { registerKnownWorkspace } from '../core/core-lessons.js';
+import {
+  LessonPropagationReport,
+  PropagateLessonInput,
+  PropagateLessonOptions,
+  propagateLessonToWorkspaces
+} from './lesson-propagation.js';
 import { installHarnessShims, ShimInstallResult } from './shims.js';
 import {
   buildSubprocessEnrichment,
@@ -322,6 +329,7 @@ export class NumberOneAgent {
         },
         { profileDir: options.profileDir }
       );
+      registerKnownWorkspace(this.workspaceRoot, { profileDir: options.profileDir });
       savedToProfile = true;
     }
 
@@ -475,6 +483,21 @@ export class NumberOneAgent {
         severity: input.severity ?? 'medium',
         verified: input.verified ?? true
       }
+    });
+  }
+
+  /**
+   * Saves a lesson to the global Number One profile (`~/.numberone/global-lessons.json`)
+   * and idempotently propagates it across this workspace plus all target/known workspaces,
+   * refreshing live Bridge feeds (`live-lessons.json` + `feed.md`) and optional harness shims.
+   */
+  public propagateLesson(
+    input: PropagateLessonInput,
+    options: Omit<PropagateLessonOptions, 'sourceWorkspaceRoot'> = {}
+  ): LessonPropagationReport {
+    return propagateLessonToWorkspaces(input, {
+      ...options,
+      sourceWorkspaceRoot: this.workspaceRoot
     });
   }
 

@@ -889,9 +889,13 @@ export class GitPersistenceAdapter implements PersistenceAdapter {
     for (const [, oid] of matchingPaths) {
       const buf = this.readBlobByOid(oid);
       if (!buf) continue;
-      const parsed = StreamEventSchema.safeParse(JSON.parse(buf.toString('utf8')));
-      if (parsed.success) {
-        events.push(parsed.data);
+      try {
+        const parsed = StreamEventSchema.safeParse(JSON.parse(buf.toString('utf8')));
+        if (parsed.success) {
+          events.push(parsed.data);
+        }
+      } catch {
+        // Skip malformed peer event blob rather than crashing readback/pull
       }
     }
     return events.sort((a, b) => a.seq - b.seq);

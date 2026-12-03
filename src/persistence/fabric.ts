@@ -441,7 +441,6 @@ export class PersistenceFabric {
               }
             }
           } catch (batchErr) {
-            sawRetryableFailure = true;
             report.failedCount += Math.max(1, stagedMutations.length);
             report.errors.push(
               `Batch commit for ${adapter.name} failed: ${batchErr instanceof Error ? batchErr.message : String(batchErr)}`

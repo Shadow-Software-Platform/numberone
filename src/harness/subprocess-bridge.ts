@@ -798,6 +798,16 @@ export function registerAgentAndTaskStream(
     }
   }
 
+  if (options.pushToBridge !== false) {
+    void maybeAutoPushToRemoteBridge(store.workspaceRoot, {
+      bridgeUrl: options.bridgeUrl,
+      allowPrivateHosts: options.allowPrivateHosts,
+      force: options.pushToBridge === true
+    }).catch(() => {
+      // Best-effort live registration forwarding to remote Bridge
+    });
+  }
+
   let presenceClientId: string | undefined;
   if (options.registerPresence) {
     presenceClientId = sanitizeStreamIdentifier(`subproc-${pack.lineage.agentId}`, 'subproc');
@@ -1339,6 +1349,39 @@ export async function spawnEnrichedSubprocess(
     }
   }
 
+  let livePushChain: Promise<unknown> = Promise.resolve();
+  let livePushQueued = false;
+  let livePushAccepted = 0;
+  let livePushDuplicate = 0;
+  let livePushUsedFullProvision = false;
+  let livePushLastSeq = 0;
+  const triggerLiveBridgePush = () => {
+    if (options.pushToBridge === false || livePushQueued) return;
+    livePushQueued = true;
+    livePushChain = livePushChain
+      .catch(() => undefined)
+      .then(async () => {
+        livePushQueued = false;
+        const res = await maybeAutoPushToRemoteBridge(store.workspaceRoot, {
+          bridgeUrl: options.bridgeUrl,
+          allowPrivateHosts: options.allowPrivateHosts,
+          force: options.pushToBridge === true
+        });
+        if (res.attempted && res.ok) {
+          livePushAccepted += res.eventsAccepted;
+          livePushDuplicate += res.eventsDuplicate;
+          livePushLastSeq = Math.max(livePushLastSeq, res.lastPushedSeq);
+          if (!res.usedIncrementalFastPath) {
+            livePushUsedFullProvision = true;
+          }
+        }
+      })
+      .catch(() => {
+        // Best-effort live streaming to remote Bridge while child is running
+      });
+  };
+  triggerLiveBridgePush();
+
   const presenceClientId = sanitizeStreamIdentifier(`subproc-${pack.lineage.agentId}`, 'subproc');
   const startedAt = Date.now();
   const stdoutBuf = new BoundedStreamBuffer(maxCaptureBytes);
@@ -1354,6 +1397,7 @@ export async function spawnEnrichedSubprocess(
     if (!shouldStreamOutput || chunkEvents.length >= maxChunkEvents) return;
     const now = Date.now();
     if (!force && now - lastFlushMs < streamFlushIntervalMs) return;
+    const prevChunkCount = chunkEvents.length;
 
     const flushChannel = (channel: 'stdout' | 'stderr', raw: string) => {
       const trimmed = redactSecrets(raw).trim();
@@ -1461,6 +1505,18 @@ export async function spawnEnrichedSubprocess(
       flushChannel('stderr', s);
     }
     lastFlushMs = now;
+    if (chunkEvents.length > prevChunkCount) {
+      if (cfg?.bridge?.syncLiveFeed !== false) {
+        try {
+          syncBridgeLiveFeedFiles(store, replayEngine.getCurrentState());
+        } catch {
+          // non-fatal
+        }
+      }
+      if (!force) {
+        triggerLiveBridgePush();
+      }
+    }
   };
 
   const useProcessGroup = Boolean(
@@ -1748,11 +1804,19 @@ export async function spawnEnrichedSubprocess(
 
   let bridgePush: RemoteIncrementalPushResult | undefined;
   if (options.pushToBridge !== false) {
-    bridgePush = await maybeAutoPushToRemoteBridge(store.workspaceRoot, {
+    await livePushChain.catch(() => undefined);
+    const finalPush = await maybeAutoPushToRemoteBridge(store.workspaceRoot, {
       bridgeUrl: options.bridgeUrl,
       allowPrivateHosts: options.allowPrivateHosts,
       force: options.pushToBridge === true
     });
+    bridgePush = {
+      ...finalPush,
+      eventsAccepted: livePushAccepted + finalPush.eventsAccepted,
+      eventsDuplicate: livePushDuplicate + finalPush.eventsDuplicate,
+      lastPushedSeq: Math.max(livePushLastSeq, finalPush.lastPushedSeq),
+      usedIncrementalFastPath: !livePushUsedFullProvision && finalPush.usedIncrementalFastPath
+    };
   }
 
   return {

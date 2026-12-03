@@ -87,6 +87,7 @@ interface ActiveInterceptorContext {
   enrichedEnv: NodeJS.ProcessEnv;
   baseTags: string[];
   enrichmentMeta?: ReturnType<typeof buildEnrichmentMeta>;
+  startPushPromise?: Promise<unknown>;
 }
 
 let activeUninstall: (() => void) | null = null;
@@ -315,6 +316,15 @@ export function installSubprocessInterceptor(
       }
     }
 
+    let startPushPromise: Promise<unknown> | undefined;
+    if (options.pushToBridge !== false) {
+      startPushPromise = maybeAutoPushToRemoteBridge(wsRoot, {
+        force: options.pushToBridge === true
+      }).catch(() => {
+        // Best-effort live start forwarding so running subprocesses appear on Bridge immediately
+      });
+    }
+
     interceptedCount += 1;
     const presenceClientId = sanitizeStreamIdentifier(`subproc-${pack.lineage.agentId}`, 'subproc');
 
@@ -353,7 +363,8 @@ export function installSubprocessInterceptor(
       startedAt: Date.now(),
       enrichedEnv,
       baseTags,
-      enrichmentMeta
+      enrichmentMeta,
+      startPushPromise
     };
   };
 
@@ -445,11 +456,16 @@ export function installSubprocessInterceptor(
       }
 
       if (options.pushToBridge !== false) {
-        void maybeAutoPushToRemoteBridge(ctx.workspaceRoot, {
-          force: options.pushToBridge === true
-        }).catch(() => {
-          // Best-effort transparent forwarding
-        });
+        const pushFinal = () =>
+          maybeAutoPushToRemoteBridge(ctx.workspaceRoot, {
+            force: options.pushToBridge === true
+          });
+        void Promise.resolve(ctx.startPushPromise)
+          .catch(() => undefined)
+          .then(pushFinal)
+          .catch(() => {
+            // Best-effort transparent forwarding
+          });
       }
     } catch {
       // Never crash host harness on interceptor telemetry failure

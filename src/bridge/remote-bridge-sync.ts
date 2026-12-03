@@ -983,27 +983,57 @@ export async function pushWorkspaceToRemoteBridge(
       );
     }
 
-    // 3. Find or auto-register Repo Stream under primary group
-    const reposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
-      bridgeUrl,
-      `/api/v1/groups/${encodeURIComponent(primaryGroupId)}/repos`,
-      { auth: options }
-    );
-    if (reposRes.status !== 200 || !reposRes.data) {
-      throw new Error(
-        `Failed listing repos in group "${boot.repo.groupSlug}" (${extractApiErrorMessage(
-          reposRes.status,
-          reposRes.data,
-          reposRes.rawText
-        )})`
+    // 3. Find or auto-register Repo Stream across the entire tenant (prevents duplicate streams
+    //    when a stream is moved between categories or merged on Bridge)
+    const listCandidateRepos = async (): Promise<RemoteRepoSummary[]> => {
+      const tenantReposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
+        bridgeUrl,
+        `/api/v1/repos?tenantId=${encodeURIComponent(tenant.tenantId)}`,
+        { auth: options }
       );
-    }
+      if (tenantReposRes.status === 200 && tenantReposRes.data) {
+        return tenantReposRes.data.repos ?? [];
+      }
+      if (tenantReposRes.status !== 404) {
+        throw new Error(
+          `Failed listing repos in tenant "${tenant.slug}" (${extractApiErrorMessage(
+            tenantReposRes.status,
+            tenantReposRes.data,
+            tenantReposRes.rawText
+          )})`
+        );
+      }
+      const groupReposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
+        bridgeUrl,
+        `/api/v1/groups/${encodeURIComponent(primaryGroupId)}/repos`,
+        { auth: options }
+      );
+      if (groupReposRes.status !== 200 || !groupReposRes.data) {
+        throw new Error(
+          `Failed listing repos in group "${boot.repo.groupSlug}" (${extractApiErrorMessage(
+            groupReposRes.status,
+            groupReposRes.data,
+            groupReposRes.rawText
+          )})`
+        );
+      }
+      return groupReposRes.data.repos ?? [];
+    };
 
-    let repo = (reposRes.data.repos ?? []).find(
-      (r) =>
-        r.status === 'active' &&
-        ((r.workspaceId && r.workspaceId === boot.repo.workspaceId) || r.slug === boot.repo.slug)
-    );
+    const matchExistingRepo = (candidates: RemoteRepoSummary[]): RemoteRepoSummary | undefined => {
+      const active = candidates.filter((r) => r.status === 'active');
+      if (boot.repo.workspaceId) {
+        const byWorkspace = active.find((r) => r.workspaceId === boot.repo.workspaceId);
+        if (byWorkspace) return byWorkspace;
+      }
+      const byPrimarySlug = active.find(
+        (r) => r.groupId === primaryGroupId && r.slug === boot.repo.slug
+      );
+      if (byPrimarySlug) return byPrimarySlug;
+      return active.find((r) => r.slug === boot.repo.slug);
+    };
+
+    let repo = matchExistingRepo(await listCandidateRepos());
 
     if (!repo) {
       if (options.dryRun) {
@@ -1033,14 +1063,7 @@ export async function pushWorkspaceToRemoteBridge(
         repo = createRepoRes.data.repo;
         result.repoCreated = true;
       } else if (createRepoRes.status === 409) {
-        const refetch = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
-          bridgeUrl,
-          `/api/v1/groups/${encodeURIComponent(primaryGroupId)}/repos`,
-          { auth: options }
-        );
-        repo = (refetch.data?.repos ?? []).find(
-          (r) => r.status === 'active' && r.slug === boot.repo.slug
-        );
+        repo = matchExistingRepo(await listCandidateRepos());
       } else {
         throw new Error(
           `Failed auto-registering repo "${boot.repo.slug}" (${extractApiErrorMessage(

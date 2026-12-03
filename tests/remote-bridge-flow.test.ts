@@ -9,6 +9,8 @@ import {
   NumberOneAgent,
   discoverNumberOneWorkspaces,
   hashObject,
+  pushIncrementalToRemoteBridge,
+  pushWorkspaceToRemoteBridge,
   verifyMultiProjectBridgeFlow
 } from '../src/index.js';
 
@@ -346,6 +348,20 @@ async function startProtocolBridgeServer(options: {
       }
     }
 
+    if (pathname === '/api/v1/repos' && method === 'GET') {
+      const tenantIdFilter = url.searchParams.get('tenantId');
+      const groupIdFilter = url.searchParams.get('groupId');
+      const includeArchived = url.searchParams.get('includeArchived') === 'true';
+      const list = Array.from(repos.values()).filter((r) => {
+        if (!includeArchived && r.status !== 'active') return false;
+        if (tenantIdFilter && r.tenantId !== tenantIdFilter) return false;
+        if (groupIdFilter && r.groupId !== groupIdFilter) return false;
+        return true;
+      });
+      send(res, 200, { repos: list });
+      return;
+    }
+
     const groupReposMatch = /^\/api\/v1\/groups\/([^/]+)\/repos$/.exec(pathname);
     if (groupReposMatch) {
       const groupId = decodeURIComponent(groupReposMatch[1]!);
@@ -356,12 +372,36 @@ async function startProtocolBridgeServer(options: {
       }
       if (method === 'GET') {
         send(res, 200, {
-          repos: Array.from(repos.values()).filter((r) => r.groupId === groupId)
+          repos: Array.from(repos.values()).filter((r) => r.groupId === groupId && r.status === 'active')
         });
         return;
       }
       if (method === 'POST') {
         const body = await readJson(req);
+        const dupSlug = Array.from(repos.values()).find(
+          (r) => r.groupId === groupId && r.status === 'active' && r.slug === body.slug
+        );
+        if (dupSlug) {
+          send(res, 409, { error: { code: 'REPO_SLUG_EXISTS', message: 'Repo slug already exists' } });
+          return;
+        }
+        if (body.workspaceId) {
+          const dupWs = Array.from(repos.values()).find(
+            (r) =>
+              r.tenantId === grp.tenantId &&
+              r.status === 'active' &&
+              r.workspaceId === body.workspaceId
+          );
+          if (dupWs) {
+            send(res, 409, {
+              error: {
+                code: 'REPO_WORKSPACE_EXISTS',
+                message: `Workspace ${body.workspaceId} already registered in tenant`
+              }
+            });
+            return;
+          }
+        }
         seqCounter += 1;
         const repo = {
           repoId: `rep_${idCounter++}`,
@@ -391,6 +431,42 @@ async function startProtocolBridgeServer(options: {
       }
     }
 
+    const repoMoveMatch = /^\/api\/v1\/repos\/([^/]+)\/move$/.exec(pathname);
+    if (repoMoveMatch && method === 'POST') {
+      const repoId = decodeURIComponent(repoMoveMatch[1]!);
+      const repo = repos.get(repoId);
+      const body = await readJson(req);
+      const targetGroup = groups.get(body.targetGroupId);
+      if (!repo || !targetGroup || targetGroup.tenantId !== repo.tenantId) {
+        send(res, 404, { error: { code: 'NOT_FOUND', message: 'Not found' } });
+        return;
+      }
+      repo.groupId = targetGroup.groupId;
+      seqCounter += 1;
+      send(res, 200, { repo });
+      return;
+    }
+
+    const repoMergeMatch = /^\/api\/v1\/repos\/([^/]+)\/merge$/.exec(pathname);
+    if (repoMergeMatch && method === 'POST') {
+      const sourceRepoId = decodeURIComponent(repoMergeMatch[1]!);
+      const source = repos.get(sourceRepoId);
+      const body = await readJson(req);
+      const target = repos.get(body.targetRepoId);
+      if (!source || !target || source.tenantId !== target.tenantId) {
+        send(res, 404, { error: { code: 'NOT_FOUND', message: 'Not found' } });
+        return;
+      }
+      if (!target.workspaceId && source.workspaceId) {
+        target.workspaceId = source.workspaceId;
+      }
+      source.status = 'archived';
+      source.mergedIntoRepoId = target.repoId;
+      seqCounter += 1;
+      send(res, 200, { sourceRepoId, targetRepoId: target.repoId, repo: target });
+      return;
+    }
+
     const repoGetMatch = /^\/api\/v1\/repos\/([^/]+)$/.exec(pathname);
     if (repoGetMatch && method === 'GET') {
       const repoId = decodeURIComponent(repoGetMatch[1]!);
@@ -409,6 +485,17 @@ async function startProtocolBridgeServer(options: {
       const repo = repos.get(repoId);
       if (!repo) {
         send(res, 404, { error: { code: 'REPO_NOT_FOUND', message: 'Not found' } });
+        return;
+      }
+      if (repo.status !== 'active') {
+        send(res, 409, {
+          error: {
+            code: repo.mergedIntoRepoId ? 'REPO_MERGED' : 'REPO_ARCHIVED',
+            message: repo.mergedIntoRepoId
+              ? `Repo ${repoId} was merged into ${repo.mergedIntoRepoId}`
+              : `Repo ${repoId} is archived`
+          }
+        });
         return;
       }
       const body = await readJson(req);
@@ -683,4 +770,116 @@ describe('Multi-Project Remote/LAN Bridge Push & Flow Verification', () => {
     );
     expect(parsed.projects[0].remoteTotalEvents).toBeGreaterThanOrEqual(2);
   });
+
+  it('reuses streams moved across categories and recovers cleanly on 409 REPO_MERGED without creating duplicate streams', async () => {
+    const bridge = await startProtocolBridgeServer({ strictCoreEventTypes: true });
+    const profileDir = makeTempDir('n1-dedup-prof-');
+    const ws = makeTempDir('n1-dedup-ws-');
+    fs.writeFileSync(path.join(ws, 'main.ts'), 'export const survive = true;\n');
+
+    const agent = new NumberOneAgent(ws);
+    agent.attach({
+      workspaceName: 'Project Survive',
+      tenant: 'shadow',
+      tenantName: 'SHADOW',
+      ownerId: 'user:raul',
+      categories: ['general', 'games'],
+      primaryCategory: 'general',
+      installHooks: false,
+      installShims: false,
+      backfillGitCommits: 0,
+      profileDir
+    });
+
+    // 1. Initial push registers Project Survive under `general`
+    const firstPush = await pushWorkspaceToRemoteBridge(ws, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(firstPush.ok).toBe(true);
+    expect(firstPush.repoCreated).toBe(true);
+    const originalRepoId = firstPush.repoId!;
+    const gamesGroupId = firstPush.groupIds['games']!;
+    expect(gamesGroupId).toBeTruthy();
+
+    // 2. Simulate operator moving the stream in Bridge UI from `general` -> `games`
+    const moveRes = await fetch(`${bridge.url}/api/v1/repos/${originalRepoId}/move`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridge.adminToken}`
+      },
+      body: JSON.stringify({ targetGroupId: gamesGroupId })
+    });
+    expect(moveRes.status).toBe(200);
+
+    // 3. Re-running full push MUST reuse the moved stream across the tenant (0 duplicates!)
+    agent.captureLesson({
+      title: 'Moved stream stays unique',
+      problem: 'Stream moved across categories',
+      rootCause: 'Group-scoped lookup missed moved stream',
+      resolution: 'Lookup across entire tenant by workspaceId/slug',
+      preventionRule: 'Always resolve active repos tenant-wide'
+    });
+    const secondPush = await pushWorkspaceToRemoteBridge(ws, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(secondPush.ok).toBe(true);
+    expect(secondPush.repoCreated).toBe(false);
+    expect(secondPush.repoId).toBe(originalRepoId);
+    expect(secondPush.eventsAccepted).toBeGreaterThanOrEqual(1);
+    const activeAfterMove = Array.from(bridge.repos.values()).filter((r) => r.status === 'active');
+    expect(activeAfterMove).toHaveLength(1);
+
+    // 4. Simulate operator merging `originalRepoId` into a surviving target stream in `games`
+    const targetCreate = await fetch(`${bridge.url}/api/v1/groups/${gamesGroupId}/repos`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridge.adminToken}`
+      },
+      body: JSON.stringify({
+        slug: 'project-survive-canonical',
+        name: 'Project Survive',
+        ownerId: 'user:raul'
+      })
+    });
+    expect(targetCreate.status).toBe(201);
+    const targetRepoId = ((await targetCreate.json()) as { repo: { repoId: string } }).repo.repoId;
+
+    const mergeRes = await fetch(`${bridge.url}/api/v1/repos/${originalRepoId}/merge`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridge.adminToken}`
+      },
+      body: JSON.stringify({ targetRepoId })
+    });
+    expect(mergeRes.status).toBe(200);
+
+    // 5. Incremental push with cached stale `originalRepoId` hits 409 REPO_MERGED -> falls back to
+    //    tenant-wide lookup, resolves `targetRepoId` (which inherited workspaceId), and creates 0 duplicates!
+    agent.captureLesson({
+      title: 'Post-merge incremental recovery',
+      problem: 'Cached repoId was merged into surviving stream',
+      rootCause: 'Stale local pointer',
+      resolution: 'Bridge returns 409 REPO_MERGED triggering tenant-wide resolution',
+      preventionRule: 'Follow surviving stream automatically'
+    });
+    const incRes = await pushIncrementalToRemoteBridge(ws, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(incRes.ok).toBe(true);
+    expect(incRes.repoId).toBe(targetRepoId);
+    expect(incRes.usedIncrementalFastPath).toBe(false);
+    const activeAfterMerge = Array.from(bridge.repos.values()).filter((r) => r.status === 'active');
+    expect(activeAfterMerge).toHaveLength(1);
+    expect(activeAfterMerge[0].repoId).toBe(targetRepoId);
+  });
 });
+

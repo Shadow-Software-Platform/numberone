@@ -646,6 +646,68 @@ describe('Subprocess Enrichment, Agents, Task Streams & Transparent Bridge Produ
       expect(run2.bridgePush!.eventsAccepted).toBeGreaterThanOrEqual(2);
       expect(run2.bridgePush!.eventsAccepted).toBeLessThan(eventsAfterRun1 + 5);
       expect(receivedEvents.length).toBe(eventsAfterRun1 + run2.bridgePush!.eventsAccepted);
+
+      // Subprocess #3 (long-running): proves exec.started arrives at remote Bridge LIVE while child is still executing!
+      let childFinished = false;
+      const run3Promise = agent
+        .spawnSubprocess({
+          command: 'live running subprocess',
+          argv: [process.execPath, '-e', 'setTimeout(() => console.log("done"), 450)'],
+          agentId: 'agent-live-gamma',
+          taskTitle: 'Live Gamma worker',
+          allowPrivateHosts: true,
+          silent: true
+        })
+        .then((res) => {
+          childFinished = true;
+          return res;
+        });
+
+      await waitForCondition(
+        () =>
+          receivedEvents.some((e) => {
+            const pl = e.payload as { agent?: { id?: string; status?: string }; taskStream?: { status?: string } };
+            return (
+              e.type === 'exec.started' &&
+              pl?.agent?.id === 'agent-live-gamma' &&
+              pl?.taskStream?.status === 'running'
+            );
+          }),
+        3000
+      );
+      expect(childFinished).toBe(false);
+
+      const run3 = await run3Promise;
+      expect(run3.exitCode).toBe(0);
+      expect(
+        receivedEvents.some((e) => {
+          const pl = e.payload as { agent?: { id?: string }; taskStream?: { status?: string } };
+          return (
+            e.type === 'exec.completed' &&
+            pl?.agent?.id === 'agent-live-gamma' &&
+            pl?.taskStream?.status === 'completed'
+          );
+        })
+      ).toBe(true);
+
+      // Subagent registration via registerAgent also forwards immediately to remote Bridge
+      const reg = agent.registerAgent({
+        agentId: 'subagent-live-delta',
+        agentName: 'Delta Subagent',
+        agentKind: 'subagent',
+        taskTitle: 'Live Delta subtask',
+        pushToBridge: true,
+        bridgeUrl,
+        allowPrivateHosts: true
+      });
+      await waitForCondition(
+        () =>
+          receivedEvents.some((e) => {
+            const pl = e.payload as { agent?: { id?: string }; taskStream?: { id?: string } };
+            return pl?.agent?.id === 'subagent-live-delta' && pl?.taskStream?.id === reg.taskStream.id;
+          }),
+        3000
+      );
     } finally {
       await new Promise<void>((resolve) => bridgeSrv.close(() => resolve()));
     }

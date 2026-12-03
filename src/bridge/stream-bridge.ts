@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { AuthorityEngine } from '../core/authority-engine.js';
+import { getInstitutionalLessons } from '../core/core-lessons.js';
 import { hashObject, sha256Hex } from '../core/hash.js';
 import { LessonEngine } from '../core/lesson-engine.js';
 import { ReplayEngine } from '../core/replay-engine.js';
@@ -778,6 +779,8 @@ export function syncBridgeLiveFeedFiles(
       }
     : null;
 
+  const institutionalLessons = getInstitutionalLessons();
+
   atomicWriteJsonSync(
     paths.lessonsJson,
     {
@@ -786,7 +789,8 @@ export function syncBridgeLiveFeedFiles(
       ...(tenant ? { tenantSlug: tenant.slug, primaryCategory, categories } : {}),
       streamHeadSeq: state.lastSeq,
       lessonCount: activeLessons.length,
-      lessons: activeLessons
+      lessons: activeLessons,
+      coreLessons: institutionalLessons
     },
     0o600
   );
@@ -888,6 +892,16 @@ export function syncBridgeLiveFeedFiles(
       );
     }
     mdLines.push('');
+  }
+
+  if (institutionalLessons.length > 0) {
+    mdLines.push(`## Core Number One Invariants (${institutionalLessons.length})`);
+    for (const inv of institutionalLessons) {
+      mdLines.push(`### [L1 | ${inv.severity.toUpperCase()}] ${inv.title}`);
+      mdLines.push(`- **Prevention Rule**: ${inv.preventionRule}`);
+      if (inv.resolution) mdLines.push(`- **Resolution**: ${inv.resolution}`);
+      mdLines.push('');
+    }
   }
 
   mdLines.push(`## Propagated Lessons Learned (${activeLessons.length})`);

@@ -1,5 +1,10 @@
 import path from 'node:path';
 import { getInstalledNumberOneVersion, isNewerVersion } from '../bridge/semver.js';
+import {
+  CORE_LESSON_TESTING_SUITES_ID,
+  getInstitutionalLessons,
+  normalizeLessonKey
+} from './core-lessons.js';
 import { LessonEngine, LessonMatch } from './lesson-engine.js';
 import { StreamStore } from './stream-store.js';
 import {
@@ -372,6 +377,43 @@ export class AuthorityEngine {
       }
     }
 
+    // 2b. Enforce built-in L1 core invariant: never release or deploy features without automated test suites
+    const coreTestingLesson = getInstitutionalLessons().find(
+      (l) => l.id === CORE_LESSON_TESTING_SUITES_ID
+    );
+    if (coreTestingLesson) {
+      const alreadyFlagged = conflicts.some(
+        (c) => c.sourceType === 'lesson' && c.sourceId === coreTestingLesson.id
+      );
+      if (!alreadyFlagged) {
+        const sentences = proseProposalText
+          .split(/(?:\.(?=\s|$)|[;\n])+/g)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const nonNegatedSentences = sentences.filter((s) => !LEADING_NEGATION_RX.test(s));
+        const releaseWithoutTestsRx =
+          /\b(?:release|deploy|ship|publish|merge)\b[^.\n]{0,120}\bwithout\s+(?:running\s+|writing\s+|adding\s+|any\s+)?(?:automated\s+)?test(?:s|ing|\s+suites?)?\b/i;
+        const skipTestsRx =
+          /(?:--skip-tests\b|\bskip(?:ping)?\s+(?:the\s+)?(?:automated\s+)?test(?:s|ing|\s+suites?)?\b|\bno\s+tests?\s+(?:needed|required)\b)/i;
+        const violatesInProse = nonNegatedSentences.some((s) => {
+          const bounded = s.length > MAX_REGEX_INPUT_LENGTH ? s.slice(0, MAX_REGEX_INPUT_LENGTH) : s;
+          return releaseWithoutTestsRx.test(bounded) || skipTestsRx.test(bounded);
+        });
+        const violatesInCommand = rawCommand.length > 0 && skipTestsRx.test(rawCommand.slice(0, MAX_REGEX_INPUT_LENGTH));
+        if (violatesInProse || violatesInCommand) {
+          conflicts.push({
+            level: 'L1_SOR_INVARIANT',
+            sourceType: 'lesson',
+            sourceId: coreTestingLesson.id,
+            eventId: coreTestingLesson.eventId,
+            severity: 'blocking',
+            message: `Proposal violates core Number One invariant "${coreTestingLesson.title}".`,
+            authoritativeGuidance: coreTestingLesson.preventionRule
+          });
+        }
+      }
+    }
+
     // 3. Check raw failed attempts history (L1)
     const relevantFailedAttempts = this.lessonEngine.findRelevantFailedAttempts(state, {
       intent: `${proposal.action} ${proposal.intent} ${proposal.proposedApproach ?? ''}`,
@@ -558,11 +600,23 @@ export class AuthorityEngine {
       lines.push('');
     }
 
+    const coreInvariants = getInstitutionalLessons();
+    if (coreInvariants.length > 0) {
+      lines.push(`## Core Number One Invariants (${coreInvariants.length})`);
+      for (const inv of coreInvariants) {
+        lines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}**`);
+        lines.push(`  - Prevention Rule: ${inv.preventionRule}`);
+      }
+      lines.push('');
+    }
+
+    const coreTitleKeys = new Set(coreInvariants.map((c) => normalizeLessonKey(c.title)));
     const relevantLessons =
       focusPaths.length > 0
         ? this.lessonEngine
             .findRelevantLessons(state, { targetPaths: focusPaths })
             .map((m) => m.lesson)
+            .filter((l) => !coreTitleKeys.has(normalizeLessonKey(l.title)))
         : activeLessons.slice(-15);
 
     if (relevantLessons.length > 0) {

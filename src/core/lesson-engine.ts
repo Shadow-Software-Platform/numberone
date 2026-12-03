@@ -1,3 +1,4 @@
+import { getInstitutionalLessons, normalizeLessonKey } from './core-lessons.js';
 import { StreamStore } from './stream-store.js';
 import { LessonRecord, StreamEvent, WorkspaceProjection } from './types.js';
 
@@ -84,8 +85,18 @@ export class LessonEngine {
     const queryTags = new Set((query.tags ?? []).map((t) => t.toLowerCase()));
 
     const matches: LessonMatch[] = [];
+    const workspaceLessons = Object.values(state.lessons).filter((l) => !l.supersededBy);
+    const seenTitleKeys = new Set(workspaceLessons.map((l) => normalizeLessonKey(l.title)));
+    const candidateLessons = [...workspaceLessons];
+    for (const inst of getInstitutionalLessons()) {
+      const key = normalizeLessonKey(inst.title);
+      if (!seenTitleKeys.has(key)) {
+        seenTitleKeys.add(key);
+        candidateLessons.push(inst);
+      }
+    }
 
-    for (const lesson of Object.values(state.lessons)) {
+    for (const lesson of candidateLessons) {
       if (lesson.supersededBy) continue;
       let score = 0;
       const reasons: string[] = [];

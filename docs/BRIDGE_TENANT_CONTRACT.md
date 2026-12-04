@@ -205,20 +205,35 @@ Every field in `bridgeBootstrap` is validated against NumberOne Bridge's exact Z
 
 ---
 
-## Multi-Project Push & Flow Verification (`n1 bridge push` / `n1 bridge verify-flow`)
+## One-Time Bridge Sign-In (`n1 bridge login` — Survives All `n1` Updates!)
 
-You can verify that **every initialized Number One project** across your local directories auto-provisions its Tenant, Categories (Bridge Groups), and Repo Stream and flows cleanly into your LAN or remote `numberone-bridge` server (REST + SSE + hash-chain verification):
+Sign in **once per machine** so `n1 bridge push`, `n1 bridge verify-flow`, `n1 lesson consume`, `n1 spawn --push-bridge`, and `n1-bridge connect` authenticate automatically with **zero manual `--token` flags** across every `n1` upgrade:
 
 ```bash
-# Push and verify ALL projects under ~/projects against a LAN-deployed NumberOne Bridge:
-n1 bridge verify-flow \
-  --bridge-url http://192.168.1.50:8080 \
-  --token "$N1_BRIDGE_TOKEN" \
-  --projects-dir ~/projects \
-  --allow-private-hosts \
-  --live-probe
+# 1. Interactive browser approval (approves using your Bridge Google OAuth, 1-Click Device Key, or Local Auth session):
+n1 bridge login --bridge-url http://192.168.1.50:8080 --allow-private-hosts
 
-# Or push a specific set of workspaces (idempotent — safe to re-run anytime):
+# Or headless sign-in using a Portable Device Security Key file (.n1b-device-key.json):
+n1 bridge login --bridge-url http://192.168.1.50:8080 --allow-private-hosts --key-file ~/my-device.n1b-device-key.json
+
+# Inspect saved Bridge login or sign out (and revoke CLI token on Bridge):
+n1 bridge whoami
+n1 bridge logout
+```
+
+Credentials are stored atomically in **`~/.numberone/credentials.json`** (mode `0600`, symlink-protected, outside any repository and outside the npm install directory). Host-scoped `--allow-private-hosts` is remembered strictly for the exact normalized Bridge URL you signed into.
+
+---
+
+## Multi-Project Push & Flow Verification (`n1 bridge push` / `n1 bridge verify-flow`)
+
+Once signed in via `n1 bridge login`, you can verify that **every initialized Number One project** across your local directories auto-provisions its Tenant, Categories (Bridge Groups), and Repo Stream and flows cleanly into your LAN or remote `numberone-bridge` server **without passing `--token` or `--bridge-url`**:
+
+```bash
+# Push and verify ALL projects under ~/projects using saved ~/.numberone/credentials.json:
+n1 bridge verify-flow --projects-dir ~/projects --live-probe
+
+# Or pass explicit flags / env vars when scripting in CI:
 n1 bridge push \
   --bridge-url http://192.168.1.50:8080 \
   --token "$N1_BRIDGE_TOKEN" \
@@ -227,12 +242,7 @@ n1 bridge push \
   --allow-private-hosts
 
 # Read-only verification (no local events pushed; checks health, aggregations & SSE snapshot):
-n1 bridge verify-flow \
-  --bridge-url http://192.168.1.50:8080 \
-  --token "$N1_BRIDGE_TOKEN" \
-  --projects-dir ~/projects \
-  --allow-private-hosts \
-  --no-push --json
+n1 bridge verify-flow --projects-dir ~/projects --no-push --json
 ```
 
 What `n1 bridge verify-flow` checks for every discovered `.numberone/` project:

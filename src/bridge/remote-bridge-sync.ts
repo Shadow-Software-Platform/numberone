@@ -10,6 +10,7 @@ import {
   normalizeEntityNameKey,
   normalizeRemoteUrlForMatch,
   readBridgeBootstrapManifest,
+  readUserTenantProfile,
   writeBridgeBootstrapManifest
 } from '../core/tenant.js';
 import { BridgeBootstrapManifest, StreamEvent } from '../core/types.js';
@@ -27,6 +28,7 @@ import {
 } from '../utils/http.js';
 import { withFileLockSync } from '../utils/lock.js';
 import { isSafeRecordKey, redactSecrets } from '../utils/redactor.js';
+import { resolveStoredBridgeAuth } from './credentials.js';
 import { filterToAlphabet, rebuildFromAlphabet, stripTrailingSlashes } from './semver.js';
 
 const SKIP_DISCOVERY_DIRS = new Set([
@@ -154,6 +156,7 @@ export interface RemoteBridgeAuthOptions {
   principal?: string;
   allowPrivateHosts?: boolean;
   timeoutMs?: number;
+  profileDir?: string;
 }
 
 export interface RemoteBridgePushOptions extends RemoteBridgeAuthOptions {
@@ -378,37 +381,55 @@ export function discoverNumberOneWorkspaces(options: {
   return found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function buildAuthHeaders(auth: RemoteBridgeAuthOptions): Record<string, string> {
+function buildAuthHeaders(auth: RemoteBridgeAuthOptions, bridgeUrl?: string): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'User-Agent': 'numberone-remote-sync/1.2'
   };
-  const token = auth.token?.trim() || process.env.N1_BRIDGE_TOKEN?.trim();
-  const principal = auth.principal?.trim() || process.env.N1_BRIDGE_PRINCIPAL?.trim();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  } else if (principal) {
-    headers['X-Bridge-Principal'] = principal;
+  const resolved = resolveStoredBridgeAuth({
+    bridgeUrl: bridgeUrl ?? auth.bridgeUrl,
+    token: auth.token,
+    principal: auth.principal,
+    allowPrivateHosts: auth.allowPrivateHosts,
+    profileDir: auth.profileDir
+  });
+  if (resolved.token) {
+    headers.Authorization = `Bearer ${resolved.token}`;
+  } else if (resolved.principal) {
+    headers['X-Bridge-Principal'] = resolved.principal;
   }
   return headers;
 }
 
-function resolveAllowPrivateHosts(opt?: boolean): boolean {
-  return opt === true || process.env.N1_ALLOW_PRIVATE_HOSTS === '1';
+function resolveAllowPrivateHosts(
+  opt?: boolean,
+  bridgeUrl?: string,
+  profileDir?: string
+): boolean {
+  return resolveStoredBridgeAuth({
+    bridgeUrl,
+    allowPrivateHosts: opt,
+    profileDir
+  }).allowPrivateHosts;
 }
 
 function resolveTargetBridgeUrl(
   explicitUrl: string | undefined,
-  manifest?: BridgeBootstrapManifest | null
+  manifest?: BridgeBootstrapManifest | null,
+  profileDir?: string
 ): string {
+  const stored = resolveStoredBridgeAuth({ bridgeUrl: explicitUrl, profileDir });
+  const profileDefaultUrl = readUserTenantProfile(profileDir).defaultBridgeUrl;
   const candidate =
     explicitUrl?.trim() ||
     process.env.N1_BRIDGE_URL?.trim() ||
     manifest?.bridgeBootstrap.bridgeUrl ||
+    stored.bridgeUrl ||
+    profileDefaultUrl ||
     undefined;
   if (!candidate) {
     throw new Error(
-      'No NumberOne Bridge URL specified. Pass --bridge-url http://<host>:8080 or set N1_BRIDGE_URL.'
+      'No NumberOne Bridge URL specified. Run `n1 bridge login --bridge-url http://<host>:8080`, pass --bridge-url, or set N1_BRIDGE_URL.'
     );
   }
   const normalized = normalizeBridgeUrl(candidate);
@@ -427,9 +448,13 @@ async function bridgeApiRequest<T>(
     auth: RemoteBridgeAuthOptions;
   }
 ): Promise<{ status: number; data: T | null; rawText: string }> {
-  const allowPrivateHosts = resolveAllowPrivateHosts(options.auth.allowPrivateHosts);
+  const allowPrivateHosts = resolveAllowPrivateHosts(
+    options.auth.allowPrivateHosts,
+    baseUrl,
+    options.auth.profileDir
+  );
   const fullUrl = `${stripTrailingSlashes(baseUrl)}${apiPath}`;
-  const headers = buildAuthHeaders(options.auth);
+  const headers = buildAuthHeaders(options.auth, baseUrl);
   let serializedBody: string | undefined;
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -553,7 +578,11 @@ function openRemoteBridgeSseCheck(
   bridgeUrl: string,
   auth: RemoteBridgeAuthOptions
 ): SseCheckHandle {
-  const allowPrivateHosts = resolveAllowPrivateHosts(auth.allowPrivateHosts);
+  const allowPrivateHosts = resolveAllowPrivateHosts(
+    auth.allowPrivateHosts,
+    bridgeUrl,
+    auth.profileDir
+  );
   const parsed = validateHttpUrl(`${stripTrailingSlashes(bridgeUrl)}/api/v1/sse?groupBy=tenant`, {
     allowPrivateHosts,
     requireHttps: !allowPrivateHosts
@@ -570,7 +599,7 @@ function openRemoteBridgeSseCheck(
   const cleanPath = rebuildSafePath(parsed.pathname) ?? '/api/v1/sse';
   const requestPath = `${cleanPath}?groupBy=tenant`;
 
-  const headers = buildAuthHeaders(auth);
+  const headers = buildAuthHeaders(auth, bridgeUrl);
   headers.Accept = 'text/event-stream';
 
   let req: http.ClientRequest | null = null;
@@ -986,7 +1015,7 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
       : writeBridgeBootstrapManifest(store, config).manifest;
   }
 
-  const bridgeUrl = resolveTargetBridgeUrl(options.bridgeUrl, manifest);
+  const bridgeUrl = resolveTargetBridgeUrl(options.bridgeUrl, manifest, options.profileDir);
   const boot = manifest.bridgeBootstrap;
   const warnings: string[] = [];
 
@@ -1626,7 +1655,7 @@ export async function verifyMultiProjectBridgeFlow(
     const firstStore = new StreamStore(discovered[0]!);
     firstManifest = readBridgeBootstrapManifest(firstStore);
   }
-  const bridgeUrl = resolveTargetBridgeUrl(options.bridgeUrl, firstManifest);
+  const bridgeUrl = resolveTargetBridgeUrl(options.bridgeUrl, firstManifest, options.profileDir);
 
   const report: BridgeFleetFlowReport = {
     ok: false,
@@ -1934,11 +1963,13 @@ async function pushIncrementalToRemoteBridgeUnlocked(
 
   const config = store.readConfig();
   const manifest = readBridgeBootstrapManifest(store);
+  const storedDefaultUrl = resolveStoredBridgeAuth({ profileDir: options.profileDir }).bridgeUrl;
   const rawCandidate =
     options.bridgeUrl?.trim() ||
     process.env.N1_BRIDGE_URL?.trim() ||
     config?.bridge?.remoteUrl?.trim() ||
     manifest?.bridgeBootstrap.bridgeUrl ||
+    storedDefaultUrl ||
     undefined;
 
   if (!rawCandidate) {
@@ -2168,7 +2199,8 @@ export async function maybeAutoPushToRemoteBridge(
   const explicitUrl = options.bridgeUrl?.trim();
   const envUrl = process.env.N1_BRIDGE_URL?.trim();
   const cfgUrl = cfg?.bridge?.remoteUrl?.trim();
-  const targetUrl = explicitUrl || envUrl || cfgUrl;
+  const storedDefaultUrl = resolveStoredBridgeAuth({ profileDir: options.profileDir }).bridgeUrl;
+  const targetUrl = explicitUrl || envUrl || cfgUrl || storedDefaultUrl;
   const shouldPush = Boolean(
     targetUrl &&
       (options.force === true ||
@@ -2350,7 +2382,7 @@ export async function deduplicateRemoteBridge(
       // Ignore unreadable workspace metadata when resolving fallback URL
     }
   }
-  const bridgeUrl = resolveTargetBridgeUrl(fallbackUrl, null);
+  const bridgeUrl = resolveTargetBridgeUrl(fallbackUrl, null, options.profileDir);
 
   const report: RemoteBridgeDeduplicateReport = {
     ok: false,

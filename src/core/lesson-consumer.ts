@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveStoredBridgeAuth } from '../bridge/credentials.js';
 import { maybeAutoPushToRemoteBridge } from '../bridge/remote-bridge-sync.js';
 import { stripTrailingSlashes } from '../bridge/semver.js';
 import { syncBridgeLiveFeedFiles } from '../bridge/stream-bridge.js';
@@ -376,17 +377,25 @@ export function reportLessonUsed(
   };
 }
 
-function buildRemoteAuthHeaders(remote: RemoteBridgeLessonSourceOptions): Record<string, string> {
+function buildRemoteAuthHeaders(
+  remote: RemoteBridgeLessonSourceOptions,
+  profileDir?: string
+): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'User-Agent': 'numberone-lesson-consumer/1.2'
   };
-  const token = remote.token?.trim() || process.env.N1_BRIDGE_TOKEN?.trim();
-  const principal = remote.principal?.trim() || process.env.N1_BRIDGE_PRINCIPAL?.trim();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  } else if (principal) {
-    headers['X-Bridge-Principal'] = principal;
+  const resolved = resolveStoredBridgeAuth({
+    bridgeUrl: remote.bridgeUrl,
+    token: remote.token,
+    principal: remote.principal,
+    allowPrivateHosts: remote.allowPrivateHosts,
+    profileDir
+  });
+  if (resolved.token) {
+    headers.Authorization = `Bearer ${resolved.token}`;
+  } else if (resolved.principal) {
+    headers['X-Bridge-Principal'] = resolved.principal;
   }
   return headers;
 }
@@ -1539,13 +1548,21 @@ export class ContinuousLessonConsumer {
             this.remoteLastBridgeSeq > 0
               ? `?sinceSeq=${this.remoteLastBridgeSeq + 1}&type=stream.event.ingested&limit=200`
               : '?type=stream.event.ingested&limit=200';
+          const resolvedRemoteAuth = resolveStoredBridgeAuth({
+            bridgeUrl: base,
+            token: remote.token,
+            principal: remote.principal,
+            allowPrivateHosts: allowPrivate || remote.allowPrivateHosts,
+            profileDir: this.options.profileDir
+          });
+          const remoteAllowPrivate = allowPrivate || resolvedRemoteAuth.allowPrivateHosts;
           try {
             const res = await resilientFetch(`${base}/api/v1/events${sinceParam}`, {
               method: 'GET',
-              headers: buildRemoteAuthHeaders(remote),
+              headers: buildRemoteAuthHeaders(remote, this.options.profileDir),
               timeoutMs: remote.timeoutMs ?? 8_000,
-              allowPrivateHosts: allowPrivate,
-              requireHttps: !allowPrivate
+              allowPrivateHosts: remoteAllowPrivate,
+              requireHttps: !remoteAllowPrivate
             });
             if (res.status >= 200 && res.status < 300) {
               const rawText = await readResponseTextBounded(res, 4_000_000, remote.timeoutMs ?? 8_000);

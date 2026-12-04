@@ -4,6 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  checkRemoteBridgeWhoami,
+  listSavedBridgeCredentials,
+  loginToRemoteBridge,
+  logoutFromRemoteBridge,
+  resolveStoredBridgeAuth
+} from './bridge/credentials.js';
+import {
   BridgeFleetFlowReport,
   RemoteBridgeDeduplicateReport,
   deduplicateRemoteBridge,
@@ -543,6 +550,12 @@ REAL-TIME BRIDGE & NUMBER ONE UPDATES:
                          Publish a Number One release update immediately to all connected harnesses
   bridge apply-update [--version <semver>] [--dry-run]
                          Safely apply a Number One release update (--ignore-scripts) and record release.applied
+  bridge login [--bridge-url URL] [--allow-private-hosts] [--key-file FILE | --email E | --token T] [--no-browser]
+                         Sign in once via browser (Google / Device Key / Local) or key file and save to ~/.numberone/credentials.json
+  bridge whoami [--bridge-url URL] [--allow-private-hosts] [--offline]
+                         Show saved Bridge login credentials and verify live authentication
+  bridge logout [--bridge-url URL] [--all] [--no-revoke]
+                         Remove saved Bridge credentials and revoke CLI token on Bridge
   bridge push [--bridge-url URL] [--token T | --principal P] [--projects-dir DIR] [--project PATH]
                          Auto-provision Tenants/Groups/Repos from manifests & push streams to a LAN/remote Bridge
   bridge verify-flow [--bridge-url URL] [--projects-dir DIR] [--allow-private-hosts] [--live-probe]
@@ -1299,6 +1312,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         }
       };
 
+      const savedCreds = listSavedBridgeCredentials({ profileDir: flagStr(flags, 'profile-dir') });
       const healthy = !initialized || Boolean(localIntegrity?.valid);
       const report = {
         version: getPackageVersion(),
@@ -1310,6 +1324,11 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         categories: tenantInfo?.categories.map((c) => c.slug) ?? [],
         primaryCategory: tenantInfo?.stream?.primaryCategory ?? null,
         bridgeManifestValid: tenantInfo?.manifestValid ?? false,
+        savedBridgeCredentials: {
+          credentialsFile: savedCreds.filePath,
+          defaultBridgeUrl: savedCreds.defaultBridgeUrl,
+          savedCount: savedCreds.entries.length
+        },
         gitAvailable: Boolean(gitVersion),
         gitVersion,
         isGitRepository: inGitRepo,
@@ -3184,6 +3203,155 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         return result.applied || result.dryRun ? 0 : 1;
       }
 
+      if (sub === 'login') {
+        const profileDir = flagStr(flags, 'profile-dir');
+        const explicitUrl = flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url') ?? positionals[1];
+        const cfg = agent.store.isInitialized() ? agent.store.readConfig() : null;
+        const storedAuth = resolveStoredBridgeAuth({ bridgeUrl: explicitUrl, profileDir });
+        const bridgeUrl =
+          explicitUrl?.trim() ||
+          process.env.N1_BRIDGE_URL?.trim() ||
+          cfg?.bridge?.remoteUrl?.trim() ||
+          storedAuth.bridgeUrl ||
+          undefined;
+        if (!bridgeUrl) {
+          throw new CliInputError(
+            'Usage: n1 bridge login --bridge-url <http(s)://host:port> [--allow-private-hosts] [--key-file <file> | --email <email> | --token <token>] [--no-browser] [--default]'
+          );
+        }
+
+        let password = flagStr(flags, 'password');
+        if (!password && flagBool(flags, 'password-stdin')) {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          const maxPasswordBytes = 4096;
+          for await (const chunk of process.stdin) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+            if (totalBytes + buf.length > maxPasswordBytes) {
+              chunks.push(buf.subarray(0, maxPasswordBytes - totalBytes));
+              break;
+            }
+            chunks.push(buf);
+            totalBytes += buf.length;
+          }
+          password = Buffer.concat(chunks).toString('utf8');
+          while (password.endsWith('\n') || password.endsWith('\r')) {
+            password = password.slice(0, -1);
+          }
+        }
+        const timeoutMs = parsePositiveIntFlag(flagStr(flags, 'timeout-ms'), 'timeout-ms');
+        const allowPrivateHosts =
+          flagBool(flags, 'allow-private-hosts') ||
+          process.env.N1_ALLOW_PRIVATE_HOSTS === '1' ||
+          storedAuth.allowPrivateHosts;
+
+        let result;
+        try {
+          result = await loginToRemoteBridge({
+            bridgeUrl,
+            allowPrivateHosts,
+            token: flagStr(flags, 'token'),
+            keyFilePath: flagStr(flags, 'key-file'),
+            deviceKey: flagStr(flags, 'device-key'),
+            email: flagStr(flags, 'email'),
+            password,
+            label: flagStr(flags, 'label'),
+            client: 'numberone-cli',
+            setDefault: flagBool(flags, 'default') || undefined,
+            noBrowser: flagBool(flags, 'no-browser'),
+            profileDir,
+            timeoutMs,
+            onVerificationPrompt: ({ userCode, verificationUrl }) => {
+              if (!asJson) {
+                console.log(`\nOpen this URL in your browser to approve CLI login (code: ${userCode}):`);
+                console.log(`  ${verificationUrl}\n`);
+                console.log('Waiting for approval (sign in with Google, 1-Click Device Key, or Local Auth)...');
+              }
+            }
+          });
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+
+        if (asJson) {
+          printOutput(result, true);
+        } else {
+          console.log(
+            `Signed in to NumberOne Bridge (${result.bridgeUrl}) as ${result.displayName} (${result.principalId}${result.isSystemAdmin ? ', system_admin' : ''}).`
+          );
+          console.log(
+            `  Saved to ${result.credentialsFile} (mode 0600${result.isDefault ? ', default Bridge' : ''}) — survives all future n1 updates.`
+          );
+        }
+        return 0;
+      }
+
+      if (sub === 'whoami') {
+        const profileDir = flagStr(flags, 'profile-dir');
+        const result = await checkRemoteBridgeWhoami({
+          bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url') ?? positionals[1],
+          token: flagStr(flags, 'token'),
+          principal: flagStr(flags, 'principal'),
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+          profileDir,
+          offline: flagBool(flags, 'offline')
+        });
+
+        if (asJson) {
+          printOutput(result, true);
+        } else {
+          console.log(`Bridge Credentials File: ${result.credentialsFile}`);
+          console.log(`Default Bridge URL:      ${result.defaultBridgeUrl ?? '(none)'}`);
+          console.log(`Target Bridge URL:       ${result.targetBridgeUrl ?? '(none)'} (source: ${result.authSource})`);
+          if (result.actor) {
+            console.log(
+              `Authenticated As:        ${result.actor.displayName} (${result.actor.principalId}${result.actor.isSystemAdmin ? ', system_admin' : ''})`
+            );
+          } else {
+            console.log(`Authenticated:           no${result.error ? ` (${result.error})` : ''}`);
+          }
+          if (result.savedBridges.length > 0) {
+            console.log(`Saved Bridges (${result.savedBridges.length}):`);
+            for (const b of result.savedBridges) {
+              console.log(
+                `  ${b.isDefault ? '*' : ' '} ${b.bridgeUrl} — ${b.principalId ?? 'unknown'}${b.label ? ` [${b.label}]` : ''}`
+              );
+            }
+          }
+        }
+        return result.authenticated || flagBool(flags, 'offline') || result.authSource === 'none' ? 0 : 1;
+      }
+
+      if (sub === 'logout') {
+        const profileDir = flagStr(flags, 'profile-dir');
+        const result = await logoutFromRemoteBridge({
+          bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url') ?? positionals[1],
+          all: flagBool(flags, 'all'),
+          revoke: !flagBool(flags, 'no-revoke'),
+          allowPrivateHosts:
+            flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+          profileDir
+        });
+        if (asJson) {
+          printOutput(result, true);
+        } else if (result.removedBridges.length === 0) {
+          console.log('No saved Bridge credentials matched.');
+        } else {
+          console.log(
+            `Removed ${result.removedBridges.length} saved Bridge credential(s) from ${result.credentialsFile}${
+              result.revokedTokenIds.length > 0
+                ? ` (revoked ${result.revokedTokenIds.length} token(s) on Bridge)`
+                : ''
+            }.`
+          );
+          for (const w of result.warnings) {
+            console.log(`  warning: ${w}`);
+          }
+        }
+        return 0;
+      }
+
       if (sub === 'push' || sub === 'verify-flow') {
         const projectsDirs = flagList(flags, 'projects-dir');
         const explicitProjects = flagList(flags, 'project');
@@ -3200,6 +3368,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
             bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url'),
             token: flagStr(flags, 'token'),
             principal: flagStr(flags, 'principal'),
+            profileDir: flagStr(flags, 'profile-dir'),
             allowPrivateHosts:
               flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
             workspaces: hasExplicitScope ? workspaces : [workspace],
@@ -3272,6 +3441,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
             bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url'),
             token: flagStr(flags, 'token'),
             principal: flagStr(flags, 'principal'),
+            profileDir: flagStr(flags, 'profile-dir'),
             allowPrivateHosts:
               flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
             timeoutMs,
@@ -3320,7 +3490,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       }
 
       printError(
-        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update|push|verify-flow|deduplicate> [options]',
+        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update|login|whoami|logout|push|verify-flow|deduplicate> [options]',
         asJson
       );
       return 1;

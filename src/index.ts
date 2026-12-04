@@ -56,6 +56,7 @@ export * from './bridge/release-monitor.js';
 export * from './bridge/stream-bridge.js';
 export * from './bridge/daemon.js';
 export * from './bridge/bridge-client.js';
+export * from './bridge/credentials.js';
 export * from './bridge/remote-bridge-sync.js';
 
 // Security, Resilience & Durability Utilities

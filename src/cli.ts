@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   BridgeFleetFlowReport,
+  RemoteBridgeDeduplicateReport,
+  deduplicateRemoteBridge,
   verifyMultiProjectBridgeFlow
 } from './bridge/remote-bridge-sync.js';
 import { BRIDGE_TOPICS, BridgeEnvelope, BridgeTopic } from './bridge/types.js';
@@ -545,6 +547,8 @@ REAL-TIME BRIDGE & NUMBER ONE UPDATES:
                          Auto-provision Tenants/Groups/Repos from manifests & push streams to a LAN/remote Bridge
   bridge verify-flow [--bridge-url URL] [--projects-dir DIR] [--allow-private-hosts] [--live-probe]
                          Verify all discovered project streams are flowing to Bridge (REST + SSE + hash chain)
+  bridge deduplicate [--bridge-url URL] [--token T | --principal P] [--allow-private-hosts] [--dry-run]
+                         Detect and merge duplicate active Tenants, Streams, and Categories on a remote Bridge
 
 DISTRIBUTED PERSISTENCE & HARNESS INTEGRATION:
   sync [push|pull|both]  Sync stream natively to Git (refs/numberone/stream) & Scrum items (issue.*) to GitHub/Jira
@@ -3259,8 +3263,64 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         return report.ok ? 0 : 2;
       }
 
+      if (sub === 'deduplicate' || sub === 'dedup') {
+        const timeoutMs = parsePositiveIntFlag(flagStr(flags, 'timeout-ms'), 'timeout-ms');
+        let report: RemoteBridgeDeduplicateReport;
+        try {
+          report = await deduplicateRemoteBridge({
+            workspaceRoot: workspace,
+            bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url'),
+            token: flagStr(flags, 'token'),
+            principal: flagStr(flags, 'principal'),
+            allowPrivateHosts:
+              flagBool(flags, 'allow-private-hosts') || process.env.N1_ALLOW_PRIVATE_HOSTS === '1',
+            timeoutMs,
+            dryRun: flagBool(flags, 'dry-run')
+          });
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+
+        if (asJson) {
+          printOutput(report, true);
+        } else {
+          const modeLabel = report.dryRun ? 'DRY-RUN' : 'APPLIED';
+          console.log(
+            `Number One Bridge Deduplication [${report.ok ? 'OK' : 'FAIL'} · ${modeLabel}] -> ${report.bridgeUrl}`
+          );
+          console.log(
+            `  Scanned: ${report.totals.tenantsScanned} tenant(s), ${report.totals.groupsScanned} categor(ies), ${report.totals.reposScanned} stream(s)`
+          );
+          console.log(
+            `  Duplicates: tenants=${report.totals.duplicateTenantsFound} (merged=${report.totals.duplicateTenantsMerged}), streams=${report.totals.duplicateReposFound} (merged=${report.totals.duplicateReposMerged}), categories=${report.totals.duplicateGroupsFound} (removed=${report.totals.duplicateGroupsRemoved})`
+          );
+          for (const t of report.duplicateTenants) {
+            console.log(
+              `    [TENANT ${t.applied ? 'MERGED' : report.dryRun ? 'PLAN  ' : 'ERROR '}] ${t.sourceSlug} (${t.sourceTenantId}) -> ${t.targetSlug} (${t.targetTenantId}) — ${t.reason}`
+            );
+          }
+          for (const r of report.duplicateRepos) {
+            console.log(
+              `    [STREAM ${r.applied ? 'MERGED' : report.dryRun ? 'PLAN  ' : 'ERROR '}] ${r.sourceSlug} (${r.sourceRepoId}) -> ${r.targetSlug} (${r.targetRepoId}) — ${r.reason}`
+            );
+          }
+          for (const g of report.duplicateGroups) {
+            console.log(
+              `    [GROUP  ${g.applied ? 'CLEAN ' : report.dryRun ? 'PLAN  ' : 'ERROR '}] ${g.sourceSlug} (${g.sourceGroupId}) -> ${g.targetSlug} (${g.targetGroupId}) — ${g.reason}`
+            );
+          }
+          for (const w of report.warnings) {
+            console.log(`  Warning: ${w}`);
+          }
+          for (const e of report.errors) {
+            console.log(`  Error: ${e}`);
+          }
+        }
+        return report.ok ? 0 : 2;
+      }
+
       printError(
-        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update|push|verify-flow> [options]',
+        'Usage: n1 bridge <start|stop|status|subscribe|check-updates|announce-update|apply-update|push|verify-flow|deduplicate> [options]',
         asJson
       );
       return 1;

@@ -156,6 +156,7 @@ export function collectConsumedLessons(
   const now = new Date().toISOString();
   const byId = new Map<string, ConsumedLesson>();
   const seenTitleKeys = new Set<string>();
+  const seenEventIds = new Set<string>();
 
   const register = (
     lesson: LessonRecord,
@@ -164,7 +165,17 @@ export function collectConsumedLessons(
   ) => {
     if (lesson.supersededBy) return;
     const titleKey = normalizeLessonKey(lesson.title);
-    if (byId.has(lesson.id) || seenTitleKeys.has(titleKey)) return;
+    const eventIds = [
+      ...(lesson.eventId ? [lesson.eventId] : []),
+      ...(lesson.sourceEventIds ?? [])
+    ];
+    if (
+      byId.has(lesson.id) ||
+      (titleKey.length > 0 && seenTitleKeys.has(titleKey)) ||
+      eventIds.some((id) => seenEventIds.has(id))
+    ) {
+      return;
+    }
 
     const latestUsage = getLatestUsageForLesson(state, lesson.id);
     const appliedCount = getUsageCountFromState(state, lesson.id, lesson.appliedCount);
@@ -182,7 +193,8 @@ export function collectConsumedLessons(
       ...(meta?.sourceBridgeUrl ? { sourceBridgeUrl: meta.sourceBridgeUrl } : {})
     };
     byId.set(consumed.id, consumed);
-    seenTitleKeys.add(titleKey);
+    if (titleKey.length > 0) seenTitleKeys.add(titleKey);
+    for (const id of eventIds) seenEventIds.add(id);
   };
 
   // 1. Workspace-native lessons (highest precedence)

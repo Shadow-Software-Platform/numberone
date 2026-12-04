@@ -1118,6 +1118,40 @@ export class ContinuousLessonConsumer {
     lesson: ConsumedLesson,
     emitEvents: boolean
   ): { kind: 'consumed' | 'updated' | 'unchanged'; lesson: ConsumedLesson } {
+    if (!this.consumedById.has(lesson.id)) {
+      const incomingTitleKey = normalizeLessonKey(lesson.title);
+      const incomingEventIds = new Set<string>([
+        ...(lesson.eventId ? [lesson.eventId] : []),
+        ...(lesson.sourceEventIds ?? [])
+      ]);
+
+      let matchedDuplicate: ConsumedLesson | undefined;
+      for (const existing of this.consumedById.values()) {
+        if (existing.supersededBy) continue;
+        const sameEvent =
+          (existing.eventId && incomingEventIds.has(existing.eventId)) ||
+          (existing.sourceEventIds?.some((id) => incomingEventIds.has(id)) ?? false);
+        const sameTitle =
+          incomingTitleKey.length > 0 && normalizeLessonKey(existing.title) === incomingTitleKey;
+        if (sameEvent || sameTitle) {
+          matchedDuplicate = existing;
+          break;
+        }
+      }
+
+      if (matchedDuplicate) {
+        // Authoritative workspace lesson replaces a prior lower-precedence external duplicate;
+        // otherwise keep the existing lesson and skip inserting a duplicate copy.
+        if (lesson.source === 'workspace' && matchedDuplicate.source !== 'workspace') {
+          this.consumedById.delete(matchedDuplicate.id);
+          this.externalById.delete(matchedDuplicate.id);
+          this.fingerprintById.delete(matchedDuplicate.id);
+        } else {
+          return { kind: 'unchanged', lesson: matchedDuplicate };
+        }
+      }
+    }
+
     const fp = lessonFingerprint(lesson);
     const prevFp = this.fingerprintById.get(lesson.id);
     if (prevFp === fp) {
@@ -1520,7 +1554,12 @@ export class ContinuousLessonConsumer {
               this.remoteBridgeConnected = true;
 
               for (const ev of events) {
-                const seq = typeof ev.seq === 'number' ? ev.seq : 0;
+                const seq =
+                  typeof ev.globalSeq === 'number'
+                    ? ev.globalSeq
+                    : typeof ev.seq === 'number'
+                      ? ev.seq
+                      : 0;
                 if (seq > this.remoteLastBridgeSeq) this.remoteLastBridgeSeq = seq;
                 if (ev.type !== 'stream.event.ingested') continue;
                 const payload =

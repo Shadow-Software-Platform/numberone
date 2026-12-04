@@ -11,9 +11,12 @@ import {
   BridgeSlugSchema,
   NumberOneAgent,
   buildBridgeBootstrapManifest,
+  canonicalizeBridgeSlug,
   getBridgeManifestPath,
   normalizeBridgeUrl,
+  normalizeEntityNameKey,
   normalizePrincipalId,
+  normalizeRemoteUrlForMatch,
   parseCategoryInput,
   readBridgeBootstrapManifest,
   readUserTenantProfile,
@@ -144,6 +147,7 @@ describe('Tenant, Categories (Bridge Groups) & Zero-Config NumberOne Bridge Mani
       ['---a---', 'a-1'],
       ['__proto__', 'proto'],
       ['Shadow-Software-Platform', 'shadow-software-platform'],
+      ['foo__bar..baz--qux', 'foo_bar.baz-qux'],
       ['   ', 'default']
     ] as const;
 
@@ -152,6 +156,16 @@ describe('Tenant, Categories (Bridge Groups) & Zero-Config NumberOne Bridge Mani
       expect(slug).toBe(expected);
       expect(BridgeSlugSchema.safeParse(slug).success).toBe(true);
     }
+
+    expect(canonicalizeBridgeSlug('shadow_software.platform')).toBe('shadow-software-platform');
+    expect(canonicalizeBridgeSlug('Shadow--Software__Platform')).toBe('shadow-software-platform');
+    expect(normalizeEntityNameKey('  Acme   Corp\tInc  ')).toBe('acme corp inc');
+    expect(normalizeRemoteUrlForMatch('https://user:secret@GitHub.com/Shadow-Org/App.git/')).toBe(
+      'github.com/shadow-org/app'
+    );
+    expect(normalizeRemoteUrlForMatch('https://github.com/shadow-org/app')).toBe(
+      'github.com/shadow-org/app'
+    );
 
     expect(normalizePrincipalId('raul')).toBe('user:raul');
     expect(normalizePrincipalId('user:maya')).toBe('user:maya');

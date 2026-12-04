@@ -879,9 +879,16 @@ describe('Multi-Project Remote/LAN Bridge Push & Flow Verification', () => {
     });
     expect(firstPush.ok).toBe(true);
     expect(firstPush.repoCreated).toBe(true);
-    const originalRepoId = firstPush.repoId!;
-    const gamesGroupId = firstPush.groupIds['games']!;
-    expect(gamesGroupId).toBeTruthy();
+    const serverOriginalRepo = Array.from(bridge.repos.values()).find((r) => r.status === 'active');
+    const serverGamesGroup = Array.from(bridge.groups.values()).find(
+      (g) => g.status === 'active' && g.slug === 'games'
+    );
+    expect(serverOriginalRepo).toBeTruthy();
+    expect(serverGamesGroup).toBeTruthy();
+    const originalRepoId: string = serverOriginalRepo.repoId;
+    const gamesGroupId: string = serverGamesGroup.groupId;
+    expect(firstPush.repoId).toBe(originalRepoId);
+    expect(firstPush.groupIds['games']).toBe(gamesGroupId);
 
     // 2. Simulate operator moving the stream in Bridge UI from `general` -> `games`
     const moveRes = await fetch(`${bridge.url}/api/v1/repos/${originalRepoId}/move`, {
@@ -1005,13 +1012,29 @@ describe('Multi-Project Remote/LAN Bridge Push & Flow Verification', () => {
 
     // 2. Move workspace A stream from `general` -> `games`, then DELETE `general` category on Bridge.
     //    Re-pushing workspace A MUST NOT resurrect the deleted `general` category!
-    const moveRes = await fetch(`${bridge.url}/api/v1/repos/${pushA.repoId}/move`, {
+    const serverRepoA = Array.from(bridge.repos.values()).find(
+      (r) => r.status === 'active' && r.slug === 'alpha-service'
+    );
+    const serverGamesGroupA = Array.from(bridge.groups.values()).find(
+      (g) => g.tenantId === seededTenant.tenantId && g.status === 'active' && g.slug === 'games'
+    );
+    const serverGeneralGroupA = Array.from(bridge.groups.values()).find(
+      (g) => g.tenantId === seededTenant.tenantId && g.status === 'active' && g.slug === 'general'
+    );
+    expect(serverRepoA).toBeTruthy();
+    expect(serverGamesGroupA).toBeTruthy();
+    expect(serverGeneralGroupA).toBeTruthy();
+    expect(pushA.repoId).toBe(serverRepoA.repoId);
+    expect(pushA.groupIds['games']).toBe(serverGamesGroupA.groupId);
+    expect(pushA.groupIds['general']).toBe(serverGeneralGroupA.groupId);
+
+    const moveRes = await fetch(`${bridge.url}/api/v1/repos/${serverRepoA.repoId}/move`, {
       method: 'POST',
       headers: hdr,
-      body: JSON.stringify({ targetGroupId: pushA.groupIds['games'] })
+      body: JSON.stringify({ targetGroupId: serverGamesGroupA.groupId })
     });
     expect(moveRes.status).toBe(200);
-    const delGroupRes = await fetch(`${bridge.url}/api/v1/groups/${pushA.groupIds['general']}`, {
+    const delGroupRes = await fetch(`${bridge.url}/api/v1/groups/${serverGeneralGroupA.groupId}`, {
       method: 'DELETE',
       headers: hdr
     });
@@ -1268,6 +1291,142 @@ describe('Multi-Project Remote/LAN Bridge Push & Flow Verification', () => {
     expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(1);
     expect(Array.from(bridge.groups.values()).filter((g) => g.status === 'active')).toHaveLength(1);
     expect(Array.from(bridge.repos.values()).filter((r) => r.status === 'active')).toHaveLength(1);
+  });
+
+  it('guards empty tenant/group names, partitions multi-workspace repo clusters, and rejects tampered remote-sync.json IDs', async () => {
+    const bridge = await startProtocolBridgeServer({ strictCoreEventTypes: true });
+    const profileDir = makeTempDir('n1-edge-prof-');
+    const ws = makeTempDir('n1-edge-ws-');
+
+    // 1. Two distinct tenants with blank display names MUST NOT collide on `name:`
+    bridge.tenants.set('ten_alpha', {
+      tenantId: 'ten_alpha',
+      slug: 'alpha-org',
+      name: '   ',
+      ownerId: 'user:raul',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z'
+    });
+    bridge.tenants.set('ten_beta', {
+      tenantId: 'ten_beta',
+      slug: 'beta-org',
+      name: '',
+      ownerId: 'user:raul',
+      status: 'active',
+      createdAt: '2026-01-02T00:00:00.000Z'
+    });
+
+    // Two distinct groups in ten_alpha with blank display names MUST NOT collide
+    bridge.groups.set('grp_a', {
+      groupId: 'grp_a',
+      tenantId: 'ten_alpha',
+      slug: 'backend',
+      name: '',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z'
+    });
+    bridge.groups.set('grp_b', {
+      groupId: 'grp_b',
+      tenantId: 'ten_alpha',
+      slug: 'frontend',
+      name: '   ',
+      status: 'active',
+      createdAt: '2026-01-02T00:00:00.000Z'
+    });
+
+    // 2. Multi-workspace cluster sharing display name "App":
+    //    rep_ws1 (ws-1, 10 ev), rep_ws2_primary (ws-2, 5 ev), rep_ws2_dup (ws-2, 1 ev)
+    //    MUST merge rep_ws2_dup -> rep_ws2_primary while keeping rep_ws1 distinct!
+    bridge.repos.set('rep_ws1', {
+      repoId: 'rep_ws1',
+      tenantId: 'ten_alpha',
+      groupId: 'grp_a',
+      slug: 'app-one',
+      name: 'App',
+      workspaceId: 'ws-1',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      seenIds: new Set<string>(),
+      lastHash: GENESIS_HASH,
+      metrics: { totalEvents: 10, lastSourceSeq: 10, chainIntegrity: 'verified', activityStatus: 'hot' }
+    });
+    bridge.repos.set('rep_ws2_primary', {
+      repoId: 'rep_ws2_primary',
+      tenantId: 'ten_alpha',
+      groupId: 'grp_b',
+      slug: 'app-two',
+      name: 'App',
+      workspaceId: 'ws-2',
+      status: 'active',
+      createdAt: '2026-01-02T00:00:00.000Z',
+      seenIds: new Set<string>(),
+      lastHash: GENESIS_HASH,
+      metrics: { totalEvents: 5, lastSourceSeq: 5, chainIntegrity: 'verified', activityStatus: 'active' }
+    });
+    bridge.repos.set('rep_ws2_dup', {
+      repoId: 'rep_ws2_dup',
+      tenantId: 'ten_alpha',
+      groupId: 'grp_b',
+      slug: 'app-two-copy',
+      name: 'App',
+      workspaceId: 'ws-2',
+      status: 'active',
+      createdAt: '2026-01-03T00:00:00.000Z',
+      seenIds: new Set<string>(),
+      lastHash: GENESIS_HASH,
+      metrics: { totalEvents: 1, lastSourceSeq: 1, chainIntegrity: 'verified', activityStatus: 'active' }
+    });
+
+    const report = await deduplicateRemoteBridge({
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(report.ok).toBe(true);
+    expect(report.totals.duplicateTenantsFound).toBe(0);
+    expect(report.totals.duplicateGroupsFound).toBe(0);
+    expect(report.totals.duplicateReposFound).toBe(1);
+    expect(report.totals.duplicateReposMerged).toBe(1);
+    expect(report.duplicateRepos[0]!.sourceRepoId).toBe('rep_ws2_dup');
+    expect(report.duplicateRepos[0]!.targetRepoId).toBe('rep_ws2_primary');
+    expect(report.warnings.some((w) => w.includes('distinct workspaceIds'))).toBe(true);
+
+    const activeRepos = Array.from(bridge.repos.values())
+      .filter((r) => r.status === 'active')
+      .map((r) => r.repoId)
+      .sort();
+    expect(activeRepos).toEqual(['rep_ws1', 'rep_ws2_primary']);
+
+    // 3. Tampered remote-sync.json with path traversal in repoId MUST be rejected safely (return null)
+    const agent = new NumberOneAgent(ws);
+    agent.attach({
+      workspaceName: 'tamper-guard',
+      tenant: 'alpha-org',
+      ownerId: 'user:raul',
+      categories: ['backend'],
+      primaryCategory: 'backend',
+      installHooks: false,
+      installShims: false,
+      backfillGitCommits: 0,
+      profileDir
+    });
+    fs.mkdirSync(path.join(ws, '.numberone/bridge'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, '.numberone/bridge/remote-sync.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        bridgeUrl: bridge.url,
+        tenantSlug: 'alpha-org',
+        tenantId: 'ten_alpha',
+        primaryCategory: 'backend',
+        groupIds: { backend: 'grp_a' },
+        repoId: '../../evil?x=1',
+        repoSlug: 'tamper-guard',
+        lastPushedSeq: 1,
+        lastSyncedAt: new Date().toISOString()
+      })
+    );
+    expect(readLocalRemoteSyncState(agent.store)).toBeNull();
   });
 });
 

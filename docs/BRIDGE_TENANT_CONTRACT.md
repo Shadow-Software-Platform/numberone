@@ -242,6 +242,26 @@ What `n1 bridge verify-flow` checks for every discovered `.numberone/` project:
 - Remote SHA-256 chain integrity (`chainIntegrity: "verified"`), visibility in `GET /api/v1/aggregations?groupBy=tenant`, and presence in the live `GET /api/v1/sse` `snapshot` frame.
 - With `--live-probe`: emits a live `sync.pushed` probe event per project and asserts real-time `event: stream.growth` SSE delivery over the wire.
 
+### Deduplicating Existing Bridge Entities (`n1 bridge deduplicate`)
+
+Number One prevents duplicate Tenants, Categories (Bridge Groups), Streams (Repos), and echoed Lessons via canonical slug/name matching, cross-tenant `workspaceId`/`remoteUrl` adoption, per-workspace push serialization, and `globalSeq` + `eventId` lesson deduplication. If a remote Bridge already contains pre-existing duplicates, inspect or consolidate them atomically with:
+
+```bash
+# Preview consolidation plan without mutating the remote Bridge:
+n1 bridge deduplicate \
+  --bridge-url http://192.168.1.50:8080 \
+  --token "$N1_BRIDGE_TOKEN" \
+  --allow-private-hosts \
+  --dry-run
+
+# Apply atomic merges for duplicate tenants, streams, and categories:
+n1 bridge deduplicate \
+  --bridge-url http://192.168.1.50:8080 \
+  --token "$N1_BRIDGE_TOKEN" \
+  --allow-private-hosts \
+  --json
+```
+
 ### Transparent Subprocess, Agent & Task Stream Auto-Push
 
 Once a workspace is linked to a remote `numberone-bridge` URL (`bridge.remoteUrl` or `N1_BRIDGE_URL`) with `bridge.autoPushRemote: true` or `N1_AUTO_BRIDGE_PUSH=1` (or `n1 spawn --push-bridge` / `n1 hook env --intercept --push-bridge`), Number One transparently pushes newly produced Agent and Task Stream events incrementally (`O(delta)` via `.numberone/bridge/remote-sync.json`) using 100% core `NUMBERONE_EVENT_TYPES` with intact SHA-256 hash chaining. See **[Subprocess Enrichment, Agents & Task Streams](./SUBPROCESS_AND_TASK_STREAMS.md)** for full details.

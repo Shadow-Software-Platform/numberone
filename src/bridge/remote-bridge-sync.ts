@@ -27,7 +27,7 @@ import {
 } from '../utils/http.js';
 import { withFileLockSync } from '../utils/lock.js';
 import { isSafeRecordKey, redactSecrets } from '../utils/redactor.js';
-import { rebuildFromAlphabet, stripTrailingSlashes } from './semver.js';
+import { filterToAlphabet, rebuildFromAlphabet, stripTrailingSlashes } from './semver.js';
 
 const SKIP_DISCOVERY_DIRS = new Set([
   'node_modules',
@@ -49,6 +49,49 @@ const SAFE_HOST_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-:[]';
 const SAFE_PATH_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._~-';
+const SAFE_BRIDGE_ID_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-';
+const SAFE_BRIDGE_SLUG_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789._-';
+const SAFE_BRIDGE_PRINCIPAL_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:._@-';
+const SAFE_BRIDGE_BRANCH_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._+-';
+const SAFE_BRIDGE_URL_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:/?#@!$&\'()*+,;=-._~%';
+const SAFE_BRIDGE_TEXT_ALPHABET =
+  ' !#$%&()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\'"';
+
+function sanitizeBridgeId(raw: unknown, maxLen = 128): string | null {
+  if (typeof raw !== 'string') return null;
+  return rebuildFromAlphabet(raw.trim(), SAFE_BRIDGE_ID_ALPHABET, maxLen);
+}
+
+function sanitizeBridgeSlug(raw: unknown, fallback?: string): string | null {
+  if (typeof raw !== 'string') return fallback ?? null;
+  return rebuildFromAlphabet(raw.trim().toLowerCase(), SAFE_BRIDGE_SLUG_ALPHABET, 64) ?? fallback ?? null;
+}
+
+function sanitizeBridgePrincipal(raw: unknown, fallback = 'user:operator'): string {
+  if (typeof raw !== 'string') return fallback;
+  return rebuildFromAlphabet(raw.trim(), SAFE_BRIDGE_PRINCIPAL_ALPHABET, 128) ?? fallback;
+}
+
+function sanitizeBridgeBranch(raw: unknown, fallback = 'main'): string {
+  if (typeof raw !== 'string') return fallback;
+  return rebuildFromAlphabet(raw.trim(), SAFE_BRIDGE_BRANCH_ALPHABET, 80) ?? fallback;
+}
+
+function sanitizeBridgeRemoteUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const normalized = normalizeBridgeUrl(raw);
+  if (!normalized) return undefined;
+  return rebuildFromAlphabet(normalized, SAFE_BRIDGE_URL_ALPHABET, 2048) ?? undefined;
+}
+
+function sanitizeBridgeText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return filterToAlphabet(redactSecrets(raw).replace(/[\r\n\t]+/g, ' '), SAFE_BRIDGE_TEXT_ALPHABET, maxLen).trim();
+}
 
 /**
  * Core 47 event types supported by `@shadow-software-platform/numberone-bridge` v1.0+.
@@ -791,8 +834,10 @@ function matchActiveTenantRecord(
   const byExactSlug = active.find((t) => t.slug === spec.slug);
   if (byExactSlug) return byExactSlug;
   const specSlugKey = canonicalizeBridgeSlug(spec.slug);
-  const byCanonicalSlug = active.find((t) => canonicalizeBridgeSlug(t.slug) === specSlugKey);
-  if (byCanonicalSlug) return byCanonicalSlug;
+  if (specSlugKey) {
+    const byCanonicalSlug = active.find((t) => canonicalizeBridgeSlug(t.slug) === specSlugKey);
+    if (byCanonicalSlug) return byCanonicalSlug;
+  }
   const specNameKey = normalizeEntityNameKey(spec.name);
   if (specNameKey) {
     const byName = active.find((t) => normalizeEntityNameKey(t.name) === specNameKey);
@@ -820,8 +865,10 @@ function matchActiveGroupRecord(
   }
   const byExactSlug = active.find((g) => g.slug === spec.slug);
   if (byExactSlug) return byExactSlug;
-  const byCanonicalSlug = active.find((g) => canonicalizeBridgeSlug(g.slug) === specSlugKey);
-  if (byCanonicalSlug) return byCanonicalSlug;
+  if (specSlugKey) {
+    const byCanonicalSlug = active.find((g) => canonicalizeBridgeSlug(g.slug) === specSlugKey);
+    if (byCanonicalSlug) return byCanonicalSlug;
+  }
   const specNameKey = normalizeEntityNameKey(spec.name);
   if (specNameKey) {
     const byName = active.find((g) => normalizeEntityNameKey(g.name) === specNameKey);
@@ -1101,6 +1148,7 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
           `Tenant "${boot.tenant.slug}" does not exist on Bridge and autoCreateTenant is disabled.`
         );
       }
+      const tenantSlugOut = sanitizeBridgeSlug(boot.tenant.slug, 'default')!;
       const createTenantRes = await bridgeApiRequest<{ tenant?: RemoteTenantSummary }>(
         bridgeUrl,
         '/api/v1/tenants',
@@ -1108,10 +1156,10 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
           method: 'POST',
           auth: options,
           body: {
-            slug: boot.tenant.slug,
-            name: boot.tenant.name,
-            description: boot.tenant.description,
-            ownerId: effectiveOwnerId(boot.tenant.ownerId)
+            slug: tenantSlugOut,
+            name: sanitizeBridgeText(boot.tenant.name, 120) || tenantSlugOut,
+            description: sanitizeBridgeText(boot.tenant.description, 500),
+            ownerId: sanitizeBridgePrincipal(effectiveOwnerId(boot.tenant.ownerId))
           }
         }
       );
@@ -1245,6 +1293,7 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
                 `Group "${groupSpec.slug}" does not exist in tenant "${tenant.slug}" and autoCreateGroups is disabled.`
               );
             }
+            const groupSlugOut = sanitizeBridgeSlug(groupSpec.slug, 'general')!;
             const createGroupRes = await bridgeApiRequest<{ group?: RemoteGroupSummary }>(
               bridgeUrl,
               `/api/v1/tenants/${encodeURIComponent(tenant.tenantId)}/groups`,
@@ -1252,10 +1301,10 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
                 method: 'POST',
                 auth: options,
                 body: {
-                  slug: groupSpec.slug,
-                  name: groupSpec.name,
-                  description: groupSpec.description,
-                  ownerId: effectiveOwnerId(groupSpec.ownerId)
+                  slug: groupSlugOut,
+                  name: sanitizeBridgeText(groupSpec.name, 120) || groupSlugOut,
+                  description: sanitizeBridgeText(groupSpec.description, 500),
+                  ownerId: sanitizeBridgePrincipal(effectiveOwnerId(groupSpec.ownerId))
                 }
               }
             );
@@ -1326,7 +1375,13 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
               `Repo "${boot.repo.slug}" is not registered in group "${boot.repo.groupSlug}" and autoRegisterRepo is disabled.`
             );
           }
-          const { groupSlug: _omitted, ...repoBody } = boot.repo;
+          const repoSlugOut = sanitizeBridgeSlug(boot.repo.slug, 'workspace')!;
+          const repoWorkspaceIdOut = sanitizeBridgeId(boot.repo.workspaceId, 120);
+          const repoRemoteUrlOut = sanitizeBridgeRemoteUrl(boot.repo.remoteUrl);
+          const repoTagsOut = (boot.repo.tags ?? [])
+            .map((t) => sanitizeBridgeText(t, 40).toLowerCase())
+            .filter(Boolean)
+            .slice(0, 24);
           const createRepoRes = await bridgeApiRequest<{ repo?: RemoteRepoSummary }>(
             bridgeUrl,
             `/api/v1/groups/${encodeURIComponent(primaryGroupId)}/repos`,
@@ -1334,8 +1389,14 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
               method: 'POST',
               auth: options,
               body: {
-                ...repoBody,
-                ownerId: effectiveOwnerId(boot.repo.ownerId)
+                slug: repoSlugOut,
+                name: sanitizeBridgeText(boot.repo.name, 120) || repoSlugOut,
+                description: sanitizeBridgeText(boot.repo.description, 500),
+                ownerId: sanitizeBridgePrincipal(effectiveOwnerId(boot.repo.ownerId)),
+                ...(repoWorkspaceIdOut ? { workspaceId: repoWorkspaceIdOut } : {}),
+                defaultBranch: sanitizeBridgeBranch(boot.repo.defaultBranch, 'main'),
+                ...(repoRemoteUrlOut ? { remoteUrl: repoRemoteUrlOut } : {}),
+                tags: repoTagsOut
               }
             }
           );
@@ -1365,6 +1426,25 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
               repo = crossWinner;
               result.tenantId = tenant.tenantId;
               result.tenantSlug = tenant.slug;
+              result.groupIds = {};
+              const winnerGroupsRes = await bridgeApiRequest<{ groups?: RemoteGroupSummary[] }>(
+                bridgeUrl,
+                `/api/v1/tenants/${encodeURIComponent(tenant.tenantId)}/groups`,
+                { auth: options }
+              );
+              if (winnerGroupsRes.status === 200 && winnerGroupsRes.data) {
+                const winnerGroups = (winnerGroupsRes.data.groups ?? []).filter(
+                  (g) => g.status === 'active'
+                );
+                syncGroupBindingsFromList(winnerGroups);
+                const currentGroup = winnerGroups.find((g) => g.groupId === repo!.groupId);
+                if (currentGroup) {
+                  result.primaryCategory = currentGroup.slug;
+                  if (isSafeRecordKey(currentGroup.slug)) {
+                    result.groupIds[currentGroup.slug] = currentGroup.groupId;
+                  }
+                }
+              }
             } else {
               repo = matchRepoWithinTenant(
                 await listTenantCandidateRepos(primaryGroupId),
@@ -1773,26 +1853,47 @@ export function readLocalRemoteSyncState(store: StreamStore): LocalRemoteSyncSta
     raw.schemaVersion !== 1 ||
     typeof raw.bridgeUrl !== 'string' ||
     typeof raw.repoId !== 'string' ||
-    !raw.repoId ||
     typeof raw.tenantId !== 'string' ||
-    typeof raw.lastPushedSeq !== 'number'
+    typeof raw.lastPushedSeq !== 'number' ||
+    !Number.isFinite(raw.lastPushedSeq)
   ) {
     return null;
   }
+  let cleanBridgeUrl: string | undefined;
+  try {
+    cleanBridgeUrl = sanitizeBridgeRemoteUrl(raw.bridgeUrl);
+  } catch {
+    return null;
+  }
+  const cleanRepoId = sanitizeBridgeId(raw.repoId, 128);
+  const cleanTenantId = sanitizeBridgeId(raw.tenantId, 128);
+  if (!cleanBridgeUrl || !cleanRepoId || !cleanTenantId) {
+    return null;
+  }
+  const cleanGroupIds: Record<string, string> = {};
+  if (raw.groupIds && typeof raw.groupIds === 'object' && !Array.isArray(raw.groupIds)) {
+    for (const [k, v] of Object.entries(raw.groupIds)) {
+      const cleanKey = sanitizeBridgeSlug(k);
+      const cleanVal = sanitizeBridgeId(v, 128);
+      if (cleanKey && cleanVal && isSafeRecordKey(cleanKey)) {
+        cleanGroupIds[cleanKey] = cleanVal;
+      }
+    }
+  }
   return {
     schemaVersion: 1,
-    bridgeUrl: stripTrailingSlashes(raw.bridgeUrl),
-    tenantSlug: typeof raw.tenantSlug === 'string' ? raw.tenantSlug : 'default',
-    tenantId: raw.tenantId,
-    primaryCategory: typeof raw.primaryCategory === 'string' ? raw.primaryCategory : 'general',
-    groupIds:
-      raw.groupIds && typeof raw.groupIds === 'object' && !Array.isArray(raw.groupIds)
-        ? (raw.groupIds as Record<string, string>)
-        : {},
-    repoId: raw.repoId,
-    repoSlug: typeof raw.repoSlug === 'string' ? raw.repoSlug : 'workspace',
+    bridgeUrl: stripTrailingSlashes(cleanBridgeUrl),
+    tenantSlug: sanitizeBridgeSlug(raw.tenantSlug, 'default') ?? 'default',
+    tenantId: cleanTenantId,
+    primaryCategory: sanitizeBridgeSlug(raw.primaryCategory, 'general') ?? 'general',
+    groupIds: cleanGroupIds,
+    repoId: cleanRepoId,
+    repoSlug: sanitizeBridgeSlug(raw.repoSlug, 'workspace') ?? 'workspace',
     lastPushedSeq: Math.max(0, Math.floor(raw.lastPushedSeq)),
-    lastSyncedAt: typeof raw.lastSyncedAt === 'string' ? raw.lastSyncedAt : new Date(0).toISOString()
+    lastSyncedAt:
+      typeof raw.lastSyncedAt === 'string' && raw.lastSyncedAt.length <= 64
+        ? filterToAlphabet(raw.lastSyncedAt, '0123456789T:-.Z+', 64) || new Date(0).toISOString()
+        : new Date(0).toISOString()
   };
 }
 
@@ -2110,6 +2211,8 @@ export async function maybeAutoPushToRemoteBridge(
 }
 
 export interface RemoteBridgeDeduplicateOptions extends RemoteBridgeAuthOptions {
+  /** Optional initialized workspace root used to resolve Bridge URL from `.numberone/bridge/manifest.json` when `--bridge-url` and `N1_BRIDGE_URL` are unset. */
+  workspaceRoot?: string;
   /** If true, inspects and reports duplicates without mutating the remote Bridge. */
   dryRun?: boolean;
 }
@@ -2233,7 +2336,21 @@ export async function deduplicateRemoteBridge(
 ): Promise<RemoteBridgeDeduplicateReport> {
   const checkedAt = new Date().toISOString();
   const dryRun = options.dryRun === true;
-  const bridgeUrl = resolveTargetBridgeUrl(options.bridgeUrl, null);
+  let fallbackUrl = options.bridgeUrl;
+  if (!fallbackUrl && !process.env.N1_BRIDGE_URL?.trim() && options.workspaceRoot) {
+    try {
+      const wsStore = new StreamStore(path.resolve(options.workspaceRoot));
+      if (wsStore.isInitialized()) {
+        const wsManifest = readBridgeBootstrapManifest(wsStore);
+        const wsCfg = wsStore.readConfig();
+        const candidateUrl = wsManifest?.bridgeBootstrap.bridgeUrl ?? wsCfg?.bridge?.remoteUrl;
+        fallbackUrl = sanitizeBridgeRemoteUrl(candidateUrl);
+      }
+    } catch {
+      // Ignore unreadable workspace metadata when resolving fallback URL
+    }
+  }
+  const bridgeUrl = resolveTargetBridgeUrl(fallbackUrl, null);
 
   const report: RemoteBridgeDeduplicateReport = {
     ok: false,
@@ -2321,10 +2438,14 @@ export async function deduplicateRemoteBridge(
     }
 
     // Phase 1: Detect & merge duplicate active tenants (same canonical slug or normalized name)
-    const tenantClusters = clusterByKeys(topology.activeTenants, (t) => [
-      `slug:${canonicalizeBridgeSlug(t.slug)}`,
-      `name:${normalizeEntityNameKey(t.name)}`
-    ]);
+    const tenantClusters = clusterByKeys(topology.activeTenants, (t) => {
+      const keys: string[] = [];
+      const slugKey = canonicalizeBridgeSlug(t.slug);
+      if (slugKey) keys.push(`slug:${slugKey}`);
+      const nameKey = normalizeEntityNameKey(t.name);
+      if (nameKey) keys.push(`name:${nameKey}`);
+      return keys;
+    });
 
     let tenantsChanged = false;
     for (const cluster of tenantClusters) {
@@ -2411,7 +2532,8 @@ export async function deduplicateRemoteBridge(
         if (r.workspaceId) keys.push(`ws:${r.workspaceId}`);
         const remoteKey = normalizeRemoteUrlForMatch(r.remoteUrl);
         if (remoteKey) keys.push(`remote:${remoteKey}`);
-        keys.push(`slug:${canonicalizeBridgeSlug(r.slug)}`);
+        const slugKey = canonicalizeBridgeSlug(r.slug);
+        if (slugKey) keys.push(`slug:${slugKey}`);
         const nameKey = normalizeEntityNameKey(r.name);
         if (nameKey) keys.push(`name:${nameKey}`);
         return keys;
@@ -2419,7 +2541,8 @@ export async function deduplicateRemoteBridge(
 
       for (const cluster of repoClusters) {
         if (cluster.length < 2) continue;
-        // Guard: do not auto-merge two repos that explicitly carry DIFFERENT workspaceIds or DIFFERENT remoteUrls
+        // Guard: do not auto-merge two repos that explicitly carry DIFFERENT workspaceIds or DIFFERENT remoteUrls,
+        // while still partitioning multi-workspace clusters so genuine duplicates of secondary targets merge cleanly.
         const sorted = [...cluster].sort((a, b) => {
           const aArch = archivedGroupIds.has(a.groupId) ? 1 : 0;
           const bArch = archivedGroupIds.has(b.groupId) ? 1 : 0;
@@ -2434,21 +2557,72 @@ export async function deduplicateRemoteBridge(
           return a.repoId < b.repoId ? -1 : a.repoId > b.repoId ? 1 : 0;
         });
 
-        const target = sorted[0]!;
-        const targetRemote = normalizeRemoteUrlForMatch(target.remoteUrl);
+        const targets: Array<{ repo: RemoteRepoSummary; workspaceId?: string; remoteKey: string }> = [
+          {
+            repo: sorted[0]!,
+            workspaceId: sorted[0]!.workspaceId,
+            remoteKey: normalizeRemoteUrlForMatch(sorted[0]!.remoteUrl)
+          }
+        ];
+
         for (const source of sorted.slice(1)) {
           const sourceRemote = normalizeRemoteUrlForMatch(source.remoteUrl);
-          if (source.workspaceId && target.workspaceId && source.workspaceId !== target.workspaceId) {
+          const sourceSlugKey = canonicalizeBridgeSlug(source.slug);
+          const sourceNameKey = normalizeEntityNameKey(source.name);
+
+          const isCompatible = (t: { workspaceId?: string; remoteKey: string }): boolean => {
+            if (source.workspaceId && t.workspaceId && source.workspaceId !== t.workspaceId) {
+              return false;
+            }
+            if (sourceRemote && t.remoteKey && sourceRemote !== t.remoteKey) {
+              return false;
+            }
+            return true;
+          };
+
+          // Prefer an exact compatible strong-identity match first, then a compatible slug/name target
+          let matchedEntry = targets.find(
+            (t) =>
+              isCompatible(t) &&
+              ((source.workspaceId && t.workspaceId === source.workspaceId) ||
+                (sourceRemote && t.remoteKey === sourceRemote))
+          );
+          if (!matchedEntry) {
+            matchedEntry = targets.find((t) => {
+              if (!isCompatible(t)) return false;
+              const tSlugKey = canonicalizeBridgeSlug(t.repo.slug);
+              const tNameKey = normalizeEntityNameKey(t.repo.name);
+              return (
+                (sourceSlugKey.length > 0 && sourceSlugKey === tSlugKey) ||
+                (sourceNameKey.length > 0 && sourceNameKey === tNameKey)
+              );
+            });
+          }
+
+          if (!matchedEntry) {
+            const conflictTarget = targets.find((t) => !isCompatible(t)) ?? targets[0]!;
+            const conflictKind =
+              source.workspaceId &&
+              conflictTarget.workspaceId &&
+              source.workspaceId !== conflictTarget.workspaceId
+                ? 'distinct workspaceIds'
+                : sourceRemote && conflictTarget.remoteKey && sourceRemote !== conflictTarget.remoteKey
+                  ? 'distinct remoteUrls'
+                  : 'no compatible identity match';
             report.warnings.push(
-              `Skipped merging "${source.slug}" (${source.repoId}) into "${target.slug}" (${target.repoId}): distinct workspaceIds.`
+              `Skipped merging "${source.slug}" (${source.repoId}) into "${conflictTarget.repo.slug}" (${conflictTarget.repo.repoId}): ${conflictKind}.`
             );
+            targets.push({ repo: source, workspaceId: source.workspaceId, remoteKey: sourceRemote });
             continue;
           }
-          if (sourceRemote && targetRemote && sourceRemote !== targetRemote) {
-            report.warnings.push(
-              `Skipped merging "${source.slug}" (${source.repoId}) into "${target.slug}" (${target.repoId}): distinct remoteUrls.`
-            );
-            continue;
+
+          const target = matchedEntry.repo;
+          const targetRemote = matchedEntry.remoteKey;
+          if (!matchedEntry.workspaceId && source.workspaceId) {
+            matchedEntry.workspaceId = source.workspaceId;
+          }
+          if (!matchedEntry.remoteKey && sourceRemote) {
+            matchedEntry.remoteKey = sourceRemote;
           }
 
           const reason =
@@ -2508,10 +2682,14 @@ export async function deduplicateRemoteBridge(
       const tenantGroups = (topology.groupsByTenant.get(tenant.tenantId) ?? []).filter(
         (g) => g.systemCategory !== 'archived' && canonicalizeBridgeSlug(g.slug) !== 'archived'
       );
-      const groupClusters = clusterByKeys(tenantGroups, (g) => [
-        `slug:${canonicalizeBridgeSlug(g.slug)}`,
-        `name:${normalizeEntityNameKey(g.name)}`
-      ]);
+      const groupClusters = clusterByKeys(tenantGroups, (g) => {
+        const keys: string[] = [];
+        const slugKey = canonicalizeBridgeSlug(g.slug);
+        if (slugKey) keys.push(`slug:${slugKey}`);
+        const nameKey = normalizeEntityNameKey(g.name);
+        if (nameKey) keys.push(`name:${nameKey}`);
+        return keys;
+      });
 
       for (const cluster of groupClusters) {
         if (cluster.length < 2) continue;

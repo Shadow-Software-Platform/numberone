@@ -3268,6 +3268,7 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
         let report: RemoteBridgeDeduplicateReport;
         try {
           report = await deduplicateRemoteBridge({
+            workspaceRoot: workspace,
             bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url'),
             token: flagStr(flags, 'token'),
             principal: flagStr(flags, 'principal'),

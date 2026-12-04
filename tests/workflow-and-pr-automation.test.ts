@@ -764,6 +764,72 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(wf).toContain('::add-mask::');
     expect(wf).toContain('--loglevel verbose');
   });
+
+  it('hardens dependabot-triage.yml with workflow_run (zero pull_request_target or shell interpolation) and catches unsafe workflow_run checkouts', () => {
+    const wf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/dependabot-triage.yml'), 'utf8');
+    expect(wf).toContain('workflow_run:');
+    expect(wf).not.toMatch(/^\s*pull_request_target\s*:/m);
+    expect(wf).toContain('persist-credentials: false');
+    expect(wf).toContain("github.event.workflow_run.actor.login == 'dependabot[bot]'");
+
+    // Ensure zero ${{ ... }} interpolations inside shell `run:` blocks
+    const runBlocks = wf.split(/^\s*run:\s*\|$/m).slice(1);
+    for (const block of runBlocks) {
+      for (const line of block.split(/\r?\n/)) {
+        if (/^\s{0,6}[a-z_-]+:/i.test(line)) break;
+        expect(line).not.toContain('${{');
+      }
+    }
+
+    // verify-workflows.mjs must reject unsafe workflow_run head checkouts
+    const ws = createTempDir('n1-wf-run-unsafe-');
+    writeFile(
+      ws,
+      '.github/workflows/bad-wfr.yml',
+      [
+        'name: Bad Workflow Run',
+        'on:',
+        '  workflow_run:',
+        '    workflows: [CI]',
+        '    types: [completed]',
+        'permissions:',
+        '  contents: read',
+        'jobs:',
+        '  pwn:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+        '        with:',
+        '          ref: ${{ github.event.workflow_run.head_sha }}'
+      ].join('\n') + '\n'
+    );
+    writeFile(
+      ws,
+      '.github/dependabot.yml',
+      'version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n'
+    );
+    const res = runNodeScript(VERIFY_SCRIPT, ['--root', ws, '--json']);
+    expect(res.status).toBe(1);
+    const report = JSON.parse(res.stdout);
+    expect(report.errors.map((e: { code: string }) => e.code)).toContain('unsafe-workflow-run-checkout');
+  });
+
+  it('maintains CodeQL security-and-quality parity in scripts/preflight.mjs and codifies the repository standing mandate across agent instructions', () => {
+    const preflightSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts/preflight.mjs'), 'utf8');
+    expect(preflightSrc).toContain('javascript-security-extended.qls');
+    expect(preflightSrc).toContain('javascript-security-and-quality.qls');
+    expect(preflightSrc).toContain('codeql-config.yml');
+
+    for (const rel of ['AGENTS.md', 'CLAUDE.md', '.cursor/rules/numberone.mdc', '.github/copilot-instructions.md']) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      const endMarkerIdx = content.indexOf('<!-- NUMBERONE:END -->');
+      const mandateIdx = content.indexOf('## Repository Standing Mandate');
+      expect(endMarkerIdx).toBeGreaterThan(-1);
+      expect(mandateIdx).toBeGreaterThan(endMarkerIdx);
+      expect(content).toContain('open pull requests');
+      expect(content).toContain('CodeQL');
+    }
+  });
 });
 
 

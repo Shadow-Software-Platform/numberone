@@ -3222,7 +3222,19 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
 
         let password = flagStr(flags, 'password');
         if (!password && flagBool(flags, 'password-stdin')) {
-          password = fs.readFileSync(0, 'utf8');
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          const maxPasswordBytes = 4096;
+          for await (const chunk of process.stdin) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+            if (totalBytes + buf.length > maxPasswordBytes) {
+              chunks.push(buf.subarray(0, maxPasswordBytes - totalBytes));
+              break;
+            }
+            chunks.push(buf);
+            totalBytes += buf.length;
+          }
+          password = Buffer.concat(chunks).toString('utf8');
           while (password.endsWith('\n') || password.endsWith('\r')) {
             password = password.slice(0, -1);
           }

@@ -252,22 +252,22 @@ export function slugifyBridgeSlug(raw: string, fallback = DEFAULT_TENANT_SLUG): 
   const safeFallback = fallback.length >= 2 ? fallback : DEFAULT_TENANT_SLUG;
   const cleaned = redactSecrets(raw).toLowerCase();
   const out: string[] = [];
-  let prevDash = false;
+  let prevSep = false;
 
   for (let i = 0; i < cleaned.length; i += 1) {
     const ch = cleaned[i]!;
     const code = ch.charCodeAt(0);
     if (isAsciiLowerAlnum(code)) {
       out.push(ch);
-      prevDash = false;
+      prevSep = false;
     } else if (ch === '.' || ch === '_' || ch === '-') {
-      if (out.length > 0 && !prevDash) {
+      if (out.length > 0 && !prevSep) {
         out.push(ch);
-        prevDash = ch === '-';
+        prevSep = true;
       }
-    } else if (!prevDash && out.length > 0) {
+    } else if (!prevSep && out.length > 0) {
       out.push('-');
-      prevDash = true;
+      prevSep = true;
     }
   }
 
@@ -283,6 +283,72 @@ export function slugifyBridgeSlug(raw: string, fallback = DEFAULT_TENANT_SLUG): 
     return BridgeSlugSchema.safeParse(fb).success ? fb : DEFAULT_TENANT_SLUG;
   }
   return candidate;
+}
+
+/**
+ * Linear-time canonical slug comparison key matching `@shadow-software-platform/numberone-bridge`.
+ * Treats `-`, `_`, and `.` separators equivalently so `shadow_corp`, `shadow.corp`, and `shadow-corp`
+ * resolve to the exact same canonical key (`shadow-corp`) without creating duplicate tenants/categories/streams.
+ */
+export function canonicalizeBridgeSlug(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  const out: string[] = [];
+  let prevDash = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const ch = lower[i]!;
+    const code = ch.charCodeAt(0);
+    if (isAsciiLowerAlnum(code)) {
+      out.push(ch);
+      prevDash = false;
+    } else if (out.length > 0 && !prevDash) {
+      out.push('-');
+      prevDash = true;
+    }
+  }
+  return stripTrailingChar(out.join(''), '-');
+}
+
+/**
+ * Linear-time case- and whitespace-normalized entity display-name comparison key.
+ */
+export function normalizeEntityNameKey(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  const out: string[] = [];
+  let prevSpace = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      if (!prevSpace) {
+        out.push(' ');
+        prevSpace = true;
+      }
+    } else {
+      out.push(ch);
+      prevSpace = false;
+    }
+  }
+  return out.join('');
+}
+
+/**
+ * Linear-time canonical remote Git URL key (host + lowercase path, stripping credentials, `.git`, and trailing `/`)
+ * matching `@shadow-software-platform/numberone-bridge`'s `normalizeRemoteUrlKey`.
+ */
+export function normalizeRemoteUrlForMatch(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    let pathname = stripTrailingChar(parsed.pathname.toLowerCase(), '/');
+    if (pathname.endsWith('.git')) {
+      pathname = stripTrailingChar(pathname.slice(0, -4), '/');
+    }
+    return host && pathname ? `${host}${pathname}` : '';
+  } catch {
+    return trimmed.toLowerCase();
+  }
 }
 
 /**

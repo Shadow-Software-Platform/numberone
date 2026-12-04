@@ -1167,4 +1167,117 @@ describe('Continuous Lesson Consumption & Trigger Reporting', () => {
     expect(verifyJson.localValid).toBe(true);
     expect(verifyJson.localErrors).toEqual([]);
   });
+
+  it('advances remote Bridge globalSeq cursor cleanly and never duplicates locally-captured lessons echoed back from remote Bridge', async () => {
+    const ws = createTempDir('n1-lesson-dedup-ws-');
+    const profileDir = createTempDir('n1-lesson-dedup-prof-');
+
+    const agent = new NumberOneAgent(ws);
+    agent.attach({
+      workspaceName: 'dedup-app',
+      installHooks: false,
+      installShims: false,
+      backfillGitCommits: 0,
+      profileDir
+    });
+    activeCleanups.push(() => agent.stopLessonConsumer());
+
+    const captured = agent.captureLesson({
+      title: 'Never leave orphaned child streams after tenant archive',
+      problem: 'Archived tenants remained visible via child streams',
+      rootCause: 'Missing cascade archive and parent-tenant status check',
+      resolution: 'Cascade archive child groups/repos and filter by parent status',
+      preventionRule: 'Always cascade-archive children on tenant deletion',
+      tags: ['bridge', 'dedup'],
+      severity: 'high'
+    });
+
+    const requestedSinceSeqs: number[] = [];
+    const remoteEvents: Array<Record<string, unknown>> = [
+      // Echo of the workspace's own local lesson (same sourceEventId + same title) with real Bridge `globalSeq`
+      {
+        id: 'bev-echo-1',
+        globalSeq: 41,
+        type: 'stream.event.ingested',
+        timestamp: new Date().toISOString(),
+        payload: {
+          sourceEventId: captured.id,
+          sourceSeq: captured.seq,
+          sourceType: 'lesson.captured',
+          sourceTimestamp: captured.timestamp,
+          summary: 'Lesson: Never leave orphaned child streams after tenant archive',
+          affectedPaths: [],
+          tags: ['bridge', 'dedup']
+        }
+      },
+      // Genuine remote lesson from another repo with real Bridge `globalSeq`
+      {
+        id: 'bev-new-2',
+        globalSeq: 42,
+        type: 'stream.event.ingested',
+        timestamp: new Date().toISOString(),
+        payload: {
+          sourceEventId: 'ev-other-repo-lesson-99',
+          sourceSeq: 3,
+          sourceType: 'lesson.captured',
+          sourceTimestamp: new Date().toISOString(),
+          summary: 'Lesson: Serialize concurrent workspace Bridge pushes per workspace',
+          affectedPaths: ['src/bridge/remote-bridge-sync.ts'],
+          tags: ['bridge', 'concurrency']
+        }
+      }
+    ];
+
+    const remoteServer = http.createServer((req, res) => {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (parsed.pathname === '/api/v1/events') {
+        const sinceSeq = Number(parsed.searchParams.get('sinceSeq') ?? '1');
+        requestedSinceSeqs.push(sinceSeq);
+        const filtered = remoteEvents.filter((e) => Number(e.globalSeq) >= sinceSeq);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ events: filtered }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((resolve) => remoteServer.listen(0, '127.0.0.1', () => resolve()));
+    activeCleanups.push(() => new Promise<void>((resolve) => remoteServer.close(() => resolve())));
+    const remotePort = (remoteServer.address() as AddressInfo).port;
+    const remoteBridgeUrl = `http://127.0.0.1:${remotePort}`;
+
+    await agent.startLessonConsumer({
+      pollIntervalMs: 60,
+      profileDir,
+      remoteBridge: {
+        bridgeUrl: remoteBridgeUrl,
+        allowPrivateHosts: true,
+        pollIntervalMs: 60_000
+      },
+      allowPrivateHosts: true,
+      autoReportTriggers: false
+    });
+
+    // Trigger a second explicit poll and verify `sinceSeq` advanced past globalSeq=42 (to 43)!
+    await agent.consumeLessonsNow({ profileDir });
+    expect(requestedSinceSeqs.length).toBeGreaterThanOrEqual(2);
+    expect(requestedSinceSeqs[requestedSinceSeqs.length - 1]).toBe(43);
+
+    // Local lesson MUST appear exactly ONCE (no duplicate `bridge-<eventId>` copy!)
+    const catalog = agent.getConsumedLessons({ profileDir });
+    const orphanMatches = catalog.filter((l) =>
+      l.title.includes('Never leave orphaned child streams after tenant archive')
+    );
+    expect(orphanMatches).toHaveLength(1);
+    expect(orphanMatches[0]!.source).toBe('workspace');
+    expect(catalog.some((l) => l.id === `bridge-${captured.id}`)).toBe(false);
+
+    // Genuine remote lesson from the other repo MUST be consumed cleanly once
+    const remoteMatches = catalog.filter((l) =>
+      l.title.includes('Serialize concurrent workspace Bridge pushes')
+    );
+    expect(remoteMatches).toHaveLength(1);
+    expect(remoteMatches[0]!.source).toBe('bridge');
+  });
 });
+

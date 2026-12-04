@@ -7,10 +7,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   GENESIS_HASH,
   NumberOneAgent,
+  deduplicateRemoteBridge,
   discoverNumberOneWorkspaces,
   hashObject,
   pushIncrementalToRemoteBridge,
   pushWorkspaceToRemoteBridge,
+  readLocalRemoteSyncState,
   verifyMultiProjectBridgeFlow
 } from '../src/index.js';
 
@@ -317,6 +319,84 @@ async function startProtocolBridgeServer(options: {
       }
     }
 
+    const tenantMergeMatch = /^\/api\/v1\/tenants\/([^/]+)\/merge$/.exec(pathname);
+    if (tenantMergeMatch && method === 'POST') {
+      const sourceTenantId = decodeURIComponent(tenantMergeMatch[1]!);
+      const source = tenants.get(sourceTenantId);
+      const body = await readJson(req);
+      const target = tenants.get(body.targetTenantId);
+      if (!source || !target || source.status !== 'active' || target.status !== 'active') {
+        send(res, 404, { error: { code: 'TENANT_NOT_FOUND', message: 'Not found' } });
+        return;
+      }
+      const targetGroups = Array.from(groups.values()).filter(
+        (g) => g.tenantId === target.tenantId && g.status === 'active'
+      );
+      const groupMap = new Map<string, string>();
+      for (const sg of Array.from(groups.values()).filter(
+        (g) => g.tenantId === sourceTenantId && g.status === 'active'
+      )) {
+        const match = targetGroups.find(
+          (tg) => tg.slug.replace(/[._]/g, '-') === sg.slug.replace(/[._]/g, '-')
+        );
+        if (match) {
+          groupMap.set(sg.groupId, match.groupId);
+        } else {
+          const migratedGroup = { ...sg, groupId: `grp_${idCounter++}`, tenantId: target.tenantId };
+          groups.set(migratedGroup.groupId, migratedGroup);
+          targetGroups.push(migratedGroup);
+          groupMap.set(sg.groupId, migratedGroup.groupId);
+        }
+        sg.status = 'archived';
+      }
+      for (const sr of Array.from(repos.values()).filter(
+        (r) => r.tenantId === sourceTenantId && r.status === 'active'
+      )) {
+        const mappedGroupId = groupMap.get(sr.groupId) ?? targetGroups[0]?.groupId;
+        const dupTarget = Array.from(repos.values()).find(
+          (tr) =>
+            tr.tenantId === target.tenantId &&
+            tr.status === 'active' &&
+            ((sr.workspaceId && tr.workspaceId === sr.workspaceId) ||
+              tr.slug.replace(/[._]/g, '-') === sr.slug.replace(/[._]/g, '-'))
+        );
+        if (dupTarget) {
+          if (!dupTarget.workspaceId && sr.workspaceId) dupTarget.workspaceId = sr.workspaceId;
+          if (!dupTarget.remoteUrl && sr.remoteUrl) dupTarget.remoteUrl = sr.remoteUrl;
+          sr.status = 'archived';
+        } else if (mappedGroupId) {
+          sr.tenantId = target.tenantId;
+          sr.groupId = mappedGroupId;
+        }
+      }
+      source.status = 'archived';
+      source.mergedIntoTenantId = target.tenantId;
+      seqCounter += 1;
+      send(res, 200, { sourceTenantId, targetTenantId: target.tenantId, tenant: target });
+      return;
+    }
+
+    const groupDeleteMatch = /^\/api\/v1\/groups\/([^/]+)$/.exec(pathname);
+    if (groupDeleteMatch && method === 'DELETE') {
+      const groupId = decodeURIComponent(groupDeleteMatch[1]!);
+      const grp = groups.get(groupId);
+      if (!grp || grp.status !== 'active') {
+        send(res, 404, { error: { code: 'GROUP_NOT_FOUND', message: 'Not found' } });
+        return;
+      }
+      const hasRepos = Array.from(repos.values()).some(
+        (r) => r.groupId === groupId && r.status === 'active'
+      );
+      if (hasRepos) {
+        send(res, 409, { error: { code: 'GROUP_NOT_EMPTY', message: 'Group still has active streams' } });
+        return;
+      }
+      grp.status = 'archived';
+      seqCounter += 1;
+      send(res, 200, { group: grp });
+      return;
+    }
+
     const tenantGroupsMatch = /^\/api\/v1\/tenants\/([^/]+)\/groups$/.exec(pathname);
     if (tenantGroupsMatch) {
       const tenantId = decodeURIComponent(tenantGroupsMatch[1]!);
@@ -326,7 +406,7 @@ async function startProtocolBridgeServer(options: {
       }
       if (method === 'GET') {
         send(res, 200, {
-          groups: Array.from(groups.values()).filter((g) => g.tenantId === tenantId)
+          groups: Array.from(groups.values()).filter((g) => g.tenantId === tenantId && g.status === 'active')
         });
         return;
       }
@@ -881,5 +961,314 @@ describe('Multi-Project Remote/LAN Bridge Push & Flow Verification', () => {
     expect(activeAfterMerge).toHaveLength(1);
     expect(activeAfterMerge[0].repoId).toBe(targetRepoId);
   });
+
+  it('prevents duplicate tenants via canonical slug, normalized display name, cross-tenant workspaceId/remoteUrl adoption, and avoids resurrecting deleted categories', async () => {
+    const bridge = await startProtocolBridgeServer({ strictCoreEventTypes: true });
+    const profileDir = makeTempDir('n1-canon-prof-');
+    const hdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${bridge.adminToken}` };
+
+    // 1. Pre-seed an existing tenant `shadow_corp` ("Shadow Corp")
+    const seededTenantRes = await fetch(`${bridge.url}/api/v1/tenants`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ slug: 'shadow_corp', name: 'Shadow Corp', ownerId: 'user:raul' })
+    });
+    expect(seededTenantRes.status).toBe(201);
+    const seededTenant = ((await seededTenantRes.json()) as { tenant: { tenantId: string } }).tenant;
+
+    // Workspace A uses `shadow-corp` (canonical slug variant) -> MUST reuse `shadow_corp`!
+    const wsA = makeTempDir('n1-canon-ws-a-');
+    fs.writeFileSync(path.join(wsA, 'app.ts'), 'export const a = 1;\n');
+    const agentA = new NumberOneAgent(wsA);
+    agentA.attach({
+      workspaceName: 'alpha-service',
+      tenant: 'shadow-corp',
+      tenantName: 'Shadow Other Display',
+      ownerId: 'user:raul',
+      categories: ['general', 'games'],
+      primaryCategory: 'general',
+      installHooks: false,
+      installShims: false,
+      backfillGitCommits: 0,
+      profileDir
+    });
+    const pushA = await pushWorkspaceToRemoteBridge(wsA, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(pushA.ok).toBe(true);
+    expect(pushA.tenantCreated).toBe(false);
+    expect(pushA.tenantId).toBe(seededTenant.tenantId);
+    expect(pushA.tenantSlug).toBe('shadow_corp');
+    expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(1);
+
+    // 2. Move workspace A stream from `general` -> `games`, then DELETE `general` category on Bridge.
+    //    Re-pushing workspace A MUST NOT resurrect the deleted `general` category!
+    const moveRes = await fetch(`${bridge.url}/api/v1/repos/${pushA.repoId}/move`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ targetGroupId: pushA.groupIds['games'] })
+    });
+    expect(moveRes.status).toBe(200);
+    const delGroupRes = await fetch(`${bridge.url}/api/v1/groups/${pushA.groupIds['general']}`, {
+      method: 'DELETE',
+      headers: hdr
+    });
+    expect(delGroupRes.status).toBe(200);
+
+    agentA.captureLesson({
+      title: 'Deleted categories stay deleted after push',
+      problem: 'Re-push recreated deleted category',
+      rootCause: 'Groups were provisioned before checking existing repo',
+      resolution: 'Resolve existing repo before provisioning missing groups',
+      preventionRule: 'Never resurrect deleted categories when repo already exists'
+    });
+    const repushA = await pushWorkspaceToRemoteBridge(wsA, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(repushA.ok).toBe(true);
+    expect(repushA.groupsCreated).toEqual([]);
+    expect(repushA.primaryCategory).toBe('games');
+    const activeGroupsA = Array.from(bridge.groups.values()).filter(
+      (g) => g.tenantId === seededTenant.tenantId && g.status === 'active'
+    );
+    expect(activeGroupsA.map((g) => g.slug)).toEqual(['games']);
+
+    // 3. Workspace B uses a completely different tenant slug (`brand-new-slug`) BUT matches display name "  SHADOW   corp "!
+    const wsB = makeTempDir('n1-canon-ws-b-');
+    fs.writeFileSync(path.join(wsB, 'b.ts'), 'export const b = 2;\n');
+    const agentB = new NumberOneAgent(wsB);
+    agentB.attach({
+      workspaceName: 'beta-service',
+      tenant: 'brand-new-slug',
+      tenantName: '  SHADOW   corp ',
+      ownerId: 'user:raul',
+      categories: ['games'],
+      primaryCategory: 'games',
+      installHooks: false,
+      installShims: false,
+      backfillGitCommits: 0,
+      profileDir
+    });
+    const pushB = await pushWorkspaceToRemoteBridge(wsB, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(pushB.ok).toBe(true);
+    expect(pushB.tenantCreated).toBe(false);
+    expect(pushB.tenantId).toBe(seededTenant.tenantId);
+    expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(1);
+
+    // 4. Cross-tenant existing workspaceId adoption: if workspace A's local manifest changes tenant to
+    //    `completely-different-org` AND remote-sync.json is wiped, pushing MUST still adopt the existing
+    //    stream in `shadow_corp` instead of creating a duplicate tenant or duplicate stream!
+    fs.rmSync(path.join(wsA, '.numberone/bridge/remote-sync.json'), { force: true });
+    agentA.configureTenant({
+      tenant: 'completely-different-org',
+      tenantName: 'Completely Different Org',
+      categories: ['ops'],
+      primaryCategory: 'ops',
+      profileDir
+    });
+    const crossAdopt = await pushWorkspaceToRemoteBridge(wsA, {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    });
+    expect(crossAdopt.ok).toBe(true);
+    expect(crossAdopt.tenantCreated).toBe(false);
+    expect(crossAdopt.repoCreated).toBe(false);
+    expect(crossAdopt.tenantId).toBe(seededTenant.tenantId);
+    expect(crossAdopt.repoId).toBe(pushA.repoId);
+    expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(1);
+    expect(Array.from(bridge.repos.values()).filter((r) => r.status === 'active')).toHaveLength(2);
+  });
+
+  it('serializes concurrent first-push callers per workspace with zero duplicate tenants/streams and monotonic remote-sync.json cursor', async () => {
+    const bridge = await startProtocolBridgeServer({ strictCoreEventTypes: true });
+    const profileDir = makeTempDir('n1-race-prof-');
+    const ws = makeTempDir('n1-race-ws-');
+    fs.writeFileSync(path.join(ws, 'race.ts'), 'export const race = false;\n');
+
+    const agent = new NumberOneAgent(ws);
+    agent.attach({
+      workspaceName: 'race-guard',
+      tenant: 'race-tenant',
+      tenantName: 'Race Tenant',
+      ownerId: 'user:raul',
+      categories: ['core', 'infra'],
+      primaryCategory: 'core',
+      installHooks: false,
+      installShims: false,
+      backfillGitCommits: 0,
+      profileDir
+    });
+    agent.captureLesson({
+      title: 'Concurrent push serialization invariant',
+      problem: 'Parallel callers raced on initial provisioning',
+      rootCause: 'No per-workspace serialization queue',
+      resolution: 'Queue pushes per workspaceRoot and lock remote-sync.json',
+      preventionRule: 'Always serialize concurrent remote Bridge pushes'
+    });
+
+    const opts = {
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true
+    };
+    const [r1, r2, r3, r4] = await Promise.all([
+      pushWorkspaceToRemoteBridge(ws, opts),
+      pushWorkspaceToRemoteBridge(ws, opts),
+      pushIncrementalToRemoteBridge(ws, opts),
+      pushIncrementalToRemoteBridge(ws, opts)
+    ]);
+
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r3.ok).toBe(true);
+    expect(r4.ok).toBe(true);
+    expect(r1.repoId).toBeTruthy();
+    expect(r2.repoId).toBe(r1.repoId);
+    expect(r3.repoId).toBe(r1.repoId);
+    expect(r4.repoId).toBe(r1.repoId);
+
+    expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(1);
+    expect(Array.from(bridge.groups.values()).filter((g) => g.status === 'active')).toHaveLength(2);
+    expect(Array.from(bridge.repos.values()).filter((r) => r.status === 'active')).toHaveLength(1);
+
+    const saved = readLocalRemoteSyncState(agent.store);
+    expect(saved).not.toBeNull();
+    expect(saved!.repoId).toBe(r1.repoId);
+    expect(saved!.lastPushedSeq).toBe(agent.store.getHead().lastSeq);
+  });
+
+  it('detects and consolidates pre-existing duplicate tenants, streams, and categories via deduplicateRemoteBridge and CLI `n1 bridge deduplicate`', async () => {
+    const bridge = await startProtocolBridgeServer({ strictCoreEventTypes: true });
+    const ws = makeTempDir('n1-dedup-cli-ws-');
+
+    // Directly seed legacy pre-fix duplicates inside the protocol server state
+    bridge.tenants.set('ten_primary', {
+      tenantId: 'ten_primary',
+      slug: 'shadow-platform',
+      name: 'Shadow Platform',
+      ownerId: 'user:raul',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z'
+    });
+    bridge.tenants.set('ten_dup', {
+      tenantId: 'ten_dup',
+      slug: 'shadow_platform',
+      name: 'Shadow  Platform',
+      ownerId: 'user:raul',
+      status: 'active',
+      createdAt: '2026-02-01T00:00:00.000Z'
+    });
+
+    bridge.groups.set('grp_core_1', {
+      groupId: 'grp_core_1',
+      tenantId: 'ten_primary',
+      slug: 'core-api',
+      name: 'Core API',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z'
+    });
+    bridge.groups.set('grp_core_dup', {
+      groupId: 'grp_core_dup',
+      tenantId: 'ten_primary',
+      slug: 'core_api',
+      name: 'Core  API',
+      status: 'active',
+      createdAt: '2026-01-02T00:00:00.000Z'
+    });
+    bridge.groups.set('grp_dup_t_core', {
+      groupId: 'grp_dup_t_core',
+      tenantId: 'ten_dup',
+      slug: 'core-api',
+      name: 'Core API',
+      status: 'active',
+      createdAt: '2026-02-01T00:00:00.000Z'
+    });
+
+    bridge.repos.set('rep_main', {
+      repoId: 'rep_main',
+      tenantId: 'ten_primary',
+      groupId: 'grp_core_1',
+      slug: 'numberone',
+      name: 'Number One',
+      workspaceId: 'ws-n1-main',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      seenIds: new Set<string>(),
+      lastHash: GENESIS_HASH,
+      metrics: { totalEvents: 10, lastSourceSeq: 10, chainIntegrity: 'verified', activityStatus: 'hot' }
+    });
+    bridge.repos.set('rep_dup_same_tenant', {
+      repoId: 'rep_dup_same_tenant',
+      tenantId: 'ten_primary',
+      groupId: 'grp_core_dup',
+      slug: 'numberone',
+      name: 'Number One',
+      status: 'active',
+      createdAt: '2026-01-03T00:00:00.000Z',
+      seenIds: new Set<string>(),
+      lastHash: GENESIS_HASH,
+      metrics: { totalEvents: 2, lastSourceSeq: 2, chainIntegrity: 'verified', activityStatus: 'active' }
+    });
+    bridge.repos.set('rep_dup_other_tenant', {
+      repoId: 'rep_dup_other_tenant',
+      tenantId: 'ten_dup',
+      groupId: 'grp_dup_t_core',
+      slug: 'numberone',
+      name: 'Number One',
+      status: 'active',
+      createdAt: '2026-02-02T00:00:00.000Z',
+      seenIds: new Set<string>(),
+      lastHash: GENESIS_HASH,
+      metrics: { totalEvents: 1, lastSourceSeq: 1, chainIntegrity: 'verified', activityStatus: 'active' }
+    });
+
+    // 1. Dry-run via library API reports exact plan without mutating anything
+    const dryReport = await deduplicateRemoteBridge({
+      bridgeUrl: bridge.url,
+      token: bridge.adminToken,
+      allowPrivateHosts: true,
+      dryRun: true
+    });
+    expect(dryReport.ok).toBe(true);
+    expect(dryReport.dryRun).toBe(true);
+    expect(dryReport.totals.duplicateTenantsFound).toBe(1);
+    expect(dryReport.totals.duplicateTenantsMerged).toBe(0);
+    expect(dryReport.totals.duplicateReposFound).toBe(1);
+    expect(dryReport.totals.duplicateGroupsFound).toBe(1);
+    expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(2);
+
+    // 2. Apply via compiled CLI `n1 bridge deduplicate --json`
+    const cliDedup = await runCliAsync(ws, [
+      'bridge',
+      'deduplicate',
+      '--bridge-url',
+      bridge.url,
+      '--token',
+      bridge.adminToken,
+      '--allow-private-hosts',
+      '--json'
+    ]);
+    expect(cliDedup.status).toBe(0);
+    const applied = JSON.parse(cliDedup.stdout);
+    expect(applied.ok).toBe(true);
+    expect(applied.totals.duplicateTenantsMerged).toBe(1);
+    expect(applied.totals.duplicateReposMerged).toBe(1);
+    expect(applied.totals.duplicateGroupsRemoved).toBe(1);
+
+    // Verify clean final topology on Bridge: 1 active tenant, 1 active group, 1 active repo!
+    expect(Array.from(bridge.tenants.values()).filter((t) => t.status === 'active')).toHaveLength(1);
+    expect(Array.from(bridge.groups.values()).filter((g) => g.status === 'active')).toHaveLength(1);
+    expect(Array.from(bridge.repos.values()).filter((r) => r.status === 'active')).toHaveLength(1);
+  });
 });
+
 

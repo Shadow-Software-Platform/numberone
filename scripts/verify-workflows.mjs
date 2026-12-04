@@ -5,7 +5,7 @@
  * Deterministically validates every workflow under `.github/workflows/`:
  *   1. Explicit least-privilege `permissions:` block (forbids `write-all`).
  *   2. Immutable 40-character hexadecimal commit SHA pinning on all `uses:`.
- *   3. `pull_request_target` safety (forbids checking out untrusted PR head refs).
+ *   3. `pull_request_target` & `workflow_run` safety (forbids checking out untrusted PR head refs).
  *   4. Lockstep SHA & version-comment pinning for multi-subaction repos
  *      (e.g., `github/codeql-action/{init,autobuild,analyze}`).
  *   5. `.github/dependabot.yml` schema presence & `github/codeql-action*` group guard.
@@ -157,7 +157,7 @@ export function auditWorkflowContent(relPath, content) {
     }
   }
 
-  // 3. `pull_request_target` untrusted checkout safety
+  // 3. `pull_request_target` and `workflow_run` untrusted checkout safety
   const hasPullRequestTarget =
     /^\s*pull_request_target\b/m.test(content) ||
     /^\s*on\s*:\s*\[[^\]]*\bpull_request_target\b/m.test(content);
@@ -175,6 +175,28 @@ export function auditWorkflowContent(relPath, content) {
         code: 'unsafe-pull-request-target-checkout',
         message:
           'Workflow uses `pull_request_target` and checks out untrusted PR head/merge code, risking secret/token exfiltration.'
+      });
+    }
+  }
+
+  const hasWorkflowRun =
+    /^\s*workflow_run\b/m.test(content) ||
+    /^\s*on\s*:\s*\[[^\]]*\bworkflow_run\b/m.test(content);
+  if (hasWorkflowRun) {
+    const unsafeWorkflowRunCheckout =
+      /\bref\s*:\s*['"]?\$\{\{\s*github\.event\.workflow_run\.(?:head_sha|head_branch)\b/.test(content) ||
+      /\bref\s*:\s*['"]?\$\{\{\s*github\.event\.pull_request\.(?:head\.(?:sha|ref)|merge_commit_sha)\b/.test(
+        content
+      ) ||
+      /\bref\s*:\s*['"]?refs\/pull\/\$\{\{\s*github\.event\.workflow_run\.pull_requests\[0\]\.number\s*\}\}\/(?:head|merge)\b/.test(
+        content
+      );
+    if (unsafeWorkflowRunCheckout) {
+      errors.push({
+        file: relPath,
+        code: 'unsafe-workflow-run-checkout',
+        message:
+          'Workflow uses `workflow_run` and checks out untrusted PR head/merge code, risking secret/token exfiltration.'
       });
     }
   }

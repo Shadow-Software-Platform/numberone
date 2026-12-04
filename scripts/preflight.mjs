@@ -534,16 +534,30 @@ export function runPreflightAudit(options = {}) {
       const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n1-codeql-db-'));
       const sarifOut = path.join(dbDir, 'results.sarif');
       try {
-        execFileSync('codeql', ['database', 'create', path.join(dbDir, 'db'), '--language=javascript-typescript', `--source-root=${rootDir}`], {
-          stdio: 'inherit'
-        });
+        const dbPath = path.join(dbDir, 'db');
+        const createArgs = [
+          'database',
+          'create',
+          dbPath,
+          '--language=javascript-typescript',
+          `--source-root=${rootDir}`
+        ];
+        const codeqlConfigPath = path.join(rootDir, '.github', 'codeql', 'codeql-config.yml');
+        if (readFileIfExists(codeqlConfigPath) !== null) {
+          createArgs.push(`--codescanning-config=${codeqlConfigPath}`);
+        }
+        execFileSync('codeql', createArgs, { stdio: 'inherit' });
+        const ramMb = Math.max(2048, Math.min(8192, Math.floor((os.totalmem() / (1024 * 1024)) * 0.5)));
         execFileSync(
           'codeql',
           [
             'database',
             'analyze',
-            path.join(dbDir, 'db'),
+            dbPath,
             'codeql/javascript-queries:codeql-suites/javascript-security-extended.qls',
+            'codeql/javascript-queries:codeql-suites/javascript-security-and-quality.qls',
+            `--ram=${ramMb}`,
+            '--threads=0',
             '--format=sarif-latest',
             `--output=${sarifOut}`
           ],

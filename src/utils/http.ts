@@ -5,7 +5,7 @@ import { redactSecrets } from './redactor.js';
 export interface ResilientFetchOptions {
   method?: string;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Uint8Array | Buffer;
   timeoutMs?: number;
   maxRetries?: number;
   baseDelayMs?: number;
@@ -393,10 +393,16 @@ export async function resilientFetch(
       await assertResolvedHostPublic(url.hostname);
     }
     try {
+      const fetchBody =
+        options.body === undefined
+          ? undefined
+          : typeof options.body === 'string'
+            ? options.body
+            : new Uint8Array(options.body);
       const res = await fetch(url.toString(), {
         method,
         headers: options.headers,
-        body: options.body,
+        body: fetchBody,
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs)
       });

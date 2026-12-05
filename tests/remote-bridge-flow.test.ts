@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   GENESIS_HASH,
@@ -199,7 +200,16 @@ async function startProtocolBridgeServer(options: {
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         try {
-          const text = Buffer.concat(chunks).toString('utf8');
+          let rawBuf = Buffer.concat(chunks);
+          const enc = String(req.headers['content-encoding'] ?? '')
+            .trim()
+            .toLowerCase();
+          if (rawBuf.length > 0) {
+            if (enc === 'gzip' || enc === 'x-gzip') rawBuf = zlib.gunzipSync(rawBuf);
+            else if (enc === 'deflate') rawBuf = zlib.inflateSync(rawBuf);
+            else if (enc === 'br') rawBuf = zlib.brotliDecompressSync(rawBuf);
+          }
+          const text = rawBuf.toString('utf8');
           resolve(text ? JSON.parse(text) : {});
         } catch (e) {
           reject(e);

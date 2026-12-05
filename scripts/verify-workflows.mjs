@@ -169,11 +169,28 @@ export function auditWorkflowContent(relPath, content) {
     const runLines = content.split(/\r?\n/);
     let inRun = false;
     let runIndent = 0;
-    const checkRunLine = (rawLine, lineNo) => {
+    const isUnpinnedNpmInstallLine = (rawLine) => {
       const noSingleQuoted = rawLine.replace(/'[^']*'/g, "''");
       const trimmedCmd = noSingleQuoted.trim();
-      if (!trimmedCmd || trimmedCmd.startsWith('#')) return;
-      if (/(?:^|[;&|]\s*)npm(?:\s+--[a-z-]+(?:\s+\S+)?)*\s+(?:install|i)\b/.test(trimmedCmd)) {
+      if (!trimmedCmd || trimmedCmd.startsWith('#')) return false;
+      for (const segment of trimmedCmd.split(/[;&|]+/)) {
+        const tokens = segment.trim().split(/\s+/).filter(Boolean);
+        if (tokens[0] !== 'npm') continue;
+        for (let t = 1; t < tokens.length; t++) {
+          const tok = tokens[t];
+          if (tok === '--prefix' || tok === '-C' || tok === '--workspace' || tok === '-w') {
+            t += 1;
+            continue;
+          }
+          if (tok.startsWith('-')) continue;
+          if (tok === 'install' || tok === 'i') return true;
+          break;
+        }
+      }
+      return false;
+    };
+    const checkRunLine = (rawLine, lineNo) => {
+      if (isUnpinnedNpmInstallLine(rawLine)) {
         errors.push({
           file: relPath,
           line: lineNo,

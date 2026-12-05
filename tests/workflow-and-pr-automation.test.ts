@@ -770,12 +770,14 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(wf).toContain('--loglevel verbose');
   });
 
-  it('hardens dependabot-triage.yml with workflow_run (zero pull_request_target or shell interpolation) and catches unsafe workflow_run checkouts', () => {
+  it('hardens dependabot-triage.yml with least-privilege pull_request (zero pull_request_target/workflow_run or shell interpolation) and catches unsafe workflow_run checkouts', () => {
     const wf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/dependabot-triage.yml'), 'utf8');
-    expect(wf).toContain('workflow_run:');
+    expect(wf).toContain('pull_request:');
     expect(wf).not.toMatch(/^\s*pull_request_target\s*:/m);
+    expect(wf).not.toMatch(/^\s*workflow_run\s*:/m);
     expect(wf).toContain('persist-credentials: false');
-    expect(wf).toContain("github.event.workflow_run.actor.login == 'dependabot[bot]'");
+    expect(wf).toContain('ref: ${{ github.event.pull_request.base.sha }}');
+    expect(wf).toContain("github.event.pull_request.user.login == 'dependabot[bot]'");
 
     // Ensure zero ${{ ... }} interpolations inside shell `run:` blocks
     const runBlocks = wf.split(/^\s*run:\s*\|$/m).slice(1);

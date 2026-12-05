@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { StreamStore } from '../core/stream-store.js';
 import {
   buildBridgeBootstrapManifest,
@@ -166,6 +167,72 @@ export interface RemoteBridgePushOptions extends RemoteBridgeAuthOptions {
   provisionOnly?: boolean;
 }
 
+export const DEFAULT_BRIDGE_MAX_RESPONSE_BYTES = 32 * 1024 * 1024; // 32 MiB decompressed cap
+export const DEFAULT_BRIDGE_MAX_BATCH_BYTES = 1_500_000; // ~1.5 MB uncompressed per ingestion batch
+const BRIDGE_REQUEST_GZIP_THRESHOLD_BYTES = 1024;
+const bridgeRequestCompressionSupport = new Map<string, boolean>();
+
+function rememberBridgeCompressionSupport(cleanBase: string, supported: boolean): void {
+  if (bridgeRequestCompressionSupport.size >= 128 && !bridgeRequestCompressionSupport.has(cleanBase)) {
+    bridgeRequestCompressionSupport.clear();
+  }
+  bridgeRequestCompressionSupport.set(cleanBase, supported);
+}
+
+export function getBridgeMaxResponseBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.N1_BRIDGE_MAX_RESPONSE_BYTES?.trim();
+  if (!raw) return DEFAULT_BRIDGE_MAX_RESPONSE_BYTES;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1_048_576) return DEFAULT_BRIDGE_MAX_RESPONSE_BYTES;
+  return Math.min(256 * 1024 * 1024, parsed);
+}
+
+export function getBridgeMaxBatchBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.N1_BRIDGE_MAX_BATCH_BYTES?.trim();
+  if (!raw) return DEFAULT_BRIDGE_MAX_BATCH_BYTES;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 65_536) return DEFAULT_BRIDGE_MAX_BATCH_BYTES;
+  return Math.min(16 * 1024 * 1024, parsed);
+}
+
+/**
+ * Splits stream events into deterministic batches bounded by BOTH event count and serialized
+ * UTF-8 byte budget, always guaranteeing at least one event per batch so large individual
+ * events are shipped cleanly (with gzip compression) instead of exceeding payload limits.
+ */
+export function splitEventBatchesBySize<T>(
+  events: readonly T[],
+  maxCount = 200,
+  maxBytes = getBridgeMaxBatchBytes()
+): T[][] {
+  if (events.length === 0) return [];
+  const safeMaxCount = Math.max(1, Math.min(500, Math.floor(maxCount)));
+  const safeMaxBytes = Math.max(1024, Math.floor(maxBytes));
+
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 16; // JSON envelope `{"events":[]}`
+
+  for (const ev of events) {
+    const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8') + 1;
+    if (
+      current.length > 0 &&
+      (current.length >= safeMaxCount || currentBytes + evBytes > safeMaxBytes)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 16;
+    }
+    current.push(ev);
+    currentBytes += evBytes;
+  }
+
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
 export interface RemoteBridgeHealthInfo {
   ok: boolean;
   status: string;
@@ -174,6 +241,7 @@ export interface RemoteBridgeHealthInfo {
   viewer: string | null;
   journalLastSeq: number;
   sseActiveClients: number;
+  compressionSupported?: boolean;
 }
 
 export interface RemoteBridgeActorInfo {
@@ -384,6 +452,7 @@ export function discoverNumberOneWorkspaces(options: {
 function buildAuthHeaders(auth: RemoteBridgeAuthOptions, bridgeUrl?: string): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'Accept-Encoding': 'br, gzip, deflate',
     'User-Agent': 'numberone-remote-sync/1.2'
   };
   const resolved = resolveStoredBridgeAuth({
@@ -439,6 +508,23 @@ function resolveTargetBridgeUrl(
   return stripTrailingSlashes(normalized);
 }
 
+async function resolveBridgeRequestCompressionSupport(
+  cleanBase: string,
+  auth: RemoteBridgeAuthOptions
+): Promise<boolean> {
+  const cached = bridgeRequestCompressionSupport.get(cleanBase);
+  if (cached !== undefined) return cached;
+  try {
+    const health = await fetchRemoteBridgeHealth(cleanBase, auth);
+    const supported = health.compressionSupported === true;
+    rememberBridgeCompressionSupport(cleanBase, supported);
+    return supported;
+  } catch {
+    rememberBridgeCompressionSupport(cleanBase, false);
+    return false;
+  }
+}
+
 async function bridgeApiRequest<T>(
   baseUrl: string,
   apiPath: string,
@@ -446,6 +532,7 @@ async function bridgeApiRequest<T>(
     method?: string;
     body?: unknown;
     auth: RemoteBridgeAuthOptions;
+    compress?: boolean;
   }
 ): Promise<{ status: number; data: T | null; rawText: string }> {
   const allowPrivateHosts = resolveAllowPrivateHosts(
@@ -453,44 +540,83 @@ async function bridgeApiRequest<T>(
     baseUrl,
     options.auth.profileDir
   );
-  const fullUrl = `${stripTrailingSlashes(baseUrl)}${apiPath}`;
-  const headers = buildAuthHeaders(options.auth, baseUrl);
+  const cleanBase = stripTrailingSlashes(baseUrl);
+  const fullUrl = `${cleanBase}${apiPath}`;
+  const baseHeaders = buildAuthHeaders(options.auth, baseUrl);
   let serializedBody: string | undefined;
+  let gzipBody: Buffer | undefined;
+
   if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
+    baseHeaders['Content-Type'] = 'application/json';
     serializedBody = JSON.stringify(options.body);
-  }
-
-  let res: Response;
-  try {
-    res = await resilientFetch(fullUrl, {
-      method: options.method ?? 'GET',
-      headers,
-      body: serializedBody,
-      timeoutMs: options.auth.timeoutMs ?? 15_000,
-      allowPrivateHosts,
-      requireHttps: !allowPrivateHosts
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('Blocked SSRF') || msg.includes('Cleartext HTTP is disallowed')) {
-      throw new Error(
-        `${msg}. For a LAN or loopback NumberOne Bridge, pass --allow-private-hosts or set N1_ALLOW_PRIVATE_HOSTS=1.`
-      );
+    const rawBytes = Buffer.byteLength(serializedBody, 'utf8');
+    if (options.compress !== false && rawBytes >= BRIDGE_REQUEST_GZIP_THRESHOLD_BYTES) {
+      const canCompress =
+        options.compress === true
+          ? bridgeRequestCompressionSupport.get(cleanBase) !== false
+          : await resolveBridgeRequestCompressionSupport(cleanBase, options.auth);
+      if (canCompress) {
+        const compressed = zlib.gzipSync(Buffer.from(serializedBody, 'utf8'), { level: 6 });
+        if (compressed.length < rawBytes) {
+          gzipBody = compressed;
+        }
+      }
     }
-    throw err;
   }
 
-  const rawText = await readResponseTextBounded(res, 5_000_000, options.auth.timeoutMs ?? 15_000);
-  let data: T | null = null;
-  if (rawText.trim()) {
+  const maxResponseBytes = getBridgeMaxResponseBytes();
+  const timeoutMs = options.auth.timeoutMs ?? 15_000;
+
+  const executeAttempt = async (useGzip: boolean): Promise<{ status: number; data: T | null; rawText: string }> => {
+    const headers = { ...baseHeaders };
+    let bodyPayload: string | Buffer | undefined = serializedBody;
+    if (useGzip && gzipBody) {
+      headers['Content-Encoding'] = 'gzip';
+      bodyPayload = gzipBody;
+    }
+
+    let res: Response;
     try {
-      data = JSON.parse(rawText) as T;
-    } catch {
-      data = null;
+      res = await resilientFetch(fullUrl, {
+        method: options.method ?? 'GET',
+        headers,
+        body: bodyPayload,
+        timeoutMs,
+        allowPrivateHosts,
+        requireHttps: !allowPrivateHosts
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Blocked SSRF') || msg.includes('Cleartext HTTP is disallowed')) {
+        throw new Error(
+          `${msg}. For a LAN or loopback NumberOne Bridge, pass --allow-private-hosts or set N1_ALLOW_PRIVATE_HOSTS=1.`
+        );
+      }
+      throw err;
     }
+
+    const rawText = await readResponseTextBounded(res, maxResponseBytes, timeoutMs);
+    let data: T | null = null;
+    if (rawText.trim()) {
+      try {
+        data = JSON.parse(rawText) as T;
+      } catch {
+        data = null;
+      }
+    }
+    return { status: res.status, data, rawText };
+  };
+
+  const firstResult = await executeAttempt(Boolean(gzipBody));
+  if (
+    gzipBody &&
+    (firstResult.status === 415 ||
+      (firstResult.status === 400 && firstResult.rawText.includes('INVALID_JSON')))
+  ) {
+    rememberBridgeCompressionSupport(cleanBase, false);
+    return executeAttempt(false);
   }
-  return { status: res.status, data, rawText };
+  return firstResult;
 }
 
 function extractApiErrorMessage(status: number, data: unknown, rawText: string): string {
@@ -524,6 +650,12 @@ export async function fetchRemoteBridgeHealth(
   const sse = (data.sse && typeof data.sse === 'object'
     ? (data.sse as Record<string, unknown>)
     : {}) as Record<string, unknown>;
+  const capabilities = (data.capabilities && typeof data.capabilities === 'object'
+    ? (data.capabilities as Record<string, unknown>)
+    : {}) as Record<string, unknown>;
+
+  const compressionSupported = capabilities.compression === true;
+  rememberBridgeCompressionSupport(stripTrailingSlashes(bridgeUrl), compressionSupported);
 
   return {
     ok: data.status === 'ok' || data.status === 'alive' || data.status === 'ready',
@@ -532,7 +664,8 @@ export async function fetchRemoteBridgeHealth(
     version: typeof data.version === 'string' ? data.version : null,
     viewer: typeof data.viewer === 'string' ? data.viewer : null,
     journalLastSeq: typeof journal.lastSeq === 'number' ? journal.lastSeq : 0,
-    sseActiveClients: typeof sse.activeClients === 'number' ? sse.activeClients : 0
+    sseActiveClients: typeof sse.activeClients === 'number' ? sse.activeClients : 0,
+    compressionSupported
   };
 }
 
@@ -597,13 +730,15 @@ function openRemoteBridgeSseCheck(
     throw new Error('Bridge SSE port failed validation');
   }
   const cleanPath = rebuildSafePath(parsed.pathname) ?? '/api/v1/sse';
-  const requestPath = `${cleanPath}?groupBy=tenant`;
+  const requestPath = `${cleanPath}?groupBy=tenant&compact=true`;
 
   const headers = buildAuthHeaders(auth, bridgeUrl);
   headers.Accept = 'text/event-stream';
+  headers['Accept-Encoding'] = 'gzip, deflate, br';
 
   let req: http.ClientRequest | null = null;
   let res: http.IncomingMessage | null = null;
+  let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
   let snapshotResolved: { repoIds: Set<string>; bridgeSeq: number } | null = null;
   let snapshotError: Error | null = null;
   const snapshotWaiters: Array<{
@@ -709,11 +844,43 @@ function openRemoteBridgeSseCheck(
         }
       };
 
-      response.setEncoding('utf8');
-      response.on('data', (chunk: string) => {
+      const maxSseBufferBytes = getBridgeMaxResponseBytes();
+      const rawEncodingHeader = response.headers['content-encoding'];
+      const contentEncoding = (
+        Array.isArray(rawEncodingHeader) ? rawEncodingHeader[0] : rawEncodingHeader ?? ''
+      )
+        .split(',')[0]!
+        .trim()
+        .toLowerCase();
+
+      let textStream: NodeJS.ReadableStream = response;
+      if (contentEncoding === 'gzip' || contentEncoding === 'x-gzip') {
+        decompressor = zlib.createGunzip();
+        textStream = response.pipe(decompressor);
+      } else if (contentEncoding === 'deflate') {
+        decompressor = zlib.createInflate();
+        textStream = response.pipe(decompressor);
+      } else if (contentEncoding === 'br') {
+        decompressor = zlib.createBrotliDecompress();
+        textStream = response.pipe(decompressor);
+      }
+
+      textStream.setEncoding('utf8');
+      textStream.on('data', (chunk: string) => {
         buffer += chunk;
-        if (buffer.length > 4 * 1024 * 1024) {
+        if (Buffer.byteLength(buffer, 'utf8') > maxSseBufferBytes) {
           buffer = '';
+          failSnapshot(
+            new Error(
+              `Bridge SSE frame exceeded maximum allowed buffer size (${maxSseBufferBytes} bytes).`
+            )
+          );
+          try {
+            decompressor?.destroy();
+            response.destroy();
+          } catch {
+            // Ignore cleanup errors
+          }
           return;
         }
         let nlIdx: number;
@@ -730,6 +897,9 @@ function openRemoteBridgeSseCheck(
         }
       });
 
+      if (decompressor) {
+        decompressor.on('error', (err) => failSnapshot(err));
+      }
       response.on('error', (err) => failSnapshot(err));
       response.on('close', () => {
         if (!snapshotResolved) {
@@ -783,6 +953,11 @@ function openRemoteBridgeSseCheck(
       });
     },
     close: () => {
+      try {
+        decompressor?.destroy();
+      } catch {
+        // Ignore close errors
+      }
       try {
         res?.destroy();
       } catch {
@@ -1091,7 +1266,7 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
     ): Promise<RemoteRepoSummary[]> => {
       const globalReposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
         bridgeUrl,
-        '/api/v1/repos',
+        '/api/v1/repos?compact=true',
         { auth: options }
       );
       if (globalReposRes.status === 200 && globalReposRes.data) {
@@ -1247,7 +1422,7 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
       const listTenantCandidateRepos = async (fallbackGroupId?: string): Promise<RemoteRepoSummary[]> => {
         const tenantReposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
           bridgeUrl,
-          `/api/v1/repos?tenantId=${encodeURIComponent(tenant!.tenantId)}`,
+          `/api/v1/repos?tenantId=${encodeURIComponent(tenant!.tenantId)}&compact=true`,
           { auth: options }
         );
         if (tenantReposRes.status === 200 && tenantReposRes.data) {
@@ -1265,7 +1440,7 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
         if (!fallbackGroupId) return [];
         const groupReposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
           bridgeUrl,
-          `/api/v1/groups/${encodeURIComponent(fallbackGroupId)}/repos`,
+          `/api/v1/groups/${encodeURIComponent(fallbackGroupId)}/repos?compact=true`,
           { auth: options }
         );
         if (groupReposRes.status !== 200 || !groupReposRes.data) {
@@ -1572,8 +1747,9 @@ async function pushWorkspaceToRemoteBridgeUnlocked(
         );
       };
 
-      for (let i = 0; i < toShip.length; i += batchSize) {
-        await shipBatch(toShip.slice(i, i + batchSize));
+      const eventBatches = splitEventBatchesBySize(toShip, batchSize, getBridgeMaxBatchBytes());
+      for (const batch of eventBatches) {
+        await shipBatch(batch);
       }
     }
 
@@ -1728,7 +1904,7 @@ export async function verifyMultiProjectBridgeFlow(
         streams?: Array<{ repoId?: string }>;
         subgroups?: Array<{ streams?: Array<{ repoId?: string }> }>;
       }>;
-    }>(bridgeUrl, '/api/v1/aggregations?groupBy=tenant', { auth: options });
+    }>(bridgeUrl, '/api/v1/aggregations?groupBy=tenant&compact=true', { auth: options });
 
     if (aggRes.status === 200 && aggRes.data && Array.isArray(aggRes.data.buckets)) {
       const aggRepoIds = new Set<string>();
@@ -2044,8 +2220,12 @@ async function pushIncrementalToRemoteBridgeUnlocked(
       let highestSeq = cached.lastPushedSeq;
       let fallbackNeeded = false;
 
-      for (let i = 0; i < deltaEvents.length; i += batchSize) {
-        const batch = deltaEvents.slice(i, i + batchSize);
+      const deltaBatches = splitEventBatchesBySize(
+        deltaEvents,
+        batchSize,
+        getBridgeMaxBatchBytes()
+      );
+      for (const batch of deltaBatches) {
         const ingestRes = await bridgeApiRequest<{ acceptedCount?: number; duplicateCount?: number }>(
           bridgeUrl,
           `/api/v1/repos/${encodeURIComponent(cached.repoId)}/streams/events`,
@@ -2431,7 +2611,7 @@ export async function deduplicateRemoteBridge(
 
     const reposRes = await bridgeApiRequest<{ repos?: RemoteRepoSummary[] }>(
       bridgeUrl,
-      '/api/v1/repos',
+      '/api/v1/repos?compact=true',
       { auth: options }
     );
     const activeRepos =

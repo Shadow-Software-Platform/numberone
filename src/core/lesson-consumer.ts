@@ -383,6 +383,7 @@ function buildRemoteAuthHeaders(
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'Accept-Encoding': 'br, gzip, deflate',
     'User-Agent': 'numberone-lesson-consumer/1.2'
   };
   const resolved = resolveStoredBridgeAuth({
@@ -1565,7 +1566,7 @@ export class ContinuousLessonConsumer {
               requireHttps: !remoteAllowPrivate
             });
             if (res.status >= 200 && res.status < 300) {
-              const rawText = await readResponseTextBounded(res, 4_000_000, remote.timeoutMs ?? 8_000);
+              const rawText = await readResponseTextBounded(res, 16_000_000, remote.timeoutMs ?? 8_000);
               const parsed = JSON.parse(rawText) as { events?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
               const events = Array.isArray(parsed) ? parsed : Array.isArray(parsed.events) ? parsed.events : [];
               this.remoteBridgeConnected = true;

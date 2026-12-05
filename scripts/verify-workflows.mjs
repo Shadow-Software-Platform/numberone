@@ -122,7 +122,7 @@ export function auditWorkflowContent(relPath, content) {
     errors.push({ file: relPath, code: 'missing-jobs', message: 'Missing top-level `jobs:` block.' });
   }
 
-  // 1. Explicit least-privilege top-level permissions
+  // 1. Explicit least-privilege top-level permissions (zero top-level write scopes)
   if (!/^permissions\s*:/m.test(content)) {
     errors.push({
       file: relPath,
@@ -135,6 +135,94 @@ export function auditWorkflowContent(relPath, content) {
       code: 'write-all-permissions',
       message: 'Workflow declares overly permissive `permissions: write-all`.'
     });
+  } else {
+    const permLines = content.split(/\r?\n/);
+    let inTopPermissions = false;
+    for (let i = 0; i < permLines.length; i++) {
+      const line = permLines[i];
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = line.length - line.trimStart().length;
+      if (!inTopPermissions) {
+        if (indent === 0 && /^permissions\s*:/.test(trimmed)) {
+          inTopPermissions = true;
+        }
+        continue;
+      }
+      if (indent === 0) {
+        inTopPermissions = false;
+        continue;
+      }
+      if (/^[a-z0-9_-]+\s*:\s*write\b/i.test(trimmed)) {
+        errors.push({
+          file: relPath,
+          line: i + 1,
+          code: 'top-level-write-permissions',
+          message: `Top-level \`permissions:\` declares write scope (\`${trimmed}\`). Restrict top-level permissions to \`read\`/\`none\` and scope write permissions to individual jobs.`
+        });
+      }
+    }
+  }
+
+  // 1b. Enforce lockfile-pinned `npm ci` instead of unpinned `npm install` in workflow shell commands
+  {
+    const runLines = content.split(/\r?\n/);
+    let inRun = false;
+    let runIndent = 0;
+    const isUnpinnedNpmInstallLine = (rawLine) => {
+      const noSingleQuoted = rawLine.replace(/'[^']*'/g, "''");
+      const trimmedCmd = noSingleQuoted.trim();
+      if (!trimmedCmd || trimmedCmd.startsWith('#')) return false;
+      for (const segment of trimmedCmd.split(/[;&|]+/)) {
+        const tokens = segment.trim().split(/\s+/).filter(Boolean);
+        if (tokens[0] !== 'npm') continue;
+        for (let t = 1; t < tokens.length; t++) {
+          const tok = tokens[t];
+          if (tok === '--prefix' || tok === '-C' || tok === '--workspace' || tok === '-w') {
+            t += 1;
+            continue;
+          }
+          if (tok.startsWith('-')) continue;
+          if (tok === 'install' || tok === 'i') return true;
+          break;
+        }
+      }
+      return false;
+    };
+    const checkRunLine = (rawLine, lineNo) => {
+      if (isUnpinnedNpmInstallLine(rawLine)) {
+        errors.push({
+          file: relPath,
+          line: lineNo,
+          code: 'unpinned-npm-install',
+          message:
+            'Workflow runs unpinned `npm install` in a `run:` step (flagged by OpenSSF Scorecard Pinned-Dependencies). Use lockfile-pinned `npm ci` instead.'
+        });
+      }
+    };
+    for (let i = 0; i < runLines.length; i++) {
+      const line = runLines[i];
+      const trimmed = line.trim();
+      const indent = line.length - line.trimStart().length;
+      if (inRun) {
+        if (trimmed && indent <= runIndent) {
+          inRun = false;
+        } else {
+          checkRunLine(line, i + 1);
+          continue;
+        }
+      }
+      const m = /^(?:-\s+)?run\s*:\s*(.*)$/.exec(trimmed);
+      if (m) {
+        const rest = m[1].trim();
+        if (rest === '|' || rest === '|-' || rest === '>' || rest === '>-') {
+          inRun = true;
+          runIndent = indent;
+        } else {
+          checkRunLine(rest, i + 1);
+        }
+      }
+    }
   }
 
   // 2. Immutable 40-char commit SHA pinning & safe action path segments

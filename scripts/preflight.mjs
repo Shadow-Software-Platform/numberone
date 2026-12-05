@@ -391,8 +391,33 @@ export function auditMetadataAndReleaseParity(rootDir, { fix = false } = {}) {
   return { errors, warnings, remediated };
 }
 
+/**
+ * Resolve an OS-portable, shell-free npm invocation so `--full` preflight runs identically
+ * on Windows (`node <npm-cli.js>`) and POSIX (`npm`) without `shell: true` (CWE-78 safe).
+ */
+export function resolveNpmInvocation(args = []) {
+  const npmExecPath = process.env.npm_execpath;
+  if (
+    typeof npmExecPath === 'string' &&
+    npmExecPath.trim() &&
+    /\.(?:c|m)?js$/i.test(npmExecPath) &&
+    readFileIfExists(npmExecPath) !== null
+  ) {
+    return { command: process.execPath, args: [npmExecPath, ...args] };
+  }
+  if (process.platform === 'win32') {
+    const siblingNpmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (readFileIfExists(siblingNpmCli) !== null) {
+      return { command: process.execPath, args: [siblingNpmCli, ...args] };
+    }
+    return { command: 'npm.cmd', args: [...args] };
+  }
+  return { command: 'npm', args: [...args] };
+}
+
 function runCommandStep(label, cmd, args, cwd) {
-  execFileSync(cmd, args, { cwd, stdio: 'inherit' });
+  const resolved = cmd === 'npm' ? resolveNpmInvocation(args) : { command: cmd, args };
+  execFileSync(resolved.command, resolved.args, { cwd, stdio: 'inherit' });
   return label;
 }
 
@@ -401,7 +426,8 @@ function runTarballSmokeCheck(rootDir) {
   const packDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n1-preflight-pack-'));
   const smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'n1-preflight-smoke-'));
   try {
-    const packOut = execFileSync('npm', ['pack', '--pack-destination', packDir], {
+    const packCmd = resolveNpmInvocation(['pack', '--pack-destination', packDir]);
+    const packOut = execFileSync(packCmd.command, packCmd.args, {
       cwd: rootDir,
       encoding: 'utf8'
     });
@@ -418,11 +444,18 @@ function runTarballSmokeCheck(rootDir) {
       throw new Error('Packed npm tarball contains unexpected .map files');
     }
 
-    execFileSync('npm', ['--prefix', smokeDir, 'install', '--omit=dev', '--ignore-scripts', tgzPath], {
-      stdio: 'pipe'
-    });
-    const n1Bin = path.join(smokeDir, 'node_modules', '.bin', 'n1');
-    const ver = execFileSync(n1Bin, ['--version'], { encoding: 'utf8' }).trim();
+    const pkgDir = path.join(smokeDir, 'node_modules', ...pkg.name.split('/'));
+    fs.mkdirSync(pkgDir, { recursive: true });
+    execFileSync('tar', ['-xzf', tgzPath, '--strip-components=1', '-C', pkgDir], { stdio: 'pipe' });
+    const lockPath = path.join(rootDir, 'package-lock.json');
+    if (readFileIfExists(lockPath) !== null) {
+      fs.copyFileSync(lockPath, path.join(pkgDir, 'package-lock.json'));
+      const ciCmd = resolveNpmInvocation(['--prefix', pkgDir, 'ci', '--omit=dev', '--ignore-scripts']);
+      execFileSync(ciCmd.command, ciCmd.args, { stdio: 'pipe' });
+    }
+
+    const cliScript = path.join(pkgDir, 'dist', 'cli.js');
+    const ver = execFileSync(process.execPath, [cliScript, '--version'], { encoding: 'utf8' }).trim();
     if (ver !== pkg.version) {
       throw new Error(`Installed tarball n1 --version returned "${ver}", expected "${pkg.version}"`);
     }

@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createInitialProjection } from '../src/core/replay-engine.js';
 import { BridgeOfficer } from '../src/crew/bridge-officer.js';
@@ -100,10 +101,12 @@ describe('Workflow & Supply-Chain Integrity Verifier (scripts/verify-workflows.m
         'on: [pull_request]',
         'permissions:',
         '  contents: read',
-        '  security-events: write',
         'jobs:',
         '  analyze:',
         '    runs-on: ubuntu-latest',
+        '    permissions:',
+        '      contents: read',
+        '      security-events: write',
         '    steps:',
         '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
         '      - uses: github/codeql-action/init@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3',
@@ -446,7 +449,7 @@ describe('npm Release Pipeline & Package Publishability', () => {
   });
 
   it('hardens .github/workflows/release.yml for OIDC Trusted Publishing, NPM_TOKEN bootstrap, dry-run dispatch, and zero script injection', () => {
-    const wf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8');
+    const wf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8').replace(/\r\n/g, '\n');
 
     expect(wf).toContain("tags:\n      - 'v*.*.*'");
     expect(wf).toContain('workflow_dispatch:');
@@ -473,8 +476,10 @@ describe('npm Release Pipeline & Package Publishability', () => {
   });
 
   it('executes scripts/rollback.sh --dry-run targeting @shadow-software-platform/numberone', () => {
+    const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
+    const bashBin = process.platform === 'win32' && fs.existsSync(gitBash) ? gitBash : 'bash';
     const out = execFileSync(
-      'bash',
+      bashBin,
       [
         path.resolve(REPO_ROOT, 'scripts/rollback.sh'),
         '--good-version',
@@ -829,6 +834,59 @@ describe('npm Release Pipeline & Package Publishability', () => {
       expect(content).toContain('open pull requests');
       expect(content).toContain('CodeQL');
     }
+  });
+
+  it('enforces job-scoped write permissions, lockfile-pinned npm ci, zizmor workflow-security, and cross-platform npm resolution', async () => {
+    // 1. Live repository must include workflow-security.yml (zizmor) and zero top-level write or npm install violations
+    const liveRes = runNodeScript(VERIFY_SCRIPT, ['--root', REPO_ROOT, '--json']);
+    expect(liveRes.status).toBe(0);
+    const liveReport = JSON.parse(liveRes.stdout);
+    expect(liveReport.valid).toBe(true);
+    expect(liveReport.auditedWorkflows).toContain('.github/workflows/workflow-security.yml');
+
+    // 2. Synthetic workflow with top-level write permission and unpinned npm install must fail deterministically
+    const ws = createTempDir('n1-wf-perms-npm-');
+    writeFile(
+      ws,
+      '.github/workflows/bad-perms.yml',
+      [
+        'name: Bad Perms',
+        'on: [pull_request]',
+        'permissions:',
+        '  contents: read',
+        '  security-events: write',
+        'jobs:',
+        '  test:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+        '        with:',
+        '          persist-credentials: false',
+        '      - run: |',
+        '          npm --prefix /tmp/smoke install --omit=dev ./pkg.tgz'
+      ].join('\n') + '\n'
+    );
+    writeFile(
+      ws,
+      '.github/dependabot.yml',
+      'version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n'
+    );
+    const badRes = runNodeScript(VERIFY_SCRIPT, ['--root', ws, '--json']);
+    expect(badRes.status).toBe(1);
+    const badCodes = JSON.parse(badRes.stdout).errors.map((e: { code: string }) => e.code);
+    expect(badCodes).toContain('top-level-write-permissions');
+    expect(badCodes).toContain('unpinned-npm-install');
+
+    // 3. Cross-platform npm invocation resolves cleanly on both Windows and POSIX
+    const preflightUrl = pathToFileURL(path.resolve(REPO_ROOT, 'scripts/preflight.mjs')).href;
+    const preflightMod = (await import(preflightUrl)) as {
+      resolveNpmInvocation: (args: string[]) => { command: string; args: string[] };
+    };
+    const inv = preflightMod.resolveNpmInvocation(['--version']);
+    expect(inv.command.length).toBeGreaterThan(0);
+    expect(inv.args).toContain('--version');
+    const ver = execFileSync(inv.command, inv.args, { encoding: 'utf8' }).trim();
+    expect(ver).toMatch(/^\d+\.\d+\.\d+/);
   });
 });
 

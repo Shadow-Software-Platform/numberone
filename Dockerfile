@@ -1,12 +1,12 @@
 # Multi-stage deterministic image pinned by SHA-256 digest
-FROM node:26.13-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS builder
+FROM node:26.14-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --ignore-scripts
 COPY src ./src
 RUN npm run build
 
-FROM node:26.13-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS runtime
+FROM node:26.14-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS runtime
 LABEL org.opencontainers.image.title="Number One (n1)" \
       org.opencontainers.image.description="Harness-agnostic event-sourced authoritative workspace curator and System of Record" \
       org.opencontainers.image.source="https://github.com/Shadow-Software-Platform/numberone" \

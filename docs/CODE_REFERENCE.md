@@ -7,7 +7,7 @@ This document provides the exhaustive module-by-module, class-by-class, interfac
 ## Table of Contents
 
 1. [Package & Entrypoint Architecture](#1-package--entrypoint-architecture)
-2. [Stream Event Catalog (All 49 `EventType` Variants)](#2-stream-event-catalog-all-49-eventtype-variants)
+2. [Stream Event Catalog (All 51 `EventType` Variants)](#2-stream-event-catalog-all-51-eventtype-variants)
 3. [Core Engine Layer (`src/core/`)](#3-core-engine-layer-srccore)
    - [3.1 `src/core/types.ts` — Schemas & Domain Projections](#31-srccoretypests--schemas--domain-projections)
    - [3.2 `src/core/ulid.ts` — Monotonic Crockford Base32 ULIDs](#32-srccoreulidts--monotonic-crockford-base32-ulids)
@@ -39,24 +39,26 @@ This document provides the exhaustive module-by-module, class-by-class, interfac
    - [6.6 `src/crew/party-mode.ts` — `PartyModeOrchestrator` & `resolvePeerChallenges`](#66-srccrewparty-modets--partymodeorchestrator--resolvepeerchallenges)
    - [6.7 `src/crew/evolution-engine.ts` — `KnowledgeEvolutionEngine`](#67-srccrewevolution-enginets--knowledgeevolutionengine)
    - [6.8 `src/crew/llm-provider.ts` — `PluggableLlmProvider`](#68-srccrewllm-providerts--pluggablellmprovider)
-7. [Harness Orchestrator, Shims & MCP Server (`src/harness/`)](#7-harness-orchestrator-shims--mcp-server-srcharness)
+7. [Harness Orchestrator, Shims, Subprocess Bridge & MCP Server (`src/harness/`)](#7-harness-orchestrator-shims--mcp-server-srcharness)
    - [7.1 `src/harness/number-one.ts` — `NumberOneAgent`](#71-srcharnessnumber-onets--numberoneagent)
-   - [7.2 `src/harness/mcp-server.ts` — `NumberOneMcpServer` (15 Tools & 5 Resources)](#72-srcharnessmcp-serverts--numberonemcpserver-15-tools--5-resources)
+   - [7.2 `src/harness/mcp-server.ts` — `NumberOneMcpServer` (27 Tools & 13 Resources)](#72-srcharnessmcp-serverts--numberonemcpserver-15-tools--5-resources)
    - [7.3 `src/harness/shims.ts` — `installHarnessShims`](#73-srcharnessshimsts--installharnessshims)
-8. [Security, Concurrency & Resilience Utilities (`src/utils/`)](#8-security-concurrency--resilience-utilities-srcutils)
-9. [CLI Reference (`src/cli.ts` — All 28 Commands & Global Flags)](#9-cli-reference-srcclits--all-28-commands--global-flags)
+8. [Real-Time Bridge, Remote Sync & Update-Proof Credentials (`src/bridge/`)](#8-real-time-bridge-remote-sync--update-proof-credentials-srcbridge)
+9. [Security, Concurrency & Resilience Utilities (`src/utils/`)](#8-security-concurrency--resilience-utilities-srcutils)
+10. [CLI Reference (`src/cli.ts` — All 50+ Subcommands & Global Flags)](#9-cli-reference-srcclits--all-28-commands--global-flags)
 
 ---
 
 ## 1. Package & Entrypoint Architecture
 
 - **ESM Library Entrypoint**: `src/index.ts` -> compiled to `dist/index.js` + `dist/index.d.ts` (`import { NumberOneAgent, StreamStore, ReplayEngine, ... } from '@shadow-software-platform/numberone'`).
-- **CLI Entrypoint**: `src/cli.ts` -> compiled to `dist/cli.js` (`0o755`), exposed as both `n1` and `numberone` in `package.json#bin`.
+- **ESM Subprocess Preload Entrypoint**: `src/harness/subprocess-preload.ts` -> exported as `@shadow-software-platform/numberone/preload` for zero-code `NODE_OPTIONS=--import` subprocess enrichment.
+- **CLI Entrypoint**: `src/cli.ts` -> compiled to `dist/cli.js` (`0o755`), exposed as both `n1` and `numberone` in `package.json#bin` (**59** TypeScript source modules across `src/`).
 - **Runtime Dependency Surface**: Exactly **1** production dependency (`zod`), minimizing supply-chain attack surface while guaranteeing strict runtime schema validation at every trust boundary.
 
 ---
 
-## 2. Stream Event Catalog (All 49 `EventType` Variants)
+## 2. Stream Event Catalog (All 51 `EventType` Variants)
 
 Defined in `EVENT_TYPES` (`src/core/types.ts`). Every event is persisted as an atomic per-event JSON file inside `.numberone/stream/events/<seq>-<ULID>.json` wrapped in a `StreamEvent` envelope (`schemaVersion: 1`, `id`, `seq`, `timestamp`, `type`, `actor`, `harness`, `sessionId`, `causationId`, `correlationId`, `summary`, `tags`, `affectedPaths`, `payload`, `blobs`, `storageManifest`, `prevHash`, `hash`).
 
@@ -201,8 +203,12 @@ Coordinates distributed state across `.numberone/` (primary append-only fallback
 ### 4.3 `src/persistence/directory-adapter.ts` — `DirectoryPersistenceAdapter`
 Zero-SaaS filesystem/Git-worktree/NFS Scrum board adapter organizing JSON/Markdown cards across `backlog/`, `in-progress/`, `blocked/`, `done/`, `lessons/`, `directives/`, `decisions/`, and rendering a human-readable Kanban `board.md`.
 
-### 4.4 `src/persistence/github-adapter.ts` — `GitHubPersistenceAdapter`
+### 4.4 `src/persistence/git-adapter.ts` — `GitPersistenceAdapter`
+Native Git stream persistence adapter storing the complete `.numberone/` event stream and content-addressed blobs on a dedicated ref (`refs/numberone/stream` by default) via pure Git plumbing (`git fast-import`, `git ls-tree`, `git cat-file`, `git push --no-verify`, `git fetch`) with zero working-tree mutations and 1,000-event directory sharding (`streams/<workspaceId>/events/<shard>/<seq>-<ULID>.json`).
+
+### 4.5 `src/persistence/github-adapter.ts` — `GitHubPersistenceAdapter`
 Full-featured GitHub Issues + **GitHub Projects v2 GraphQL** adapter:
+- Restricts sync strictly to `issue.*` events by default (`issueSyncMode: 'issues-only'`) to prevent Issue tracker pollution, and enforces GitHub's **65,536-character** body cap with automatic `.numberone/stream/blobs/` CAS fallback.
 - Provisions the 14 `GITHUB_LABELS` (`n1:managed`, `n1:lesson`, `n1:directive`, `n1:decision`, `n1:crash`, `n1:ruling`, `n1:officer:*`, `n1:priority:*`, `n1:kind:*`).
 - Embeds lossless machine-parseable `<!-- n1-meta:{...} -->` footers in Issue bodies (`buildGitHubIssueBody` / `parseGitHubEmbeddedMeta`) while listing large blobs in `fallbackFields` backed by `.numberone/fallback/blobs/`.
 - Enrolls issues into **GitHub Projects v2** boards via GraphQL (`addProjectV2ItemById`) and updates Single-Select `Status` columns (`Todo` / `In Progress` / `Done`).
@@ -261,11 +267,31 @@ High-level facade uniting `StreamStore`, `ReplayEngine`, `LessonEngine`, `Author
 Implements **Model Context Protocol (`2024-11-05`)** over newline-delimited `stdio` JSON-RPC 2.0:
 - **Transport Hardening**: Enforces `maxLineBytes = 2_000_000` on raw byte chunks *before* UTF-8 string decoding, pauses/resumes `stdin` during async request handling for backpressure, and handles `stdin`/`stdout` `EPIPE`/`ECONNRESET`/`ERR_STREAM_DESTROYED` cleanly when a host IDE closes pipes.
 - **`L4` Privilege Boundary**: `record_stream_event` restricts MCP clients to `MCP_ALLOWED_RECORD_TYPES` (`chat.turn`, `chat.thinking`, `attempt.failed`, `issue.opened`, `issue.updated`, `decision.recorded`), `issue_directive` restricts direct MCP calls to `severity: 'advisory'`, `propose_officer_evolution` forces `allowBenchmarkExec: false`, `init_whitepaper` rejects `overwrite: true`, whitepaper `configPath` overrides are confined to `.numberone/*.json`, and `capture_lesson`/`sync_whitepaper`/`verify_whitepaper` are attributed to `ai-agent`.
-- **15 Exposed Tools**: `get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `capture_lesson`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`, `init_whitepaper`, `sync_whitepaper`, `verify_whitepaper`.
-- **5 Exposed Resources**: `numberone://brief` (`text/markdown`), `numberone://state` (`application/json`), `numberone://documentary` (`text/markdown`), `numberone://lessons` (`application/json`), `numberone://whitepaper-status` (`application/json`).
+- **27 Exposed Tools**: `get_authoritative_brief`, `consult_number_one`, `arbitrate_action`, `record_stream_event`, `record_prompt`, `capture_lesson`, `report_lesson_used`, `get_lesson_usage_report`, `list_consumed_lessons`, `issue_directive`, `replay_workspace_state`, `get_documentary`, `assemble_crew`, `propose_officer_evolution`, `sync_persistence`, `verify_integrity`, `init_whitepaper`, `sync_whitepaper`, `verify_whitepaper`, `get_bridge_status`, `poll_bridge_updates`, `check_numberone_updates`, `get_bridge_manifest`, `get_enrichment_context`, `register_agent`, `emit_task_stream_event`, `list_agents_and_tasks`.
+- **13 Exposed Resources**: `numberone://brief` (`text/markdown`), `numberone://state` (`application/json`), `numberone://documentary` (`text/markdown`), `numberone://lessons` (`application/json`), `numberone://lesson-usage` (`application/json`), `numberone://prompts` (`application/json`), `numberone://updates` (`application/json`), `numberone://agents` (`application/json`), `numberone://task-streams` (`application/json`), `numberone://enrichment` (`text/markdown`), `numberone://bridge-status` (`application/json`), `numberone://bridge-manifest` (`application/json`), `numberone://whitepaper-status` (`application/json`).
+- **Real-Time Subscriptions**: Supports MCP `resources/subscribe`, `resources/unsubscribe`, `logging/setLevel`, `notifications/resources/updated`, and `notifications/message` via embedded `StreamTailWatcher`.
 
-### 7.3 `installHarnessShims` (`src/harness/shims.ts`, `L80`)
-Idempotently injects/updates marker-fenced `<!-- NUMBERONE:BEGIN -->` / `<!-- NUMBERONE:END -->` blocks inside `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`, and merges the `numberone` server entry into `.mcp.json` without clobbering user-defined MCP servers.
+### 7.3 `installHarnessShims` (`src/harness/shims.ts`) & Subprocess Enrichment (`src/harness/subprocess-*.ts`, `src/harness/lesson-propagation.ts`)
+- `installHarnessShims`: Idempotently injects/updates marker-fenced `<!-- NUMBERONE:BEGIN -->` / `<!-- NUMBERONE:END -->` blocks inside `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`, `.mcp.json`, and optional `.claude/settings.json` lifecycle hooks (`--with-hooks`).
+- `subprocess-bridge.ts`, `subprocess-interceptor.ts`, `subprocess-preload.ts`: Enriches spawned subprocesses and starting chats with `$N1_CONTEXT_FILE` / `$N1_BRIEF_FILE` and forwards running subtasks/subprocesses live to remote `numberone-bridge` on start.
+- `lesson-propagation.ts`, `src/core/core-lessons.ts`, `src/core/lesson-consumer.ts`, `src/core/lesson-usage.ts`, `src/core/tenant.ts`, `src/core/tenant-wizard.ts`: Manages fleet-wide lesson propagation, built-in core invariants, continuous multi-source lesson consumption, triggered usage telemetry, and zero-config Tenant/Categories Bridge auto-provisioning.
+
+---
+
+## 8. Real-Time Bridge, Remote Sync & Update-Proof Credentials (`src/bridge/`)
+
+| File | Key Exports | Responsibility |
+|---|---|---|
+| `src/bridge/stream-bridge.ts` | `StreamBridge` | Local real-time fan-out hub (in-process, `0o600` Unix socket NDJSON, loopback HTTP/SSE, `/manifest`, and live `0o600` JSON/Markdown feeds) |
+| `src/bridge/stream-tailer.ts` | `StreamTailWatcher` | Cross-process stream tailer combining `onAppend`, `fs.watch`, polling, monotonic `seq` dedup, and SHA-256 verification |
+| `src/bridge/bridge-client.ts` | `BridgeClient` | Multi-transport subscriber (`auto`, `socket`, `sse`, `direct`) with monotonic cursor catch-up |
+| `src/bridge/daemon.ts` | `BridgeDaemonManager` | Detached background Bridge daemon manager with PID + `/proc` start-tick binding |
+| `src/bridge/credentials.ts` | `loadBridgeCredentials`, `saveBridgeCredentials`, `loginToBridge`, `logoutFromBridge` | Update-proof host credentials in `~/.numberone/credentials.json` (`0o600`), browser/key-file/local login & token revocation |
+| `src/bridge/remote-bridge-sync.ts` | `pushWorkspaceToBridge`, `verifyBridgeFlow`, `deduplicateBridge` | Compressed HTTP/SSE remote sync (`gzip`/`br`/`deflate`), adaptive byte-budget batching (32 MiB scaling), tenant-wide lookup & deduplication |
+| `src/bridge/release-monitor.ts` | `ReleaseUpdateMonitor`, `checkForNumberOneUpdates`, `applyNumberOneUpdate` | Polls npm/GitHub/custom feeds with ETag caching, SSRF checks & safe `--ignore-scripts` upgrade |
+| `src/bridge/presence.ts` | `BridgePresenceRegistry` | Tracks live connected harnesses in `.numberone/bridge/clients/` with PID liveness pruning |
+| `src/bridge/semver.ts` | `parseSemver`, `compareSemver` | Linear-time SemVer 2.0.0 parser & comparator |
+| `src/bridge/types.ts` | `BridgeEventEnvelope`, `BridgeManifest` | Bridge wire types, live feed schemas & manifest contracts |
 
 ---
 
@@ -316,4 +342,9 @@ Global flags accepted on every command: `--workspace <path>`, `--json`, `--versi
 | `n1 sync [dir]` | `push \| pull \| both` | `0` ok, `2` errors | Synchronizes distributed stream with Directory / GitHub / Jira backends |
 | `n1 shims` | `--workspace <path>` | `0` | Installs/updates universal AI harness instruction shims & `.mcp.json` |
 | `n1 shell-hook [sh]` | `bash \| zsh` | `0` | Outputs POSIX shell hook snippet for automatic terminal crash capture |
-| `n1 mcp` | `--workspace <path>` | `0` | Starts `stdio` JSON-RPC 2.0 Model Context Protocol server |
+| `n1 bridge` | `start\|stop\|status\|subscribe\|check-updates\|announce-update\|apply-update\|login\|whoami\|logout\|push\|verify-flow\|deduplicate` | `0` ok, `2` err | Real-time local Bridge daemon, release updates, update-proof `~/.numberone/credentials.json` login, compressed remote push (32 MiB scaling), flow verification & deduplication |
+| `n1 tenant` / `n1 category` | `tenant show\|set\|create\|list\|use\|manifest` / `category list\|add\|remove\|set-primary` | `0` | Manages workspace/profile Tenants, Categories (Bridge Groups), and `.numberone/bridge/manifest.json` |
+| `n1 spawn` / `n1 enrich` / `n1 agents` / `n1 tasks` / `n1 hook` | `spawn --push-bridge -- <cmd>`, `enrich --format ...`, `hook env --intercept` | Child / `0` | Enriches spawned subprocesses & starting chats with Number One data and streams agent/subtask telemetry live to Bridge |
+| `n1 prompt` / `n1 prompts` | `--input "..." --inference "..." --output "..."` / `--limit N` | `0` | Stores and lists structured prompt input, inference (thinking), and output traces for Bridge consumption |
+| `n1 lesson` | `--title ... [--propagate-all]` \| `used --id ID` \| `report` \| `list` \| `watch` \| `status` | `0` | Captures durable lessons, continuously consumes workspace/global/core/Bridge lessons, and reports triggered/applied usage |
+| `n1 mcp` | `--workspace <path>` | `0` | Starts `stdio` JSON-RPC 2.0 Model Context Protocol server (27 tools, 13 resources, real-time push subscriptions) |

@@ -153,7 +153,7 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 
 ## M
 
-- **MCP (Model Context Protocol)**: Open `JSON-RPC 2.0` standard enabling AI coding harnesses to discover and invoke external tools (`tools/list`, `tools/call`) and read live context resources (`resources/list`, `resources/read`). Implemented zero-dependency in `NumberOneMcpServer`.
+- **MCP (Model Context Protocol)**: Open `JSON-RPC 2.0` standard (`2024-11-05`) enabling AI coding harnesses to discover and invoke Number One's **27 tools** (`tools/list`, `tools/call`) and subscribe to **13 live `numberone://` resources** (`resources/list`, `resources/read`, `resources/subscribe`). Implemented zero-dependency in `NumberOneMcpServer`.
 - **Monotonicity**: Property of `seq` (`1, 2, 3, ...`) and `generateUlid()` guaranteeing strictly increasing ordering even when multiple events occur within the same millisecond.
 - **Multi-Stage Dockerfile**: Container build pattern separating build-time compilers (`typescript`, devDependencies) in a builder stage from a minimal hardened production image containing only compiled JS, `zod`, and `tini`.
 
@@ -220,7 +220,13 @@ Every technical term, architectural concept, cryptographic primitive, operating-
 - **SSRF (Server-Side Request Forgery, CWE-918)**: Attack inducing a server/CLI process to issue HTTP requests to internal/loopback/cloud-metadata endpoints; blocked in `src/utils/http.ts` by `validateHttpUrl` and `isPrivateOrReservedIp`.
 - **`stdio` Transport**: Standard input (`fd 0`) and standard output (`fd 1`) IPC pipe channel used by `NumberOneMcpServer` for zero-port, zero-network local communication with AI coding harnesses.
 - **Story Choreography (`story-choreography` / `story stage` / `story attach`)**: Archify guided walkthrough and multi-diagram animation engine supporting step-by-step narrative captions, cross-view transitions, code callouts, dual-theme animated SVGs, and 1080p60 WebM/MP4 video export.
-- **Stream Event (`StreamEvent`)**: Single immutable, timestamped, ULID-identified, SHA-256 hash-chained fact recorded as `.numberone/stream/events/<seq>-<ULID>.json`.
+- **Stream Event (`StreamEvent`)**: Single immutable, timestamped, ULID-identified, SHA-256 hash-chained fact (one of **51** typed variants) recorded as `.numberone/stream/events/<seq>-<ULID>.json`.
+- **Adaptive Byte-Budget Batching & Stream Compression**: Remote Bridge sync optimization combining `gzip`/`br`/`deflate` HTTP & SSE compression with adaptive ~`1.5 MB` uncompressed batches (scaling up to `16 MiB` wire / `32 MiB` decompressed) to prevent HTTP 413 payload truncation.
+- **Bridge Auto-Provisioning Manifest (`.numberone/bridge/manifest.json`)**: SHA-256 sealed `numberone-bridge-bootstrap/v1` manifest declaring a workspace's Tenant, Categories (Bridge Groups), and Stream ID so `numberone-bridge` auto-provisions streams with zero manual setup.
+- **Continuous Lesson Consumption (`n1 lesson watch|used|report`)**: Real-time aggregation of workspace, global, core (`n1-core-test-suites-required-before-release`), and Bridge lessons with triggered/applied usage telemetry.
+- **Native Git Stream Ref (`refs/numberone/stream`)**: Dedicated Git plumbing ref (`GitPersistenceAdapter`) storing `.numberone/` events and blobs via `git fast-import` with zero working-tree mutations.
+- **Prompt Trace (`n1 prompt`, `numberone://prompts`)**: Structured capture of prompt input, model inference (thinking), and output persisted into the stream and live Bridge feeds.
+- **Update-Proof CLI Credentials (`~/.numberone/credentials.json`)**: Mode `0o600` shared credential store outside the npm package directory populated by `n1 bridge login` or `n1-bridge login`, surviving every CLI update.
 - **Sync Ledger (`.numberone/sync/ledger.json` / `SyncLedger`)**: Local mapping table tracking `eventId -> RemoteRecordRef` and pulled external hashes (`externalId -> syncedHash`) across Directory, GitHub, and Jira adapters.
 
 ---

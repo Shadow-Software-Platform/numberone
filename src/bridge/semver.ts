@@ -104,11 +104,11 @@ export function getInstalledPackageMetadata(): { name: string; version: string }
     const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown };
     const name = sanitizePackageName(parsed.name) ?? '@shadow-software-platform/numberone';
     const parsedVer = typeof parsed.version === 'string' ? parseSemver(parsed.version) : null;
-    const version = parsedVer ? parsedVer.normalized : '1.2.0';
+    const version = parsedVer ? parsedVer.normalized : '1.3.0';
     cachedPackageMeta = { name, version };
     return cachedPackageMeta;
   } catch {
-    return { name: '@shadow-software-platform/numberone', version: '1.2.0' };
+    return { name: '@shadow-software-platform/numberone', version: '1.3.0' };
   }
 }
 

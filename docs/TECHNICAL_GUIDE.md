@@ -273,6 +273,29 @@ Bridge Crew officers continuously upgrade their rulebooks **without hallucinatio
 - **Jira Cloud & Data Center (`JiraPersistenceAdapter`)**: Formats descriptions in **Atlassian Document Format (`ADF`)**, maps `IssueRecord.kind` and `priority` to native Jira Issue Types and Priorities, tags officer components (`Engineering Officer`, `Security Officer`, `Bridge Officer`), attaches issues to active Agile Sprints (`/rest/agile/1.0/board/{boardId}/sprint`), and pulls external human edits via JQL (`/rest/api/3/search/jql`).
 - **Hardened HTTP Transport (`resilientFetch` in `src/utils/http.ts`)**: Blocks SSRF against RFC 1918 private IPs, loopback, CGNAT, and cloud metadata (`169.254.169.254`), binds credentials strictly to their configured HTTPS origin (`resolveScopedEnvVar`), caps response payloads (`maxResponseBytes`), and retries `429`/`502`/`503`/`504` with `Retry-After` + jittered exponential backoff.
 
+### 3.12 Real-Time Bridge, Compressed Streams & Update-Proof CLI Auth (`src/bridge/`)
+
+Number One ships a built-in local **StreamBridge** (`src/bridge/stream-bridge.ts`) and a remote **Number One Bridge** client (`src/bridge/remote-bridge-sync.ts`, `src/bridge/credentials.ts`) so lessons, prompt traces, agents, subtasks, and Number One release updates propagate across all harnesses and repositories in real time:
+- **Local Multi-Channel Fan-Out**: Combines `0ms` in-process `StreamStore.onAppend()`, owner-only (`0o600`) Unix Domain Socket NDJSON pub/sub (`.numberone/bridge/bridge.sock`), optional loopback HTTP/SSE (`GET /events`, `GET /manifest`, `POST /releases/announce`), and atomically written `0o600` live feeds (`live-lessons.json`, `live-prompts.json`, `live-agents.json`, `live-tasks.json`, `live-updates.json`, `feed.md`).
+- **End-to-End Compressed Bridge Streams & 32 MiB Scaling**: `remote-bridge-sync.ts` negotiates `gzip` / `br` / `deflate` HTTP compression and uses adaptive byte-budget batching (~`1.5 MB` uncompressed per batch, up to `16 MiB` wire / `32 MiB` decompressed payloads) to ship large multi-project streams to `numberone-bridge` with zero HTTP 413 payload errors.
+- **Update-Proof One-Time CLI Login (`n1 bridge login|whoami|logout`)**: Persists revocable host credentials atomically to `~/.numberone/credentials.json` (`0o600`, symlink-protected, outside the npm package directory) via browser approval (`/?cliAuth=XXXX-XXXX` supporting Google OAuth, 1-Click Device Security Keys, or Zero-Cloud Local Auth), headless Portable Device Key (`.n1b-device-key.json`), or Local Email + Password. Survives every `n1` and `n1-bridge` update.
+- **Zero-Config Tenant/Categories & Deduplication (`src/core/tenant.ts`, `n1 bridge deduplicate`)**: Auto-provisions Tenants, Categories (Bridge Groups), and Streams from `.numberone/bridge/manifest.json` (`numberone-bridge-bootstrap/v1`), performs tenant-wide active stream lookup to avoid duplicates, and provides `n1 bridge deduplicate` to merge duplicate Tenants, Categories, Streams, and Lessons on a remote Bridge.
+
+---
+
+### 3.13 Continuous Lesson Consumption, Trigger Reporting & Core Invariants (`src/core/lesson-consumer.ts`, `src/core/lesson-usage.ts`, `src/core/core-lessons.ts`)
+
+- **Core Number One Invariants**: Enforces built-in `L1` critical invariants including `n1-core-test-suites-required-before-release` (*"Never release or deploy features without automated testing suites"*) with fleet-wide propagation (`n1 lesson --propagate-all`, `--propagate-to`, `--save-global`).
+- **Continuous Multi-Source Consumption (`n1 lesson list|watch|status`)**: Continuously aggregates lessons from the active workspace, global `~/.numberone/` store, built-in core lessons, peer workspaces, and remote `numberone-bridge` feeds.
+- **Trigger & Usage Telemetry (`n1 lesson used`, `n1 lesson report`)**: Records whenever a lesson is applied or prevents a dead end (`lesson.applied` events + MCP `report_lesson_used`, `get_lesson_usage_report`, `list_consumed_lessons`, and `numberone://lesson-usage`).
+
+---
+
+### 3.14 Prompt Traces, Subprocess Enrichment & Live Agent/Task Streams (`src/harness/subprocess-*.ts`)
+
+- **Prompt Input, Inference (Thinking) & Output Traces**: `n1 prompt --input ... --inference ... --output ...` (and MCP `record_prompt`) persists structured prompt traces into `.numberone/stream/` and `.numberone/bridge/live-prompts.json` (`numberone://prompts`) for real-time Bridge & `bridge-main-viewer` inspection.
+- **Automatic Subprocess & Starting-Chat Enrichment**: `n1 spawn`, `n1 enrich`, `n1 hook env --intercept`, `NODE_OPTIONS=--import @shadow-software-platform/numberone/preload`, and Claude Code lifecycle hooks (`n1 shims --with-hooks`) automatically inject `$N1_CONTEXT_FILE` / `$N1_BRIEF_FILE` into every spawned subprocess and subagent while streaming live agent lineage (`n1 agents`, `numberone://agents`) and running subtasks (`n1 tasks`, `numberone://task-streams`) directly to remote Bridge on start.
+
 ---
 
 ## 4. Complete Archify Visual Gallery (All 10 Native Diagrams + Advanced Deliverables)

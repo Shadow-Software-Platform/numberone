@@ -17,8 +17,15 @@ Number One stores every workspace occurrence as an immutable, discrete JSON file
 ├── bridge/                     # Mode 0o700 — Real-time harness propagation hub & live feeds
 │   ├── bridge.sock             # Mode 0o600 — Owner-only Unix domain socket (NDJSON)
 │   ├── endpoint.json           # Mode 0o600 — Live bridge discovery (socket/SSE URL + Bearer token)
+│   ├── manifest.json           # Mode 0o600 — SHA-256 sealed Bridge Auto-Provisioning Manifest (v1)
+│   ├── remote-sync.json        # Mode 0o600 — Remote Bridge sync cursor & verified sequence parity
 │   ├── clients/                # Live connected harness presence records (PID + startTicks bound)
+│   ├── context/                # Materialized enrichment bundles for spawned subprocesses & chats
+│   ├── lesson-consumer.json    # Continuous lesson consumer watermark & trigger telemetry
+│   ├── live-agents.json        # Mode 0o600 — Active agent/subagent lineage feed
 │   ├── live-lessons.json       # Mode 0o600 — Atomically synced active Lessons Learned feed
+│   ├── live-prompts.json       # Mode 0o600 — Atomically synced prompt input/inference/output traces
+│   ├── live-tasks.json         # Mode 0o600 — Active subprocess & subtask stream feed
 │   ├── live-updates.json       # Mode 0o600 — Atomically synced Number One release updates feed
 │   └── feed.md                 # Mode 0o600 — Concise Markdown feed for file-based harnesses
 ├── sync/
@@ -43,11 +50,13 @@ Mutable distributed sync metadata (`storageManifest.remotes`) is intentionally e
 
 `StreamBridge` (`src/bridge/stream-bridge.ts`) paired with `StreamTailWatcher` (`src/bridge/stream-tailer.ts`), `ReleaseUpdateMonitor` (`src/bridge/release-monitor.ts`), and `NumberOneMcpServer` (`src/harness/mcp-server.ts`) propagates newly produced **Lessons Learned** (`lesson.captured`, `lesson.verified`, `lesson.applied`, `lesson.superseded`) and **Number One Release Updates** (`release.published`, `release.applied`) to every connected harness immediately as soon as they enter `.numberone/stream/`:
 
-1. **MCP Stdio Push (`n1 mcp`)**: Supports MCP `resources/subscribe` (`numberone://lessons`, `numberone://updates`, `numberone://brief`, `numberone://bridge-status`, `numberone://state`), `logging/setLevel`, `notifications/resources/updated`, and `notifications/message` across independent MCP processes with zero daemon required.
+1. **MCP Stdio Push (`n1 mcp`, 27 Tools & 13 Resources)**: Supports MCP `resources/subscribe` (`numberone://lessons`, `numberone://lesson-usage`, `numberone://prompts`, `numberone://updates`, `numberone://agents`, `numberone://task-streams`, `numberone://enrichment`, `numberone://brief`, `numberone://bridge-status`, `numberone://bridge-manifest`, `numberone://state`), `logging/setLevel`, `notifications/resources/updated`, and `notifications/message` across independent MCP processes with zero daemon required.
 2. **Owner-Only Unix Socket IPC (`bridge.sock`, `0o600`)**: Sub-second NDJSON fan-out with monotonic `sinceSeq` catch-up replay and cursor `ack` frames.
-3. **Optional Loopback HTTP + SSE (`GET /events`, `POST /releases/announce`)**: Standard Server-Sent Events with `Last-Event-ID` catch-up and constant-time Bearer-token authenticated CI/release announcement webhook.
-4. **Live Disk Feeds (`.numberone/bridge/feed.md`, `live-lessons.json`, `live-updates.json`)**: Atomically updated (`0o600`) for file-based and non-MCP harnesses.
-5. **Continuous Release Monitoring**: Polls npm registry, GitHub Releases, or custom/air-gapped `release-manifest.json` feeds with ETag caching, SSRF validation, and idempotent `release.published` recording so connected harnesses receive new Number One versions immediately upon release.
+3. **Optional Loopback HTTP + SSE (`GET /events`, `GET /manifest`, `POST /releases/announce`)**: Standard Server-Sent Events with `Last-Event-ID` catch-up and constant-time Bearer-token authenticated CI/release announcement webhook.
+4. **Live Disk Feeds (`.numberone/bridge/feed.md`, `live-lessons.json`, `live-prompts.json`, `live-agents.json`, `live-tasks.json`, `live-updates.json`)**: Atomically updated (`0o600`) for file-based and non-MCP harnesses.
+5. **Remote `numberone-bridge` Compressed Sync & Update-Proof Auth (`n1 bridge login|push|verify-flow|deduplicate`)**: Uses persistent host credentials (`~/.numberone/credentials.json`, mode `0o600`), compressed HTTP/SSE transport (`gzip`/`br`/`deflate`), adaptive byte-budget batching up to `32 MiB` decompressed payloads, tenant-wide deduplication, and live subprocess/subtask forwarding.
+6. **Continuous Lesson Consumption & Core Invariants (`n1 lesson watch|used|report`)**: Aggregates workspace, global, core (`n1-core-test-suites-required-before-release`), and remote Bridge lessons continuously and records triggered/applied usage telemetry.
+7. **Continuous Release Monitoring**: Polls npm registry, GitHub Releases, or custom/air-gapped `release-manifest.json` feeds with ETag caching, SSRF validation, and idempotent `release.published` recording so connected harnesses receive new Number One versions immediately upon release.
 
 ## 4. Authoritative Precedence Ladder
 
@@ -69,6 +78,10 @@ Mutable distributed sync metadata (`storageManifest.remotes`) is intentionally e
 - **Run health & integrity diagnostics**: `n1 doctor`
 - **Start live watcher**: `n1 watch` (background daemon) or `n1 watch --foreground`
 - **Start real-time Bridge (lessons + Number One release updates)**: `n1 bridge start [--foreground] [--http-port 47101]`
+- **Sign in once to remote `numberone-bridge` (survives all updates)**: `n1 bridge login --bridge-url <url>` (`n1 bridge whoami`, `n1 bridge logout`)
+- **Push, verify, and deduplicate remote Bridge streams**: `n1 bridge push`, `n1 bridge verify-flow --live-probe`, `n1 bridge deduplicate`
+- **Consume lessons continuously & report triggered usage**: `n1 lesson watch`, `n1 lesson used --id <ID>`, `n1 lesson report`
+- **Enrich spawned subprocesses & stream subtasks live to Bridge**: `n1 spawn --push-bridge -- <cmd>`, `eval "$(n1 hook env --intercept)"`
 - **Subscribe a harness/terminal to live lessons & updates**: `n1 bridge subscribe [--topics lessons,updates] [--since-seq 0]`
 - **Check, announce, or safely apply Number One updates**: `n1 bridge check-updates`, `n1 bridge announce-update --version <semver>`, `n1 bridge apply-update [--dry-run]`
 - **Inspect connected harnesses & Bridge status**: `n1 bridge status`

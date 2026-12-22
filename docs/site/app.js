@@ -582,79 +582,130 @@
   ];
 
   // =========================================================================
-  // 5. CLI COMMANDS (ALL 28), MCP PROTOCOL (15 TOOLS / 5 RESOURCES) & MODULES (39)
+  // 5. CLI COMMANDS (n1 & n1-bridge), MCP PROTOCOL (27 TOOLS / 13 RESOURCES) & MODULES (59)
   // =========================================================================
   const CLI_COMMANDS = [
-    { cat: 'Lifecycle & Sensors', cmd: 'n1 attach [path]', desc: 'Initialize .numberone/, chained Git hooks, universal shims, git backfill & baseline file snapshot.' },
-    { cat: 'Lifecycle & Sensors', cmd: 'n1 status', desc: 'Inspect stream tip sequence/hash, daemon PID status, officer KPIs, counts, and sync state.' },
-    { cat: 'Lifecycle & Sensors', cmd: 'n1 doctor', desc: 'Diagnose Node/Git toolchain, local cryptographic stream integrity, watcher daemon, and backend credentials.' },
-    { cat: 'Lifecycle & Sensors', cmd: 'n1 watch [--foreground | stop]', desc: 'Start detached background debounced FS watcher (or stream live events in foreground / stop daemon).' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 attach / init [path]', desc: 'Initialize .numberone/, chained Git hooks, universal shims, Tenant/Categories, Bridge auto-provisioning manifest & baseline snapshot.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 status', desc: 'Inspect stream tip sequence/hash, Tenant/Categories, daemon PID status, officer KPIs, counts, and sync state.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 doctor', desc: 'Diagnose Node/Git toolchain, local cryptographic stream integrity, Bridge manifest, saved credentials, watcher daemon, and adapters.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 watch [--foreground | stop]', desc: 'Start detached background debounced FS watcher (with embedded local StreamBridge) or stop daemon.' },
     { cat: 'Lifecycle & Sensors', cmd: 'n1 reconcile', desc: 'Detect and record offline manual file edits, additions, or deletions made while watcher was stopped.' },
-    { cat: 'Lifecycle & Sensors', cmd: 'n1 exec [--timeout-ms N] -- <cmd...>', desc: 'Execute command with sanitized env, bounded ring buffers, crash capture & automatic Crash -> Fix lesson synthesis.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 exec [--timeout-ms N] -- <cmd...>', desc: 'Execute command with Number One enrichment, agent/task tracking, sanitized env & automatic Crash -> Fix lesson synthesis.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 spawn [--push-bridge] [--intercept] -- <cmd...>', desc: 'Spawn any subprocess enriched with Number One data, forwarding running subtasks & output live to remote Bridge on start.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 enrich [--format markdown|json|env] [--write]', desc: 'Compile or materialize Number One institutional context bundle to enrich any starting chat or subprocess.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 agents / n1 tasks [--status active|all]', desc: 'List tracked agents/subagents with parent-child lineage and correlated subprocess/subagent task streams.' },
+    { cat: 'Lifecycle & Sensors', cmd: 'n1 hook <env|dispatch|install>', desc: 'Export enrichment/interception env (eval "$(n1 hook env --intercept)"), dispatch Claude Code lifecycle hooks, or install hooks.' },
     { cat: 'Lifecycle & Sensors', cmd: 'n1 shell-hook [bash | zsh]', desc: 'Print safe interactive terminal hook for automatic non-zero command failure capture.' },
     { cat: 'Lifecycle & Sensors', cmd: 'n1 ingest <file> [--harness NAME]', desc: 'Ingest Claude Code, Codex, JSONL, JSON, or Markdown AI chat transcripts into stream events.' },
     { cat: 'Replay & Audit', cmd: 'n1 replay [--until-seq N | --until-time ISO]', desc: 'Deterministically rebuild WorkspaceProjection from event #1 (or time-travel to an exact sequence/timestamp).' },
-    { cat: 'Replay & Audit', cmd: 'n1 verify [--local-only]', desc: 'Verify SHA-256 hash chain, CAS fallback blobs, projection snapshotDigest, and remote GitHub/Jira mirrors (exit 0 valid, 2 invalid).' },
+    { cat: 'Replay & Audit', cmd: 'n1 verify [--local-only]', desc: 'Verify SHA-256 hash chain, CAS fallback blobs, projection snapshotDigest, and remote mirrors (exit 0 valid, 2 invalid).' },
     { cat: 'Replay & Audit', cmd: 'n1 documentary [--out FILE]', desc: 'Generate chronological, chapter-structured Workspace Documentary Markdown.' },
-    { cat: 'Replay & Audit', cmd: 'n1 whitepaper <init | sync | verify>', desc: 'Initialize .numberone/whitepaper.json, deterministically sync living evidence blocks from JSON receipts & SoR state, and verify zero-drift SHA-256 proof ledger (exit 0 valid, 2 drift).' },
-    { cat: 'Memory & Authority', cmd: 'n1 brief [--paths p1,p2]', desc: 'Print Number One authoritative System of Record brief (active directives, unresolved crashes, top lessons, dead ends).' },
+    { cat: 'Replay & Audit', cmd: 'n1 whitepaper <init | sync | verify>', desc: 'Initialize .numberone/whitepaper.json, deterministically sync living evidence blocks from JSON receipts & verify zero-drift SHA-256 proof ledger.' },
+    { cat: 'Memory & Authority', cmd: 'n1 brief [--paths p1,p2]', desc: 'Print Number One authoritative System of Record brief (core invariants, active directives, unresolved crashes, top lessons, dead ends).' },
     { cat: 'Memory & Authority', cmd: 'n1 consult --intent "..." [--paths ...]', desc: 'Query ranked lessons learned, dead-ends, unresolved crashes, and active directives.' },
     { cat: 'Memory & Authority', cmd: 'n1 arbitrate --action "..." [--dry-run]', desc: 'Evaluate proposed plan against L1-L4 precedence (exit 0 approve/override, exit 2 blocked).' },
     { cat: 'Memory & Authority', cmd: 'n1 think "<thought>" [--tags ...]', desc: 'Record intermediate AI or human reasoning (chat.thinking) into the stream.' },
+    { cat: 'Memory & Authority', cmd: 'n1 prompt --input "..." [--inference ...] [--output ...]', desc: 'Store structured prompt input, inference (thinking), and output traces into the stream & live Bridge feed.' },
+    { cat: 'Memory & Authority', cmd: 'n1 prompts [--limit N]', desc: 'List stored prompt traces (input, inference, output) from the stream.' },
     { cat: 'Memory & Authority', cmd: 'n1 dead-end --approach "..." --reason "..."', desc: 'Record a failed approach (attempt.failed) so future sessions never repeat it.' },
-    { cat: 'Memory & Authority', cmd: 'n1 lesson --title "..." --resolution "..."', desc: 'Capture a durable LessonRecord with problem, root-cause, resolution, prevention rule, and error signatures.' },
+    { cat: 'Memory & Authority', cmd: 'n1 lesson --title "..." [--propagate-all] [--save-global]', desc: 'Capture a durable LessonRecord with optional fleet-wide propagation across workspaces.' },
+    { cat: 'Memory & Authority', cmd: 'n1 lesson <used | report | list | watch | status>', desc: 'Continuously consume workspace/global/core/Bridge lessons and report triggered/applied lesson usage telemetry.' },
     { cat: 'Memory & Authority', cmd: 'n1 decision --title "..." --decision "..."', desc: 'Record an Architecture or Process Decision Record (ADR) with rationale and rejected alternatives.' },
     { cat: 'Memory & Authority', cmd: 'n1 directive --title "..." --directive "..."', desc: 'Issue an authoritative advisory, mandatory, or blocking directive with optional --forbid / --require patterns.' },
-    { cat: 'Memory & Authority', cmd: 'n1 issue [open | resolve]', desc: 'List, open, or resolve Scrum work items synced across .numberone, Directory, GitHub Projects v2, and Jira.' },
-    { cat: 'Memory & Authority', cmd: 'n1 record --type <EventType> --summary "..."', desc: 'Append any of the 49 typed atomic StreamEvents directly with validated JSON --payload.' },
+    { cat: 'Memory & Authority', cmd: 'n1 issue [open | resolve]', desc: 'List, open, or resolve Scrum work items synced across .numberone, Directory, GitHub Issues (issue.*-only), and Jira.' },
+    { cat: 'Memory & Authority', cmd: 'n1 record --type <EventType> --summary "..."', desc: 'Append any of the 51 typed atomic StreamEvents directly with validated JSON --payload.' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 party --topic "..." [--officers ...]', desc: 'Convene 3-round BMAD Party Mode roundtable with challenge verification, decision matrix & remediation plan (exit 0 consensus, 2 veto).' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 officer <engineering|security|bridge>', desc: 'Run a single specialist officer assessment and record officer.kpi.measured.' },
     { cat: 'Bridge Crew & Sync', cmd: 'n1 evolve [--file F | audit ROLE | revert ROLE ID]', desc: 'Submit KPI-proven practice update (delta > 0), audit KPI regressions, or revert an evolved practice.' },
-    { cat: 'Bridge Crew & Sync', cmd: 'n1 sync [push | pull | both]', desc: 'Synchronize distributed Scrum state bidirectionally with Directory, GitHub Issues/Projects v2, and Jira.' },
-    { cat: 'Bridge Crew & Sync', cmd: 'n1 shims', desc: 'Install or refresh idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json harness shims.' },
-    { cat: 'Bridge Crew & Sync', cmd: 'n1 mcp', desc: 'Launch hardened stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources, strict L4 privilege boundary).' }
+    { cat: 'Bridge Crew & Sync', cmd: 'n1 sync [push | pull | both]', desc: 'Sync stream natively to Git (refs/numberone/stream) and Scrum issue.* items bidirectionally with Directory, GitHub Projects v2, and Jira.' },
+    { cat: 'Bridge Crew & Sync', cmd: 'n1 shims [--with-hooks]', desc: 'Install or refresh idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot, .mcp.json & .claude/settings.json hooks.' },
+    { cat: 'Bridge Crew & Sync', cmd: 'n1 mcp', desc: 'Launch hardened stdio JSON-RPC 2.0 MCP server (27 tools, 13 resources, real-time push subscriptions, L4 boundary).' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1 tenant <show|set|create|list|use|manifest>', desc: 'Manage workspace & reusable ~/.numberone/profile.json Tenants and SHA-256 sealed .numberone/bridge/manifest.json.' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1 category <list|add|remove|set-primary>', desc: 'Manage workspace & profile Categories (1:1 Number One Bridge Groups).' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1 bridge <start|stop|status|subscribe>', desc: 'Manage local real-time StreamBridge daemon (0o600 Unix socket, loopback SSE, live feeds) and subscribe to lessons & updates.' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1 bridge <check-updates|announce-update|apply-update>', desc: 'Poll npm/GitHub/custom release feeds, announce releases, and safely apply updates (--ignore-scripts).' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1 bridge <login|whoami|logout>', desc: 'Sign in once via browser (Google / Device Key / Local) or key-file to ~/.numberone/credentials.json (survives all CLI updates).' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1 bridge <push|verify-flow|deduplicate>', desc: 'Auto-provision Tenants/Groups/Repos, ship compressed batches (32 MiB scaling), verify REST+SSE parity, and merge duplicates.' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1-bridge <setup|serve|login|whoami|logout>', desc: 'Configure zero-cloud local auth (scrypt + Device Security Keys), run Bridge + bridge-main-viewer (:8080), and manage CLI logins.' },
+    { cat: 'Bridge & Remote Sync', cmd: 'n1-bridge <viewer|service|connect|connect-antigravity>', desc: 'Launch Linux/Windows CLI HUD or proxy viewer, print systemd/WinSW/CF manifests, or stream workspaces & Antigravity chats.' }
   ];
 
   const MCP_TOOLS = [
-    { name: 'get_authoritative_brief', guard: 'Read-Only', desc: 'Returns the authoritative System of Record brief (active directives, unresolved crashes, verified lessons, and recent decisions).' },
+    { name: 'get_authoritative_brief', guard: 'Read-Only', desc: 'Returns the authoritative System of Record brief (core invariants, active directives, unresolved crashes, verified lessons, and recent decisions).' },
     { name: 'consult_number_one', guard: 'Read-Only', desc: 'Scores and returns relevant LessonRecords, dead-end failedAttempts, active directives, and unresolved crashes for an intent or path.' },
     { name: 'arbitrate_action', guard: 'L1-L4 Gate', desc: 'Evaluates a proposed action against L1-L4 precedence with affirmative-clause negation stripping, raw command matching, and ReDoS-safe pattern checks.' },
     { name: 'record_stream_event', guard: 'L4 Restricted', desc: 'Appends strictly non-privileged telemetry (chat.turn, chat.thinking, attempt.failed, issue.opened, issue.updated, decision.recorded).' },
-    { name: 'capture_lesson', guard: 'L4 Memory Write', desc: 'Records a structured unverified LessonRecord attributed to ai-agent with root cause, resolution, preventionRule, and errorSignatures.' },
+    { name: 'record_prompt', guard: 'Prompt Trace', desc: 'Stores structured prompt input, inference (thinking), and output traces into the stream and live-prompts.json for Bridge consumption.' },
+    { name: 'capture_lesson', guard: 'L4 Memory Write', desc: 'Records a structured LessonRecord attributed to ai-agent with root cause, resolution, preventionRule, and errorSignatures.' },
+    { name: 'report_lesson_used', guard: 'Usage Telemetry', desc: 'Reports that a consumed lesson was applied or prevented a dead end, recording lesson.applied telemetry to the stream.' },
+    { name: 'get_lesson_usage_report', guard: 'Read-Only', desc: 'Returns aggregated lesson trigger counts, outcomes, surfaces, and source breakdown across the workspace.' },
+    { name: 'list_consumed_lessons', guard: 'Read-Only', desc: 'Lists all continuously consumed lessons merged from workspace, global, core invariants, and remote Bridge sources.' },
     { name: 'issue_directive', guard: 'L4 Advisory Cap', desc: 'Issues a scoped directive over MCP strictly capped at severity="advisory" (mandatory/blocking L2 requires operator CLI or Crew veto).' },
     { name: 'replay_workspace_state', guard: 'Read-Only', desc: 'Deterministically replays WorkspaceProjection up to current head or an optional untilSeq / untilTimestamp.' },
     { name: 'get_documentary', guard: 'Read-Only', desc: 'Compiles and returns the chronological chaptered Workspace Documentary narrative.' },
     { name: 'assemble_crew', guard: 'BMAD Party Mode', desc: 'Convenes Engineering, Security, and Bridge Officers for a 3-round evidence-backed audit, decision matrix, and ranked remediation plan.' },
     { name: 'propose_officer_evolution', guard: 'No Shell Exec', desc: 'Evaluates a candidate practice via counterfactual virtual-file replay with allowCommandExecution unconditionally locked to false.' },
-    { name: 'sync_persistence', guard: 'Scrum Sync', desc: 'Runs bidirectional push/pull synchronization across configured Directory, GitHub Projects v2, and Jira adapters.' },
+    { name: 'sync_persistence', guard: 'Scrum & Git Sync', desc: 'Runs bidirectional push/pull synchronization across native Git stream ref, Directory, GitHub Issues/Projects v2, and Jira adapters.' },
     { name: 'verify_integrity', guard: 'Audit', desc: 'Verifies local SHA-256 hash chain, CAS fallback blobs, snapshotDigest, and optional remote mirror parity.' },
     { name: 'init_whitepaper', guard: 'L4 No Overwrite', desc: 'Initializes .numberone/whitepaper.json by discovering workspace markdown whitepapers and JSON proof receipts (overwrite disabled over MCP).' },
     { name: 'sync_whitepaper', guard: 'Evidence Sync', desc: 'Deterministically synchronizes living-whitepaper evidence blocks from executed JSON receipts & SoR state and reseals the SHA-256 ledger manifest.' },
-    { name: 'verify_whitepaper', guard: 'Zero-Drift Gate', desc: 'Verifies zero single-character drift across living whitepaper blocks, claim assertions, receipts, SoR telemetry, and SHA-256 ledger manifest.' }
+    { name: 'verify_whitepaper', guard: 'Zero-Drift Gate', desc: 'Verifies zero single-character drift across living whitepaper blocks, claim assertions, receipts, SoR telemetry, and SHA-256 ledger manifest.' },
+    { name: 'get_bridge_status', guard: 'Read-Only', desc: 'Returns live local StreamBridge endpoints, connected harness presence, remote Bridge sync status, and pending updates.' },
+    { name: 'poll_bridge_updates', guard: 'Read-Only', desc: 'Polls newly arrived Bridge events (lessons, prompts, agents, tasks, release updates) since a monotonic sequence number.' },
+    { name: 'check_numberone_updates', guard: 'Update Check', desc: 'Checks npm/GitHub/custom release feeds for newer Number One versions with ETag caching and air-gap enforcement.' },
+    { name: 'get_bridge_manifest', guard: 'Read-Only', desc: 'Returns the SHA-256 sealed .numberone/bridge/manifest.json declaring Tenant, Categories, and Stream registration.' },
+    { name: 'get_enrichment_context', guard: 'Read-Only', desc: 'Compiles authoritative Number One enrichment context for a starting chat, subagent, or spawned subprocess.' },
+    { name: 'register_agent', guard: 'Agent Lineage', desc: 'Registers a chat, subagent, or worker process with parent-child lineage into the stream and live-agents.json.' },
+    { name: 'emit_task_stream_event', guard: 'Task Telemetry', desc: 'Emits correlated subtask/subprocess progress events and forwards running subtasks live to remote Bridge.' },
+    { name: 'list_agents_and_tasks', guard: 'Read-Only', desc: 'Lists active and historical agents, subagents, and correlated task streams tracked in the workspace.' }
   ];
 
   const MCP_RESOURCES = [
     { uri: 'numberone://brief', mime: 'text/markdown', desc: 'Authoritative System of Record Markdown brief for immediate AI session grounding.' },
     { uri: 'numberone://state', mime: 'application/json', desc: 'Full deterministic WorkspaceProjection JSON snapshot verified by snapshotDigest.' },
     { uri: 'numberone://documentary', mime: 'text/markdown', desc: 'Chronological, chaptered Workspace Documentary compiled from all atomic stream events.' },
-    { uri: 'numberone://lessons', mime: 'application/json', desc: 'Complete array of structured LessonRecords and prevention rules captured in the workspace.' },
+    { uri: 'numberone://lessons', mime: 'application/json', desc: 'Subscribable live feed of structured LessonRecords and prevention rules across workspace, global, core, and Bridge.' },
+    { uri: 'numberone://lesson-usage', mime: 'application/json', desc: 'Subscribable telemetry of triggered and applied lessons reported across harnesses.' },
+    { uri: 'numberone://prompts', mime: 'application/json', desc: 'Subscribable live feed of stored prompt input, inference (thinking), and output traces.' },
+    { uri: 'numberone://updates', mime: 'application/json', desc: 'Subscribable feed of newly published and applied Number One release updates.' },
+    { uri: 'numberone://agents', mime: 'application/json', desc: 'Subscribable registry of active chats, subagents, and parent-child lineage.' },
+    { uri: 'numberone://task-streams', mime: 'application/json', desc: 'Subscribable live feed of running and completed subprocess and subagent task streams.' },
+    { uri: 'numberone://enrichment', mime: 'text/markdown', desc: 'Compiled enrichment bundle injected into starting chats and spawned subprocesses.' },
+    { uri: 'numberone://bridge-status', mime: 'application/json', desc: 'Live local StreamBridge endpoints, connected harnesses, and remote Bridge sync parity.' },
+    { uri: 'numberone://bridge-manifest', mime: 'application/json', desc: 'SHA-256 sealed numberone-bridge-bootstrap/v1 Tenant, Categories, and Stream manifest.' },
     { uri: 'numberone://whitepaper-status', mime: 'application/json', desc: 'Live zero-drift verification report for the workspace living whitepaper and sealed SHA-256 proof ledger.' }
   ];
 
   const CODE_MODULES = [
-    { group: 'core', path: 'src/core/types.ts', symbol: 'EVENT_TYPES, StreamEvent, WorkspaceProjection, NumberOneConfig', desc: '49 typed atomic event schemas, Zod runtime validators, projection entities, and configuration interfaces.' },
+    { group: 'bridge', path: 'src/bridge/stream-bridge.ts', symbol: 'StreamBridge', desc: 'Local real-time fan-out hub (in-process, 0o600 Unix socket NDJSON, loopback SSE, /manifest, and 0o600 live feeds).' },
+    { group: 'bridge', path: 'src/bridge/stream-tailer.ts', symbol: 'StreamTailWatcher', desc: 'Cross-process stream tailer combining onAppend, fs.watch, polling, monotonic seq dedup, and SHA-256 verification.' },
+    { group: 'bridge', path: 'src/bridge/bridge-client.ts', symbol: 'BridgeClient', desc: 'Multi-transport Bridge subscriber (auto / socket / sse / direct) with monotonic cursor catch-up.' },
+    { group: 'bridge', path: 'src/bridge/daemon.ts', symbol: 'BridgeDaemonManager', desc: 'Detached background StreamBridge daemon manager bound to PID + /proc start ticks.' },
+    { group: 'bridge', path: 'src/bridge/credentials.ts', symbol: 'loadBridgeCredentials, loginToBridge, logoutFromBridge', desc: 'Update-proof host credentials in ~/.numberone/credentials.json (0o600), browser/key-file/local login & remote revocation.' },
+    { group: 'bridge', path: 'src/bridge/remote-bridge-sync.ts', symbol: 'pushWorkspaceToBridge, verifyBridgeFlow, deduplicateBridge', desc: 'Compressed remote sync (gzip/br/deflate, adaptive 32 MiB scaling), tenant-wide lookup, REST+SSE verify & deduplication.' },
+    { group: 'bridge', path: 'src/bridge/release-monitor.ts', symbol: 'ReleaseUpdateMonitor, checkForNumberOneUpdates, applyNumberOneUpdate', desc: 'npm/GitHub/custom release polling with ETag caching, SSRF guard & safe --ignore-scripts upgrade.' },
+    { group: 'bridge', path: 'src/bridge/presence.ts', symbol: 'BridgePresenceRegistry', desc: 'Tracks live connected harnesses in .numberone/bridge/clients/ with PID liveness pruning.' },
+    { group: 'bridge', path: 'src/bridge/semver.ts', symbol: 'parseSemver, compareSemver', desc: 'Linear-time SemVer 2.0.0 parser and prerelease-aware comparator.' },
+    { group: 'bridge', path: 'src/bridge/types.ts', symbol: 'BridgeEventEnvelope, BridgeManifest', desc: 'Bridge wire envelopes, live feed schemas, and auto-provisioning manifest contracts.' },
+    { group: 'core', path: 'src/core/types.ts', symbol: 'EVENT_TYPES, StreamEvent, WorkspaceProjection, NumberOneConfig', desc: '51 typed atomic event schemas, Zod runtime validators, projection entities, and configuration interfaces.' },
     { group: 'core', path: 'src/core/ulid.ts', symbol: 'generateUlid(now?)', desc: 'Monotonic 26-char Crockford Base32 ULID generator (48-bit ms timestamp + 80-bit CSPRNG entropy).' },
     { group: 'core', path: 'src/core/hash.ts', symbol: 'canonicalJson, sha256Hex, hashObject, GENESIS_HASH', desc: 'Deterministic sorted-key JSON serialization (prototype-key & sparse-array safe) and SHA-256 hashing.' },
     { group: 'core', path: 'src/core/stream-store.ts', symbol: 'StreamStore', desc: 'Append-only SHA-256 event store (0o700/0o600), CAS blobs, advisory locking, fsync durability, and chain verifier.' },
     { group: 'core', path: 'src/core/replay-engine.ts', symbol: 'ReplayEngine, applyEventToProjection, computeProjectionDigest', desc: 'Pure functional fold reconstructing WorkspaceProjection with snapshotDigest cache verification and time-travel.' },
     { group: 'core', path: 'src/core/lesson-engine.ts', symbol: 'LessonEngine', desc: 'Multi-signal lesson relevance scorer, dead-end matcher, and automatic crash-to-fix lesson correlator.' },
+    { group: 'core', path: 'src/core/core-lessons.ts', symbol: 'CORE_NUMBERONE_LESSONS, ensureCoreLessons', desc: 'Built-in L1 critical invariants including mandatory automated testing suites before release.' },
+    { group: 'core', path: 'src/core/lesson-consumer.ts', symbol: 'ContinuousLessonConsumer', desc: 'Continuously aggregates workspace, global, core, peer, and remote Bridge lessons across harnesses.' },
+    { group: 'core', path: 'src/core/lesson-usage.ts', symbol: 'reportLessonUsed, buildLessonUsageReport', desc: 'Records and summarizes triggered/applied lesson telemetry (lesson.applied) across surfaces.' },
+    { group: 'core', path: 'src/core/tenant.ts', symbol: 'resolveTenantConfig, buildBridgeManifest', desc: 'Deterministic multi-tier Tenant/Categories resolution and SHA-256 sealed Bridge manifest generation.' },
+    { group: 'core', path: 'src/core/tenant-wizard.ts', symbol: 'runTenantSetupWizard', desc: 'Interactive CLI setup wizard for workspace Tenants, Categories, and Bridge profiles.' },
     { group: 'core', path: 'src/core/authority-engine.ts', symbol: 'AuthorityEngine, extractAffirmativeClauses', desc: 'Four-tier L1-L4 precedence arbitrator with affirmative-clause negation filtering, raw command checks, and ReDoS-safe patterns.' },
     { group: 'core', path: 'src/core/documentary.ts', symbol: 'buildWorkspaceDocumentary', desc: 'Compiles chronological session chapters into a human-readable engineering documentary.' },
     { group: 'core', path: 'src/core/whitepaper.ts', symbol: 'initWhitepaperConfig, syncLivingWhitepaper, verifyLivingWhitepaper', desc: 'Deterministic Living Whitepaper evidence sync, strict claim evaluation, and SHA-256 proof ledger sealing.' },
     { group: 'persistence', path: 'src/persistence/types.ts', symbol: 'PersistenceAdapter, SyncLedger & DistributedIntegrityReport', desc: 'Distributed persistence adapter, sync ledger, and cross-backend integrity contracts.' },
-    { group: 'persistence', path: 'src/persistence/fabric.ts', symbol: 'PersistenceFabric', desc: 'Coordinates idempotent push/pull Scrum sync and distributed integrity checks across all adapters.' },
+    { group: 'persistence', path: 'src/persistence/fabric.ts', symbol: 'PersistenceFabric', desc: 'Coordinates idempotent push/pull Scrum & Git stream sync and distributed integrity checks across all adapters.' },
+    { group: 'persistence', path: 'src/persistence/git-adapter.ts', symbol: 'GitPersistenceAdapter', desc: 'Persists full .numberone/ stream and blobs natively on refs/numberone/stream via git fast-import (zero working-tree mutations).' },
     { group: 'persistence', path: 'src/persistence/directory-adapter.ts', symbol: 'DirectoryPersistenceAdapter', desc: 'Air-gapped local, NFS, or Git-worktree Scrum/Kanban board adapter.' },
-    { group: 'persistence', path: 'src/persistence/github-adapter.ts', symbol: 'GitHubPersistenceAdapter', desc: 'GitHub Issues + Projects v2 GraphQL + GHES adapter with lossless HTML5-safe <!-- numberone:event --> footers.' },
+    { group: 'persistence', path: 'src/persistence/github-adapter.ts', symbol: 'GitHubPersistenceAdapter', desc: 'GitHub Issues (issue.*-only by default, 65,536-char body cap) + Projects v2 GraphQL + GHES adapter.' },
     { group: 'persistence', path: 'src/persistence/jira-adapter.ts', symbol: 'JiraPersistenceAdapter', desc: 'Jira Cloud & Data Center REST v3 adapter with ADF rich text, Agile Sprints, and JQL search.' },
     { group: 'watchers', path: 'src/watchers/fs-watcher.ts', symbol: 'WorkspaceFsWatcher', desc: 'Debounced live filesystem watcher, unified diff generator, CAS snapshotting, and offline reconcile.' },
     { group: 'watchers', path: 'src/watchers/daemon.ts', symbol: 'WatcherDaemonManager', desc: 'Detached daemon lifecycle manager binding PIDs to /proc/<pid>/stat field-22 start ticks.' },
@@ -669,18 +720,22 @@
     { group: 'crew', path: 'src/crew/bridge-officer.ts', symbol: 'BridgeOfficer', desc: 'Audits automated tests, stream pass rate, CI triggers, release automation, typecheck gates, and rollback scripts.' },
     { group: 'crew', path: 'src/crew/evolution-engine.ts', symbol: 'KnowledgeEvolutionEngine', desc: 'Promotes candidate officer practices ONLY when counterfactual or empirical proof shows KPI delta > 0.' },
     { group: 'crew', path: 'src/crew/llm-provider.ts', symbol: 'PluggableLlmProvider', desc: 'Optional validated OpenAI-compatible, Anthropic, Gemini, or self-hosted vLLM/Ollama provider adapter.' },
-    { group: 'harness', path: 'src/harness/number-one.ts', symbol: 'NumberOneAgent', desc: 'Unified programmatic facade orchestrating stream, replay, authority, whitepaper, crew, watchers, and persistence.' },
-    { group: 'harness', path: 'src/harness/mcp-server.ts', symbol: 'NumberOneMcpServer', desc: 'Zero-dependency stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources, 2 MB pre-decode cap, L4 boundary).' },
-    { group: 'harness', path: 'src/harness/shims.ts', symbol: 'installHarnessShims', desc: 'Idempotently injects marker-fenced SoR instructions into AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json.' },
+    { group: 'harness', path: 'src/harness/number-one.ts', symbol: 'NumberOneAgent', desc: 'Unified programmatic facade orchestrating stream, replay, authority, whitepaper, bridge, crew, watchers, and persistence.' },
+    { group: 'harness', path: 'src/harness/mcp-server.ts', symbol: 'NumberOneMcpServer', desc: 'Zero-dependency stdio JSON-RPC 2.0 MCP server (27 tools, 13 resources, real-time push subscriptions, L4 boundary).' },
+    { group: 'harness', path: 'src/harness/shims.ts', symbol: 'installHarnessShims', desc: 'Idempotently injects marker-fenced SoR instructions into AGENTS.md, CLAUDE.md, Cursor, Copilot, .mcp.json & .claude/settings.json.' },
+    { group: 'harness', path: 'src/harness/lesson-propagation.ts', symbol: 'propagateLessonsToWorkspaces', desc: 'Propagates verified & core lessons across workspace fleets and global ~/.numberone/ storage.' },
+    { group: 'harness', path: 'src/harness/subprocess-bridge.ts', symbol: 'spawnEnrichedSubprocess, compileEnrichmentBundle', desc: 'Enriches spawned subprocesses & starting chats and forwards live subtasks to remote Bridge on start.' },
+    { group: 'harness', path: 'src/harness/subprocess-interceptor.ts', symbol: 'generateInterceptionEnv, dispatchHarnessHook', desc: 'Transparent shell interception env and Claude Code SessionStart/SubagentStart/SubagentStop lifecycle dispatcher.' },
+    { group: 'harness', path: 'src/harness/subprocess-preload.ts', symbol: '@shadow-software-platform/numberone/preload', desc: 'Zero-code Node.js ESM preload hook for automatic subprocess enrichment via NODE_OPTIONS=--import.' },
     { group: 'utils', path: 'src/utils/redactor.ts', symbol: 'redactSecrets, redactObjectDeep, buildSanitizedChildEnv', desc: 'Linear-time O(n) secret token scrubber, Slack webhook scanner, prototype-key guard, and env sanitizer.' },
     { group: 'utils', path: 'src/utils/safe-regex.ts', symbol: 'validateRegexSafety, testSafeRegex, matchGlobLinear', desc: 'Static ReDoS detector rejecting nested quantifiers/alternations/backreferences plus O(N*M) linear glob matcher.' },
-    { group: 'utils', path: 'src/utils/http.ts', symbol: 'validateHttpUrl, isTrustedHostForAmbientToken, resilientFetch', desc: 'IPv4/IPv6 SSRF blocker, host-bound credential resolver, streaming body timeouts, and jittered retries.' },
+    { group: 'utils', path: 'src/utils/http.ts', symbol: 'validateHttpUrl, isTrustedHostForAmbientToken, resilientFetch', desc: 'IPv4/IPv6 SSRF blocker, host-bound credential resolver, streaming body timeouts, compression & jittered retries.' },
     { group: 'utils', path: 'src/utils/lock.ts', symbol: 'withFileLockSync, withFileLockAsync, readProcStartTicks', desc: 'Cross-process advisory locking via linkSync/O_EXCL, Atomics.wait sleep, and single-FD /proc zombie/tick checks.' },
     { group: 'utils', path: 'src/utils/fs-helpers.ts', symbol: 'atomicWriteFileSync, isPathConfinedToRoot, readTextFileSafe', desc: 'Atomic temp+fsync+rename writes, dangling-symlink-safe root confinement, and O_NOFOLLOW reads.' },
     { group: 'utils', path: 'src/utils/diff.ts', symbol: 'computeUnifiedDiff', desc: 'Bounded line-level unified diff generator for workspace file modifications.' },
     { group: 'utils', path: 'src/utils/ignore.ts', symbol: 'WorkspaceIgnore', desc: 'Linear-time .gitignore and .numberone workspace path exclusion filter.' },
-    { group: 'cli', path: 'src/cli.ts', symbol: 'parseCliArgs, runCli', desc: '28-subcommand POSIX CLI supporting human output and machine-readable --json envelopes.' },
-    { group: 'cli', path: 'src/index.ts', symbol: 'Public ESM Library Entrypoint', desc: 'Re-exports NumberOneAgent, engines, living whitepaper, officers, adapters, watchers, and utilities.' }
+    { group: 'cli', path: 'src/cli.ts', symbol: 'parseCliArgs, runCli', desc: '50+ subcommand POSIX CLI supporting human output and machine-readable --json envelopes.' },
+    { group: 'cli', path: 'src/index.ts', symbol: 'Public ESM Library Entrypoint', desc: 'Re-exports NumberOneAgent, Bridge sync/credentials, engines, living whitepaper, officers, adapters, watchers, and utilities.' }
   ];
 
   // =========================================================================
@@ -740,7 +795,14 @@
     { term: 'L4 Privilege Boundary', cat: 'Security', def: 'MCP server enforcement blocking AI clients from forging privileged L1-L3 directives, officer promotions, or shell benchmarks.' },
     { term: 'Lesson Learned (LessonRecord)', cat: 'Memory', def: 'Structured record of problem, rootCause, failedApproaches, resolution, preventionRule, and errorSignatures.' },
     { term: 'Living Whitepaper (n1 whitepaper)', cat: 'Cryptography', def: 'Deterministic evidence-sync and zero-drift SHA-256 proof ledger engine keeping markdown whitepapers locked to executed JSON receipts and live SoR telemetry.' },
-    { term: 'MCP (Model Context Protocol)', cat: 'Protocols', def: 'Open standard connecting AI harnesses to Number One 15 tools and 5 numberone:// resources over stdio.' },
+    { term: 'MCP (Model Context Protocol)', cat: 'Protocols', def: 'Open standard (2024-11-05) connecting AI harnesses to Number One 27 tools and 13 subscribable numberone:// resources over stdio.' },
+    { term: 'Adaptive Byte-Budget Batching', cat: 'Event Sourcing', def: 'Remote Bridge sync batching (~1.5 MB uncompressed per request) paired with gzip/br/deflate compression scaling up to 32 MiB decompressed payloads.' },
+    { term: 'Bridge Auto-Provisioning Manifest', cat: 'Persistence', def: 'SHA-256 sealed .numberone/bridge/manifest.json (numberone-bridge-bootstrap/v1) declaring Tenant, Categories, and Stream registration for zero-config Bridge setup.' },
+    { term: 'Continuous Lesson Consumption', cat: 'Memory', def: 'Real-time multi-source lesson aggregation (workspace, global, core invariants, Bridge) paired with n1 lesson used/report trigger telemetry.' },
+    { term: 'Device Security Keys (ECDSA P-256)', cat: 'Security', def: '1-click Bridge authentication via non-extractable WebCrypto browser keys (IndexedDB) or downloadable Portable Key Files (.n1b-device-key.json).' },
+    { term: 'Native Git Stream Ref (refs/numberone/stream)', cat: 'Persistence', def: 'Dedicated Git plumbing ref populated via git fast-import storing .numberone/ events and blobs with zero working-tree mutations.' },
+    { term: 'Prompt Trace (n1 prompt)', cat: 'Memory', def: 'Structured capture of prompt input, inference (thinking), and output persisted into the stream and live Bridge feeds (numberone://prompts).' },
+    { term: 'Update-Proof CLI Credentials', cat: 'Security', def: 'Mode 0o600 shared ~/.numberone/credentials.json populated by n1 bridge login / n1-bridge login, surviving every CLI upgrade.' },
     { term: 'O_NOFOLLOW', cat: 'POSIX', def: 'POSIX open(2) flag rejecting symbolic links at the target path to prevent symlink-swap TOCTOU escapes.' },
     { term: 'PID Start Ticks (/proc/<pid>/stat)', cat: 'POSIX', def: 'Linux kernel clock-tick timestamp (field 22) bound to daemon.pid and lockfiles to prevent recycled-PID collisions.' },
     { term: 'Prototype Pollution', cat: 'Security', def: 'JavaScript object injection (__proto__, constructor, prototype) blocked globally by isSafeRecordKey.' },
@@ -1364,7 +1426,7 @@
   }
 
   if (cliPillsEl) {
-    ['all', 'Lifecycle & Sensors', 'Replay & Audit', 'Memory & Authority', 'Bridge Crew & Sync'].forEach(function (cat) {
+    ['all', 'Lifecycle & Sensors', 'Replay & Audit', 'Memory & Authority', 'Bridge Crew & Sync', 'Bridge & Remote Sync'].forEach(function (cat) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'filter-pill' + (cat === activeCliCat ? ' active' : '');
@@ -1472,7 +1534,7 @@
   }
 
   if (codePillsEl) {
-    ['all', 'core', 'persistence', 'watchers', 'crew', 'harness', 'utils', 'cli'].forEach(function (grp) {
+    ['all', 'bridge', 'core', 'persistence', 'watchers', 'crew', 'harness', 'utils', 'cli'].forEach(function (grp) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'filter-pill' + (grp === activeCodeGroup ? ' active' : '');

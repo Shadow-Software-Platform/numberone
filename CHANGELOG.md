@@ -6,7 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Added
+- **Automated Zero-Secret OIDC npm Release Pipeline (`.github/workflows/release.yml`, `scripts/release.mjs`)**:
+  - Wired GitHub `release: [published]` events alongside `v*.*.*` tag pushes and `workflow_dispatch` so every published GitHub Release or semver tag automatically publishes `@shadow-software-platform/numberone` to npm via OIDC Trusted Publishing with SLSA provenance (zero long-lived `NPM_TOKEN` secrets).
+  - Added deterministic `npm run release:prepare` (`scripts/release.mjs`) to validate semver bumps, promote `CHANGELOG.md` `[Unreleased]` sections, and synchronize `package.json`, `package-lock.json`, and CLI/SemVer fallback versions in lockstep.
+- **Compressed Bridge Streams, Adaptive Byte-Budget Batching & 32 MiB Scaling (`src/bridge/remote-bridge-sync.ts`, `src/utils/http.ts`)**:
+  - Added transparent request/response compression (`gzip` / `br` / `deflate`) and adaptive byte-budget event batching when shipping `.numberone/` streams to remote `numberone-bridge` instances, scaling cleanly up to `32 MiB` decompressed payloads (`16 MiB` wire ceiling) without HTTP 413 failures.
+- **Continuous Lesson Consumption & Triggered Lesson Usage Reporting (`src/core/lesson-consumer.ts`, `src/core/lesson-usage.ts`, `src/core/core-lessons.ts`, `src/harness/lesson-propagation.ts`)**:
+  - Codified the mandatory automated testing suites core invariant (`n1-core-test-suites-required-before-release`) with fleet-wide propagation (`--propagate-all`, `--propagate-to`, `--save-global`).
+  - Added continuous lesson consumption (`n1 lesson list|watch|status`) across workspace, global, core, and remote Bridge sources, plus triggered/applied lesson usage telemetry (`n1 lesson used --id <ID>`, `n1 lesson report`, MCP `report_lesson_used`, `get_lesson_usage_report`, `list_consumed_lessons`, and `numberone://lesson-usage`).
+- **Prompt Input, Inference (Thinking) & Output Traces (`n1 prompt`, `n1 prompts`, `record_prompt`, `numberone://prompts`)**:
+  - Added structured prompt trace capture (input prompt, model inference/thinking, and final output) persisted into `.numberone/stream/` and mirrored into `.numberone/bridge/live-prompts.json` for real-time Bridge consumption.
+- **Subprocess & Chat Enrichment, Agent Lineage & Live Subtask Bridge Forwarding (`src/harness/subprocess-bridge.ts`, `subprocess-interceptor.ts`, `subprocess-preload.ts`)**:
+  - Added `n1 spawn`, `n1 enrich`, `n1 agents`, `n1 tasks`, `n1 hook <env|dispatch|install>`, and the `@shadow-software-platform/numberone/preload` ESM hook so every spawned subprocess and starting chat is automatically enriched with Number One context and forwards running subtasks/subprocesses live to remote Bridge on start.
+  - Added MCP tools `get_enrichment_context`, `register_agent`, `emit_task_stream_event`, `list_agents_and_tasks` and resources `numberone://agents`, `numberone://task-streams`, `numberone://enrichment` (27 MCP tools, 13 resources total).
+- **Native Git Stream Persistence & Hardened GitHub Issues Sync (`src/persistence/git-adapter.ts`, `src/persistence/github-adapter.ts`)**:
+  - Added `GitPersistenceAdapter` persisting the full `.numberone/` stream and blobs natively into Git (`refs/numberone/stream`) via `git fast-import` with zero working-tree mutations and 1,000-event sharding.
+  - Restricted `GitHubPersistenceAdapter` to `issue.*` events by default (`issueSyncMode: 'issues-only'`) and enforced GitHub's `65,536`-character issue body limit with automatic CAS blob fallback.
+- **Bridge Tenant/Category/Stream/Lesson Deduplication (`n1 bridge deduplicate`)**:
+  - Added tenant-wide active stream lookups to prevent duplicate registrations and `n1 bridge deduplicate` to detect and merge duplicate Tenants, Categories, Streams, and Lessons on a remote Bridge.
+- **Security & CI Hardening**:
+  - Hardened GitHub Actions workflow permissions, pinned npm ci smoke tests, added `zizmor` workflow security audit (`.github/workflows/workflow-security.yml`), aligned CodeQL preflight parity (`scripts/preflight.mjs --codeql`), fixed Dependabot triage `workflow_run`, and added Windows preflight support.
 - **Update-Proof Bridge Login & Persistent Host Credentials (`src/bridge/credentials.ts`, `n1 bridge login|whoami|logout`)**:
   - Added one-time Bridge sign-in (`n1 bridge login`) supporting interactive browser approval (working with Bridge Google OAuth, 1-Click Device Security Keys, and Local Auth sessions), headless Portable Device Security Key exchange (`--key-file`), Local Email + Password (`--password-stdin`), or direct token save (`--token`), persisting revocable credentials atomically to `~/.numberone/credentials.json` (`0o600`, symlink-protected, outside the npm package directory so logins survive every `n1` update).
   - Automatically resolves saved Bridge credentials and host-scoped `allowPrivateHosts` (strictly for the exact logged-in Bridge URL) across `n1 bridge push`, `n1 bridge verify-flow`, transparent auto-push, and `ContinuousLessonConsumer` remote Bridge lesson polling, plus `n1 bridge whoami`, `n1 bridge logout` (with remote token revocation), and sanitized `n1 doctor` status.

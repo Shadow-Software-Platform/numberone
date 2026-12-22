@@ -10,7 +10,7 @@
 
 > **Visit the Main Documentation Website:**  
 > **[https://shadow-software-platform.github.io/numberone/](https://shadow-software-platform.github.io/numberone/)**  
-> Starts with an expanded plain-English guide and an interactive **Kids & School Projects Lab**, then opens into the complete technical reference, 16 interactive visual architecture maps, copy-paste setup for 24+ AI tools, code explorer, and searchable dictionary.
+> Starts with an expanded plain-English guide and an interactive **Kids & School Projects Lab**, then opens into the complete technical reference for **Number One (`n1`)** and **Number One Bridge (`n1-bridge`)** — 24 interactive visual architecture maps, copy-paste setup for 24+ AI tools, all 50+ CLI subcommands, 27 MCP tools & 13 resources, 59-module code explorer, and searchable dictionary.
 
 ---
 
@@ -39,8 +39,17 @@ Every time you start a new AI chat, switch to a different AI tool, or come back 
    - **The Builder Helper** *(Engineering Officer)* — Checks that your project is organized, clearly explained, and runs smoothly.
    - **The Safety Helper** *(Security Officer)* — Watches out for accidental passwords, unsafe shortcuts, or risky settings.
    - **The Launch Helper** *(Bridge Officer)* — Checks that your tests work and you're ready to share your project safely.
-5. **A Storyteller, Time Machine & Living Whitepaper**  
-   Turn everything you built into a clean, chapter-by-chapter **Project Documentary** you can read or hand in, rewind the clock to see what your project looked like at any earlier step, or keep **Living Whitepapers** automatically synced and cryptographically verified against real test receipts (`n1 whitepaper`).
+5. **A Storyteller, Time Machine, Living Whitepaper & Real-Time Bridge**  
+   Turn everything you built into a clean, chapter-by-chapter **Project Documentary** you can read or hand in, rewind the clock to see what your project looked like at any earlier step, keep **Living Whitepapers** cryptographically verified against real test receipts (`n1 whitepaper`), and stream lessons, prompt traces, agents, and subtasks live across every workspace and AI tool via **[Number One Bridge](https://github.com/Shadow-Software-Platform/numberone-bridge)**.
+
+### Latest Platform Highlights (`n1` + `numberone-bridge`)
+
+- **Compressed Bridge Streams & 32 MiB Scaling**: Adaptive byte-budget batching with `gzip` / `br` / `deflate` HTTP & SSE compression (`16 MiB` wire / `32 MiB` decompressed) so large multi-project streams ship fast and reliably without payload truncation.
+- **Update-Proof One-Time CLI Login (`n1 bridge login`)**: Sign in once via browser (**Google OAuth**, **1-Click Device Security Key**, or **Zero-Cloud Local Auth**) or headless Portable Key File (`.n1b-device-key.json`). Credentials persist outside npm in `~/.numberone/credentials.json` (`0o600`), surviving every `n1` and `n1-bridge` upgrade.
+- **Continuous Lesson Consumption & Trigger Reporting (`n1 lesson watch|used|report`)**: Continuously consumes workspace, global, core (`n1-core-test-suites-required-before-release`), and Bridge lessons across harnesses and records every triggered/applied lesson back into the stream and MCP (`numberone://lessons`, `numberone://lesson-usage`).
+- **Prompt Input / Inference / Output Traces (`n1 prompt`, `record_prompt`)**: Stores structured prompt inputs, model inference/thinking traces, and outputs into the hash-chained stream and live Bridge feeds (`numberone://prompts`).
+- **Automatic Subprocess & Chat Enrichment (`n1 spawn`, `n1 enrich`, `n1 hook`)**: Enriches spawned subprocesses and starting chats with Number One institutional memory (including `NODE_OPTIONS=--import @shadow-software-platform/numberone/preload` and Claude Code lifecycle hooks) while streaming live agent lineage and subtasks directly to Bridge.
+- **Native Git Stream Persistence & Deduplication**: Persists the complete `.numberone/` stream natively inside Git (`refs/numberone/stream`) via `git fast-import` with zero working-tree changes, restricts GitHub Issues to `issue.*` (`65,536`-char cap), and prevents duplicate Bridge tenants, categories, streams, and lessons (`n1 bridge deduplicate`).
 
 Everything runs **privately on your own computer** with no account required, automatically hides accidental passwords before saving notes, and works with **any AI tool** — or with **no AI at all**.
 
@@ -121,7 +130,8 @@ Whether you want a friendly walkthrough, 3D interactive school projects, or ever
 
 | Guide | Best For |
 |---|---|
-| **[Main Documentation Website (GitHub Pages)](https://shadow-software-platform.github.io/numberone/)** | **Best starting place!** Opens with the expanded plain-English walkthrough, Kids & School Projects Lab, and **4 live Three.js 3D samples**, followed by full technical specs, 24 interactive Archify visual diagrams, 24+ AI tool setup helper, code explorer, and searchable dictionary. |
+| **[Main Documentation Website (GitHub Pages)](https://shadow-software-platform.github.io/numberone/)** | **Best starting place!** Opens with the expanded plain-English walkthrough, Kids & School Projects Lab, and **4 live Three.js 3D samples**, followed by **Number One + Bridge** platform capabilities, full technical specs, 24 interactive Archify visual diagrams, 24+ AI tool setup helper, 27 MCP tools / 13 resources, 59-module code explorer, and searchable dictionary. |
+| **[Number One Bridge (`numberone-bridge`)](https://github.com/Shadow-Software-Platform/numberone-bridge)** | Real-time SSE control plane (`bridge-main-viewer` on `:8080`), hierarchical multi-tenant RBAC, zero-cloud local auth & 1-click Device Security Keys, end-to-end HTTP/SSE compression, Antigravity chat watcher, and multi-cloud deployment/IaC. |
 | **[Interactive 3D Samples (`examples/README.md`)](./examples/README.md)** | Hands-on runnable samples with **Three.js 3D visualizations** & **Archify** diagrams — 2 for kids & school projects (Paper Airplane Flight Lab, RoboHawks Safety Arena) + 2 for advanced engineers (SHA-256 Hash-Chain Helix, BMAD Command Bridge). |
 | **[Kids & School Projects Guide](./docs/KIDS_AND_SCHOOL_PROJECTS.md)** | Students, kids, coding clubs, parents, and teachers looking for fun, runnable terminal & JavaScript library projects. |
 | **[Full Technical Architecture Guide](./docs/TECHNICAL_GUIDE.md)** | Software engineers and architects who want the complete deep-dive technical specification, commands, codebase map, and governance details in Markdown. |

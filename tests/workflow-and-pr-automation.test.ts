@@ -465,6 +465,9 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(wf).toContain('npm publish --dry-run --access public');
     expect(wf).toContain('find "$(pwd)/release-artifacts"');
     expect(wf).toContain('gh release create');
+    expect(wf).toContain('const maxAttempts = 60;');
+    expect(wf).toContain('const delayMs = 10_000;');
+    expect(wf).toContain('Cache-Control');
     expect(wf).not.toMatch(/registry-url\s*:/);
 
     // Ensure no direct ${{ inputs.* }} or ${{ github.event.release.* }} interpolation inside shell `run:` commands

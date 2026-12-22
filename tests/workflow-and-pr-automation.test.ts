@@ -452,6 +452,8 @@ describe('npm Release Pipeline & Package Publishability', () => {
     const wf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8').replace(/\r\n/g, '\n');
 
     expect(wf).toContain("tags:\n      - 'v*.*.*'");
+    expect(wf).toContain('release:\n    types: [published]');
+    expect(wf).toContain('RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}');
     expect(wf).toContain('workflow_dispatch:');
     expect(wf).toContain('dry_run:');
     expect(wf).toContain('id-token: write');
@@ -465,12 +467,13 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(wf).toContain('gh release create');
     expect(wf).not.toMatch(/registry-url\s*:/);
 
-    // Ensure no direct ${{ inputs.* }} interpolation inside shell `run:` commands
+    // Ensure no direct ${{ inputs.* }} or ${{ github.event.release.* }} interpolation inside shell `run:` commands
     const runBlocks = wf.split(/^\s*run:\s*\|$/m).slice(1);
     for (const block of runBlocks) {
       for (const line of block.split(/\r?\n/)) {
         if (/^\s{0,6}[a-z_-]+:/i.test(line)) break;
         expect(line).not.toMatch(/\$\{\{\s*inputs\./);
+        expect(line).not.toMatch(/\$\{\{\s*github\.event\.release\./);
       }
     }
   });
@@ -889,6 +892,102 @@ describe('npm Release Pipeline & Package Publishability', () => {
     expect(inv.args).toContain('--version');
     const ver = execFileSync(inv.command, inv.args, { encoding: 'utf8' }).trim();
     expect(ver).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it('deterministically prepares releases via scripts/release.mjs (dry-run, apply, lockstep sync, and fail-closed validation)', async () => {
+    const releaseScript = path.resolve(REPO_ROOT, 'scripts/release.mjs');
+    const releaseMod = (await import(pathToFileURL(releaseScript).href)) as {
+      parseSemver: (v: string) => { major: number; minor: number; patch: number; prerelease: string | null };
+      computeNextVersion: (cur: string, target: string) => string;
+      promoteChangelog: (md: string, nextVer: string, date: string) => string;
+    };
+
+    expect(releaseMod.parseSemver('1.2.3-rc.1')).toMatchObject({
+      major: 1,
+      minor: 2,
+      patch: 3,
+      prerelease: 'rc.1'
+    });
+    expect(() => releaseMod.parseSemver('1.2.0-01')).toThrow();
+    expect(releaseMod.computeNextVersion('1.2.0', 'patch')).toBe('1.2.1');
+    expect(releaseMod.computeNextVersion('1.2.0', 'minor')).toBe('1.3.0');
+    expect(releaseMod.computeNextVersion('1.2.0', 'major')).toBe('2.0.0');
+    expect(releaseMod.computeNextVersion('1.2.0', 'v1.4.0-rc.1')).toBe('1.4.0-rc.1');
+    expect(() => releaseMod.computeNextVersion('1.2.0', '1.2.0')).toThrow();
+    expect(() => releaseMod.computeNextVersion('1.2.0', 'not-semver')).toThrow();
+
+    const sampleChangelog = [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '### Added',
+      '- Automated OIDC release pipeline.',
+      '',
+      '## [1.2.0] - 2026-11-30',
+      '',
+      '### Added',
+      '- Prior feature.',
+      ''
+    ].join('\n');
+
+    const promoted = releaseMod.promoteChangelog(sampleChangelog, '1.3.0', '2026-12-22');
+    expect(promoted).toContain('## [Unreleased]\n\n## [1.3.0] - 2026-12-22\n\n### Added\n- Automated OIDC release pipeline.');
+    expect(() => releaseMod.promoteChangelog(promoted, '1.3.0', '2026-12-22')).toThrow(/already contains/);
+    expect(() => releaseMod.promoteChangelog(promoted, '1.4.0', '2026-12-22')).toThrow(/is empty/);
+
+    // End-to-end temp workspace test: dry-run must not mutate; apply must sync all lockstep files
+    const ws = createTempDir('n1-release-prepare-');
+    writeFile(
+      ws,
+      'package.json',
+      JSON.stringify({ name: '@shadow-software-platform/numberone', version: '1.2.0' }, null, 2) + '\n'
+    );
+    writeFile(
+      ws,
+      'package-lock.json',
+      JSON.stringify(
+        {
+          name: '@shadow-software-platform/numberone',
+          version: '1.2.0',
+          packages: { '': { name: '@shadow-software-platform/numberone', version: '1.2.0' } }
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    writeFile(
+      ws,
+      'src/cli.ts',
+      "function getPackageVersion() {\n  return '1.2.0';\n}\n"
+    );
+    writeFile(
+      ws,
+      'src/bridge/semver.ts',
+      "const version = parsedVer ? parsedVer.normalized : '1.2.0';\nreturn { name: '@shadow-software-platform/numberone', version: '1.2.0' };\n"
+    );
+    writeFile(ws, 'CHANGELOG.md', sampleChangelog);
+
+    const dryRun = runNodeScript(releaseScript, ['minor', '--date', '2026-12-22', '--root', ws, '--json']);
+    expect(dryRun.status).toBe(0);
+    const dryReport = JSON.parse(dryRun.stdout);
+    expect(dryReport.applied).toBe(false);
+    expect(dryReport.version).toBe('1.3.0');
+    expect(dryReport.releaseTag).toBe('v1.3.0');
+    expect(dryReport.npmTag).toBe('latest');
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8')).version).toBe('1.2.0');
+
+    const applyRun = runNodeScript(releaseScript, ['minor', '--apply', '--date', '2026-12-22', '--root', ws, '--json']);
+    expect(applyRun.status).toBe(0);
+    const applyReport = JSON.parse(applyRun.stdout);
+    expect(applyReport.applied).toBe(true);
+    expect(applyReport.version).toBe('1.3.0');
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8')).version).toBe('1.3.0');
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package-lock.json'), 'utf8')).version).toBe('1.3.0');
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package-lock.json'), 'utf8')).packages[''].version).toBe('1.3.0');
+    expect(fs.readFileSync(path.join(ws, 'src/cli.ts'), 'utf8')).toContain("return '1.3.0';");
+    expect(fs.readFileSync(path.join(ws, 'src/bridge/semver.ts'), 'utf8')).toContain("version: '1.3.0'");
+    expect(fs.readFileSync(path.join(ws, 'CHANGELOG.md'), 'utf8')).toContain('## [1.3.0] - 2026-12-22');
   });
 });
 

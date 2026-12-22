@@ -1,6 +1,6 @@
 {
   "name": "@shadow-software-platform/numberone",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Harness-agnostic, event-sourced authoritative workspace curator and System of Record (SoR) with BMAD Party Mode bridge crew and KPI-proven continuous self-evolution.",
   "type": "module",
   "main": "dist/index.js",
@@ -52,6 +52,7 @@
     "preflight": "node scripts/preflight.mjs",
     "preflight:fix": "node scripts/preflight.mjs --fix",
     "preflight:full": "node scripts/preflight.mjs --full",
+    "release:prepare": "node scripts/release.mjs",
     "pr:triage": "node scripts/pr-automation.mjs sweep --dry-run --verify-remote-tags",
     "pr:merge": "node scripts/pr-automation.mjs sweep --apply --verify-remote-tags --rebase-conflicts --auto-remediate --enable-auto-merge",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""

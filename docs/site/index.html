@@ -23,6 +23,7 @@
         <a href="#samples-3d" class="nav-link" id="nav-samples-3d">3D Samples (4)</a>
         <span class="nav-divider" aria-hidden="true"></span>
         <a href="#how-it-works" class="nav-link" id="nav-how">Technical Specs</a>
+        <a href="#bridge-platform" class="nav-link" id="nav-bridge">Bridge &amp; Latest</a>
         <a href="#archify-suite" class="nav-link" id="nav-archify">Visual Suite (24)</a>
         <a href="#installation" class="nav-link" id="nav-install">24+ Harnesses</a>
         <a href="#code-reference" class="nav-link" id="nav-code">CLI, MCP &amp; Code</a>
@@ -78,7 +79,7 @@
             <div>
               <span class="path-tag path-tag-tech">3 · Full Engineering Reference</span>
               <h2>Ready for Under the Hood?</h2>
-              <p>Dive into all 11 deep technical specs, 2 advanced Three.js 3D observatories, 24 interactive Archify deliverables, 24+ AI harnesses, CLI, MCP &amp; API.</p>
+              <p>Dive into all 14 deep technical specs, Number One Bridge (:8080 SSE control plane), 24 Archify deliverables, 24+ AI harnesses, 50+ CLI commands, 27 MCP tools / 13 resources &amp; 59 modules.</p>
             </div>
             <span class="path-link-hint">Jump to technical reference -&gt;</span>
           </a>
@@ -391,12 +392,13 @@
           <span class="section-kicker section-kicker-sky">Part 3 · Full Engineering &amp; Architecture Documentation</span>
           <h2>Under the Hood: Complete Technical Specification &amp; Interactive Portal</h2>
           <p>
-            Everything below combines the complete unabridged technical specification (formerly in <code>README.md</code>) with the full interactive GitHub Pages architecture portal — 11 deep architectural specifications, 24 compiled Archify viewers (16 core + 8 sample deliverables), 24+ AI harness &amp; air-gapped configs, all 28 CLI commands, 15 MCP tools, 39 modules, Living Whitepaper proof sealing, governance automation, and searchable glossary.
+            Everything below combines the complete unabridged technical specification for <strong>Number One (<code>n1</code>)</strong> and <strong>Number One Bridge (<code>n1-bridge</code>)</strong> with the full interactive GitHub Pages architecture portal — 14 deep architectural specifications, end-to-end HTTP/SSE stream compression &amp; 32 MiB scaling, zero-cloud local auth &amp; 1-click Device Security Keys, 24 compiled Archify viewers, 24+ AI harnesses, 50+ CLI subcommands, 27 MCP tools / 13 resources, 59 modules, Living Whitepaper proof sealing, and searchable glossary.
           </p>
         </div>
         <div class="tech-jump-pills">
+          <a href="#bridge-platform" class="btn btn-primary">Bridge &amp; Latest</a>
           <a href="#samples-3d" class="btn">3D Samples (4)</a>
-          <a href="#how-it-works" class="btn">11 Deep Specs</a>
+          <a href="#how-it-works" class="btn">14 Deep Specs</a>
           <a href="#archify-suite" class="btn">24 Archify Views</a>
           <a href="#installation" class="btn">24+ Harnesses</a>
           <a href="#code-reference" class="btn">CLI, MCP &amp; Code</a>
@@ -406,12 +408,98 @@
     </div>
 
     <!-- ================================================================
-         4. DEEP ARCHITECTURAL SPECIFICATION (ALL 11 SUBSECTIONS + QUICK START)
+         3C. LATEST PLATFORM CAPABILITIES: NUMBER ONE + NUMBER ONE BRIDGE
+         ================================================================ -->
+    <section class="section section-warm" id="bridge-platform">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker section-kicker-emerald">Latest Platform Release · Number One (n1) + Number One Bridge (n1-bridge)</span>
+          <h2>Unified Real-Time Control Plane, Compression &amp; Zero-Cloud Auth</h2>
+          <p>
+            Pair local <a href="https://github.com/Shadow-Software-Platform/numberone" target="_blank" rel="noopener noreferrer"><code>@shadow-software-platform/numberone</code></a> streams with <a href="https://github.com/Shadow-Software-Platform/numberone-bridge" target="_blank" rel="noopener noreferrer"><code>@shadow-software-platform/numberone-bridge</code></a> for compressed multi-project streaming, update-proof CLI login, live prompt &amp; subtask telemetry, and a 100% SSE-driven control plane on port <code>8080</code>.
+          </p>
+        </div>
+
+        <div class="spec-grid">
+          <article class="spec-block">
+            <h3>End-to-End HTTP/SSE Compression &amp; 32 MiB Scaling</h3>
+            <ul class="spec-list">
+              <li><strong>Full-Duplex Wire Compression</strong>: Negotiates <code>br</code>, <code>gzip</code>, and <code>deflate</code> asynchronously on libuv threadpools for REST responses and accepts compressed ingestion requests (<code>Content-Encoding: gzip|br|deflate</code>).</li>
+              <li><strong>Live SSE Stream Compression</strong>: Compresses live <code>GET /api/v1/sse</code> frames with <code>Z_SYNC_FLUSH</code> after every event for sub-millisecond delivery at a fraction of bandwidth.</li>
+              <li><strong>Adaptive Byte-Budget Batching</strong>: <code>n1 bridge push</code> dynamically packs ~<code>1.5 MB</code> uncompressed batches up to <code>16 MiB</code> wire / <code>32 MiB</code> decompressed ceilings — eliminating HTTP 413 failures on large repositories.</li>
+            </ul>
+          </article>
+
+          <article class="spec-block">
+            <h3>Update-Proof CLI Login &amp; Zero-Cloud Device Security Keys</h3>
+            <ul class="spec-list">
+              <li><strong>Sign In Once (<code>n1 bridge login</code> / <code>n1-bridge login</code>)</strong>: Browser approval (<code>/?cliAuth=XXXX-XXXX</code>), headless Portable Key File (<code>--key-file</code>), or local password saves revocable credentials to <code>~/.numberone/credentials.json</code> (<code>0o600</code>, outside npm so logins survive every CLI upgrade).</li>
+              <li><strong>Zero-Cloud Local Auth (Default)</strong>: Native Node <code>scrypt</code> password hashing, signed <code>HttpOnly</code> session cookies, brute-force rate limiting, and optional Google OAuth 2.0 / GIS.</li>
+              <li><strong>1-Click Device Security Keys</strong>: Non-extractable WebCrypto <strong>ECDSA P-256</strong> browser keys in IndexedDB plus downloadable <strong>Portable Key Files</strong> (<code>.n1b-device-key.json</code>) with instant revocation in <strong>Settings -&gt; Device Keys</strong>.</li>
+            </ul>
+          </article>
+
+          <article class="spec-block">
+            <h3>100% SSE-Driven <code>bridge-main-viewer</code> (:8080) &amp; Maintenance</h3>
+            <ul class="spec-list">
+              <li><strong>Optical HUD + Terminal CLI HUD</strong>: Zero-build web dashboard on <code>:8080</code> plus native Linux/Windows ANSI HUD (<code>bridge-main-viewer --cli</code>).</li>
+              <li><strong>Splunk-Style SSE History Picker &amp; Subtask Views</strong>: Scrub historical event windows, manage Glyph categories, and inspect live spawned subtasks/subprocesses in real time.</li>
+              <li><strong>Settings Maintenance &amp; Persistent <code>Archived</code> Category</strong>: Live Admin CRUD for Users, Tenants, Categories, and Device Keys; protected <code>Archived</code> category per Tenant; event-sourced stream merge (<code>POST /api/v1/repos/:repoId/merge</code>), soft-delete, and <code>n1 bridge deduplicate</code>.</li>
+            </ul>
+          </article>
+
+          <article class="spec-block">
+            <h3>Continuous Lesson Consumption &amp; Core Invariants</h3>
+            <ul class="spec-list">
+              <li><strong>Core Mandatory Testing Invariant</strong>: Enforces <code>n1-core-test-suites-required-before-release</code> across workspaces with fleet-wide propagation (<code>n1 lesson --propagate-all</code>).</li>
+              <li><strong>Multi-Source Lesson Consumer</strong>: <code>n1 lesson watch</code> &amp; <code>n1 lesson list</code> continuously aggregate workspace, global, core, peer, and remote Bridge lessons.</li>
+              <li><strong>Trigger &amp; Usage Telemetry</strong>: Report applied or dead-end-preventing lessons via <code>n1 lesson used --id &lt;ID&gt;</code>, <code>n1 lesson report</code>, MCP <code>report_lesson_used</code>, and <code>numberone://lesson-usage</code>.</li>
+            </ul>
+          </article>
+
+          <article class="spec-block">
+            <h3>Prompt Traces, Antigravity Watcher &amp; Subprocess Enrichment</h3>
+            <ul class="spec-list">
+              <li><strong>Prompt Input / Inference / Output Traces</strong>: Persist structured prompts via <code>n1 prompt</code> or MCP <code>record_prompt</code> (exposed on <code>numberone://prompts</code>) and tail Antigravity chats automatically via <code>n1-bridge connect-antigravity</code>.</li>
+              <li><strong>Automatic Subprocess &amp; Chat Enrichment</strong>: <code>n1 spawn --push-bridge</code>, <code>n1 enrich</code>, <code>eval "$(n1 hook env --intercept)"</code>, and <code>NODE_OPTIONS=--import @shadow-software-platform/numberone/preload</code> enrich every child process and stream live agent/subtask progress to Bridge on start.</li>
+            </ul>
+          </article>
+
+          <article class="spec-block">
+            <h3>Native Git Stream Ref &amp; Hardened Security Posture</h3>
+            <ul class="spec-list">
+              <li><strong>Native Git Stream Persistence</strong>: <code>GitPersistenceAdapter</code> stores the full <code>.numberone/</code> stream and blobs natively on <code>refs/numberone/stream</code> via <code>git fast-import</code> with zero working-tree mutations; GitHub Issues stays strictly scoped to <code>issue.*</code> (<code>65,536</code>-char cap).</li>
+              <li><strong>Zero-Alert Security &amp; Supply Chain</strong>: 0 CodeQL alerts (<code>scripts/preflight.mjs --codeql</code>), <code>zizmor</code> workflow auditing, OpenSSF Scorecard, 40-char SHA-pinned workflows, and full Chromium E2E test suites.</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="code-panel" style="margin-top:1.25rem;">
+          <div class="code-panel-header">
+            <span>bash · connect numberone to numberone-bridge in 3 commands</span>
+            <button type="button" class="copy-btn" data-copy-target="bridge-quick-code">Copy</button>
+          </div>
+          <pre><code id="bridge-quick-code"># 1. Start Number One Bridge (:8080) with zero-cloud local auth &amp; bridge-main-viewer
+n1-bridge setup --admin-email you@example.com
+n1-bridge serve --service --port 8080
+
+# 2. Sign in once from your workstation (persists to ~/.numberone/credentials.json across upgrades)
+n1 bridge login --bridge-url http://127.0.0.1:8080 --allow-private-hosts
+
+# 3. Auto-provision Tenant/Categories from .numberone/bridge/manifest.json &amp; push compressed streams
+n1 bridge push --bridge-url http://127.0.0.1:8080 --allow-private-hosts
+n1 bridge verify-flow --bridge-url http://127.0.0.1:8080 --allow-private-hosts --live-probe</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         4. DEEP ARCHITECTURAL SPECIFICATION (ALL 14 SUBSECTIONS + QUICK START)
          ================================================================ -->
     <section class="section" id="how-it-works">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">Complete System Specification (Sections 3.1 – 3.11)</span>
+          <span class="section-kicker">Complete System Specification (Sections 3.1 – 3.14)</span>
           <h2>How Everything in Number One Works</h2>
           <p>
             Every subsystem in <code>numberone</code> is built on real cryptographic primitives, strict POSIX file confinement, pure functional replay, and deterministic verification — zero mocks, zero cloud lock-in, and zero prompt theatrics.
@@ -497,6 +585,11 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 │       └── &lt;sha256&gt;              # Mode 0o600 — Content-addressed snapshots, full diffs &amp; crash logs (n1://fallback/&lt;sha256&gt;)
 ├── projections/
 │   └── state.json                # Cached WorkspaceProjection guarded by canonical snapshotDigest (gitignored)
+├── bridge/                       # Mode 0o700 — Real-time Bridge hub, manifest &amp; live feeds
+│   ├── manifest.json             # Mode 0o600 — SHA-256 sealed Bridge Auto-Provisioning Manifest (v1)
+│   ├── remote-sync.json          # Mode 0o600 — Remote Bridge sync cursor &amp; verified sequence parity
+│   ├── live-lessons.json         # Mode 0o600 — Active Lessons Learned feed (+ live-prompts/agents/tasks/updates.json)
+│   └── feed.md                   # Mode 0o600 — Concise live feed for file-based harnesses
 └── sync/
     ├── .sync.lock                # Cross-process advisory lockfile serializing persistence pushes
     └── ledger.json               # Mode 0o600 — Bidirectional mapping between event ULIDs and remote IDs</code></pre>
@@ -511,7 +604,7 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
           <article class="spec-block">
             <h3>3.2 Cryptographic Append-Only Event Stream (<code>StreamStore</code>)</h3>
             <p>
-              Every workspace occurrence is recorded as one of <strong>49 typed <code>StreamEvent</code>s</strong> (<code>src/core/types.ts</code>).
+              Every workspace occurrence is recorded as one of <strong>51 typed <code>StreamEvent</code>s</strong> (<code>src/core/types.ts</code>).
             </p>
             <ul class="spec-list">
               <li><strong>Monotonic ULID Assignment (<code>generateUlid</code>)</strong>: 26-char Crockford Base32 ULID combining a 48-bit millisecond timestamp with 80 bits of <code>crypto.randomBytes</code> entropy; increments monotonically within the same millisecond.</li>
@@ -539,7 +632,7 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
               <code>ReplayEngine</code> (<code>src/core/replay-engine.ts</code>) implements pure functional event sourcing with zero external side effects.
             </p>
             <ul class="spec-list">
-              <li><strong>Pure Reducer (<code>applyEventToProjection</code>)</strong>: Deterministically folds all 49 event types without reading wall-clock time, randomness, or live disk state.</li>
+              <li><strong>Pure Reducer (<code>applyEventToProjection</code>)</strong>: Deterministically folds all 51 event types without reading wall-clock time, randomness, or live disk state.</li>
               <li><strong>Tamper-Evident Cache Guard (<code>computeProjectionDigest</code>)</strong>: <code>projections/state.json</code> embeds <code>projectionVersion: 3</code> and canonical SHA-256 <code>snapshotDigest</code>. <code>getCurrentState()</code> uses the <code>O(1)</code> cache only when <code>lastSeq</code>, anchor event hash, and recomputed <code>snapshotDigest</code> all match; any drift triggers full replay from <code>seq #1</code>.</li>
               <li><strong>Forensic Time-Travel</strong>: Run <code>n1 replay --until-seq 25</code> or <code>n1 replay --until-time 2026-11-23T09:05:00Z</code> to inspect exact workspace state at any historical point without mutating current state.</li>
             </ul>
@@ -585,9 +678,9 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
           </article>
 
           <article class="spec-block">
-            <h3>3.8 Model Context Protocol (<code>stdio</code> MCP) &amp; <code>L4</code> Privilege Boundary</h3>
+            <h3>3.8 Model Context Protocol (<code>stdio</code> MCP, 27 Tools &amp; 13 Resources) &amp; <code>L4</code> Boundary</h3>
             <p>
-              <code>NumberOneMcpServer</code> (<code>src/harness/mcp-server.ts</code>) implements <strong>MCP <code>2024-11-05</code></strong> over <code>stdio</code> JSON-RPC 2.0 with zero external SDK dependencies.
+              <code>NumberOneMcpServer</code> (<code>src/harness/mcp-server.ts</code>) implements <strong>MCP <code>2024-11-05</code></strong> over <code>stdio</code> JSON-RPC 2.0 with real-time <code>resources/subscribe</code> push notifications and zero external SDK dependencies.
             </p>
             <ul class="spec-list">
               <li><strong>Memory &amp; Pipe Hardening</strong>: Enforces <code>maxLineBytes = 2,000,000</code> on raw <code>Buffer</code> chunks prior to UTF-8 decoding, pauses <code>stdin</code> for async backpressure, and traps <code>stdout</code> <code>EPIPE</code> cleanly on IDE disconnect.</li>
@@ -658,8 +751,9 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
             </p>
             <ul class="spec-list">
               <li><strong><code>.numberone/</code> Primary Fallback</strong>: Oversized crash logs, thinking arrays, and binary blobs remain local and link via <code>n1://fallback/&lt;sha256&gt;</code>.</li>
+              <li><strong>Native Git Stream Ref (<code>GitPersistenceAdapter</code>)</strong>: Persists the full <code>.numberone/</code> stream and blobs natively on <code>refs/numberone/stream</code> via <code>git fast-import</code> with zero working-tree mutations and 1,000-event sharding.</li>
               <li><strong>Directory / Worktree / NFS Adapter</strong>: Zero-network JSON + Markdown Kanban across <code>backlog/</code>, <code>in-progress/</code>, <code>blocked/</code>, <code>done/</code>, <code>lessons/</code>, <code>directives/</code>, <code>decisions/</code>, and <code>board.md</code>.</li>
-              <li><strong>GitHub Issues + Projects v2 (and GHES)</strong>: Auto-provisions 14 <code>n1:*</code> labels, embeds lossless HTML5-safe <code>&lt;!-- n1-meta:{...} --&gt;</code> footers, syncs Projects v2 GraphQL Single-Select <code>Status</code> columns, and supports custom <code>apiBaseUrl</code>.</li>
+              <li><strong>GitHub Issues + Projects v2 (and GHES)</strong>: Restricted to <code>issue.*</code> by default (<code>issues-only</code>) with strict <code>65,536</code>-char body cap + CAS blob fallback, auto-provisions 14 <code>n1:*</code> labels, embeds lossless HTML5-safe <code>&lt;!-- n1-meta:{...} --&gt;</code> footers, and syncs Projects v2 GraphQL <code>Status</code> columns.</li>
               <li><strong>Jira Cloud &amp; Data Center</strong>: Formats descriptions in Atlassian Document Format (<code>ADF</code>), tags officer components (<code>n1-engineering</code>, <code>n1-security</code>, <code>n1-bridge</code>), binds to Agile Sprints, and pulls edits via JQL.</li>
               <li><strong>Hardened HTTP Transport (<code>resilientFetch</code>)</strong>: Blocks SSRF against RFC 1918, loopback, CGNAT, and cloud metadata (<code>169.254.169.254</code>), binds tokens strictly to HTTPS origin (<code>resolveScopedEnvVar</code>), caps response payloads, and retries <code>429</code>/<code>502</code>/<code>503</code>/<code>504</code> with <code>Retry-After</code> + jittered backoff.</li>
             </ul>
@@ -670,11 +764,13 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
           <span style="font-size:0.9rem;color:var(--text-secondary);"><strong>Standalone Markdown Manuals (GitHub):</strong></span>
           <div class="pill-group">
             <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/TECHNICAL_GUIDE.md" target="_blank" rel="noopener noreferrer">TECHNICAL_GUIDE.md</a>
+            <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/BRIDGE_TENANT_CONTRACT.md" target="_blank" rel="noopener noreferrer">BRIDGE_TENANT_CONTRACT.md</a>
+            <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/SUBPROCESS_AND_TASK_STREAMS.md" target="_blank" rel="noopener noreferrer">SUBPROCESS_AND_TASK_STREAMS.md</a>
             <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/INSTALLATION.md" target="_blank" rel="noopener noreferrer">INSTALLATION.md</a>
             <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/ONPREM.md" target="_blank" rel="noopener noreferrer">ONPREM.md</a>
             <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/CODE_REFERENCE.md" target="_blank" rel="noopener noreferrer">CODE_REFERENCE.md</a>
             <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/GLOSSARY.md" target="_blank" rel="noopener noreferrer">GLOSSARY.md</a>
-            <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone/blob/master/docs/ARCHIFY_GUIDE.md" target="_blank" rel="noopener noreferrer">ARCHIFY_GUIDE.md</a>
+            <a class="btn" href="https://github.com/Shadow-Software-Platform/numberone-bridge" target="_blank" rel="noopener noreferrer">Number One Bridge Repo</a>
           </div>
         </div>
       </div>
@@ -750,14 +846,14 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
           <span class="section-kicker">Complete Technical Reference Hub</span>
           <h2>CLI Commands, MCP Protocol, Codebase Modules &amp; Governance</h2>
           <p>
-            Switch tabs to browse all 28 <code>n1</code> CLI commands, all 15 MCP tools &amp; 5 <code>numberone://</code> resources, all 39 production TypeScript modules in <code>src/</code>, and GitHub platform security governance &amp; licensing.
+            Switch tabs to browse all <strong>50+ <code>n1</code> &amp; <code>n1-bridge</code> CLI commands</strong>, all <strong>27 MCP tools &amp; 13 <code>numberone://</code> resources</strong>, all <strong>59 production TypeScript modules</strong> in <code>src/</code>, and GitHub platform security governance &amp; licensing.
           </p>
         </div>
 
         <div class="ref-tab-bar" role="tablist" aria-label="Technical reference categories">
-          <button type="button" class="ref-tab-btn active" id="ref-tab-cli" role="tab" aria-selected="true" data-ref-panel="panel-cli">CLI Commands</button>
-          <button type="button" class="ref-tab-btn" id="ref-tab-mcp" role="tab" aria-selected="false" data-ref-panel="panel-mcp">MCP Protocol (15 Tools / 5 Resources)</button>
-          <button type="button" class="ref-tab-btn" id="ref-tab-code" role="tab" aria-selected="false" data-ref-panel="panel-code">Codebase Reference (src/)</button>
+          <button type="button" class="ref-tab-btn active" id="ref-tab-cli" role="tab" aria-selected="true" data-ref-panel="panel-cli">CLI Commands (n1 &amp; n1-bridge)</button>
+          <button type="button" class="ref-tab-btn" id="ref-tab-mcp" role="tab" aria-selected="false" data-ref-panel="panel-mcp">MCP Protocol (27 Tools / 13 Resources)</button>
+          <button type="button" class="ref-tab-btn" id="ref-tab-code" role="tab" aria-selected="false" data-ref-panel="panel-code">Codebase Reference (59 src/ Modules)</button>
           <button type="button" class="ref-tab-btn" id="ref-tab-gov" role="tab" aria-selected="false" data-ref-panel="panel-gov">GitHub Governance &amp; License</button>
         </div>
 
@@ -783,9 +879,9 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 
         <!-- TAB 2: MCP PROTOCOL -->
         <div class="ref-panel" id="panel-mcp" role="tabpanel" aria-labelledby="ref-tab-mcp" hidden>
-          <h3 style="margin:0 0 0.75rem;font-size:1.08rem;">15 MCP Tools (<code>n1 mcp</code> · JSON-RPC 2.0 over <code>stdio</code> · MCP <code>2024-11-05</code>)</h3>
+          <h3 style="margin:0 0 0.75rem;font-size:1.08rem;">27 MCP Tools (<code>n1 mcp</code> · JSON-RPC 2.0 over <code>stdio</code> · MCP <code>2024-11-05</code>)</h3>
           <div class="mcp-grid" id="mcp-tools-grid"></div>
-          <h3 style="margin:1.5rem 0 0.75rem;font-size:1.08rem;">5 Read-Only MCP Resources</h3>
+          <h3 style="margin:1.5rem 0 0.75rem;font-size:1.08rem;">13 Read-Only &amp; Subscribable MCP Resources</h3>
           <div class="table-scroll">
             <table>
               <thead>
@@ -826,24 +922,41 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
                 <span>src/ repository map</span>
                 <button type="button" class="copy-btn" data-copy-target="src-map-tree">Copy</button>
               </div>
-              <pre><code id="src-map-tree">src/
+              <pre><code id="src-map-tree">src/ (59 TypeScript modules)
 ├── index.ts                        # Public TypeScript ESM library exports
-├── cli.ts                          # 28-command POSIX CLI parser &amp; runner (n1 / numberone)
+├── cli.ts                          # 50+ subcommand POSIX CLI parser &amp; runner (n1 / numberone)
+├── bridge/
+│   ├── stream-bridge.ts            # Local real-time fan-out hub (in-proc, 0o600 socket, SSE, /manifest)
+│   ├── stream-tailer.ts            # Cross-process stream tailer with monotonic dedup &amp; SHA-256 check
+│   ├── bridge-client.ts            # Multi-transport subscriber (auto / socket / sse / direct)
+│   ├── daemon.ts                   # Detached Bridge daemon manager with /proc start-tick binding
+│   ├── credentials.ts              # Update-proof ~/.numberone/credentials.json &amp; browser/key-file login
+│   ├── remote-bridge-sync.ts       # Compressed remote sync (32 MiB scaling), verify-flow &amp; deduplicate
+│   ├── release-monitor.ts          # npm/GitHub/custom release polling with ETag &amp; safe apply
+│   ├── presence.ts                 # Connected harness presence registry (.numberone/bridge/clients/)
+│   ├── semver.ts                   # Linear-time SemVer 2.0.0 comparator
+│   └── types.ts                    # Bridge envelope, feed &amp; manifest wire types
 ├── core/
-│   ├── types.ts                    # 49 EventTypes, Zod schemas, WorkspaceProjection &amp; config types
+│   ├── types.ts                    # 51 EventTypes, Zod schemas, WorkspaceProjection &amp; config types
 │   ├── ulid.ts                     # Monotonic 128-bit Crockford Base32 ULID generator
 │   ├── hash.ts                     # Canonical JSON serializer &amp; SHA-256 primitives
 │   ├── stream-store.ts             # Append-only SHA-256 event store, CAS blobs &amp; chain verifier
 │   ├── replay-engine.ts            # Pure deterministic fold engine &amp; snapshotDigest cache guard
 │   ├── lesson-engine.ts            # Relevance scorer, dead-end matcher &amp; crash-to-fix correlator
+│   ├── core-lessons.ts             # Built-in L1 core invariants (mandatory automated test suites)
+│   ├── lesson-consumer.ts          # Continuous multi-source lesson consumer (local/global/core/bridge)
+│   ├── lesson-usage.ts             # Triggered &amp; applied lesson usage reporting engine
+│   ├── tenant.ts                   # Zero-config Tenant/Categories &amp; Bridge manifest auto-provisioning
+│   ├── tenant-wizard.ts            # Interactive Tenant/Category setup wizard
 │   ├── authority-engine.ts         # L1-L4 precedence gate &amp; affirmative-clause arbitrator
 │   ├── documentary.ts              # Chronological chaptered Workspace Documentary compiler
 │   └── whitepaper.ts               # Deterministic Living Whitepaper sync &amp; SHA-256 proof ledger
 ├── persistence/
 │   ├── types.ts                    # PersistenceAdapter, SyncLedger &amp; integrity contracts
 │   ├── fabric.ts                   # Bidirectional push/pull coordinator &amp; fallback manager
+│   ├── git-adapter.ts              # Native Git stream ref (refs/numberone/stream) via git fast-import
 │   ├── directory-adapter.ts        # Zero-network local / Git-worktree / NFS Kanban Scrum adapter
-│   ├── github-adapter.ts           # GitHub Issues + Projects v2 GraphQL + GHES adapter
+│   ├── github-adapter.ts           # GitHub Issues (issue.*-only, 65,536-char cap) + Projects v2 + GHES
 │   └── jira-adapter.ts             # Jira REST v3 + ADF + Agile Sprints + JQL adapter
 ├── watchers/
 │   ├── fs-watcher.ts               # Real-time debounced FS sensor, unified diffs &amp; offline reconcile
@@ -862,8 +975,12 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 │   └── llm-provider.ts             # Optional OpenAI-compatible / Anthropic / Gemini / vLLM adapter
 ├── harness/
 │   ├── number-one.ts               # High-level NumberOneAgent orchestrator facade
-│   ├── mcp-server.ts               # Hardened stdio JSON-RPC 2.0 MCP server (15 tools, 5 resources)
-│   └── shims.ts                    # Idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot &amp; .mcp.json shims
+│   ├── mcp-server.ts               # Hardened stdio JSON-RPC 2.0 MCP server (27 tools, 13 resources)
+│   ├── shims.ts                    # Idempotent AGENTS.md, CLAUDE.md, Cursor, Copilot, .mcp.json &amp; hooks
+│   ├── lesson-propagation.ts       # Fleet-wide &amp; global lesson propagation engine
+│   ├── subprocess-bridge.ts        # Subprocess/chat enrichment &amp; live subtask Bridge forwarder
+│   ├── subprocess-interceptor.ts   # Transparent shell/process interception hooks
+│   └── subprocess-preload.ts       # ESM preload (@shadow-software-platform/numberone/preload)
 └── utils/
     ├── redactor.ts                 # Linear-time secret scrubber &amp; child env sanitizer
     ├── safe-regex.ts               # ReDoS validator &amp; O(N*M) linear-time glob matcher

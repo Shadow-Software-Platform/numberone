@@ -134,6 +134,8 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
       let pendingInference = '';
 
       for (const obj of objects) {
+        const rawSource = String(obj.source ?? '').trim().toLowerCase();
+        const rawType = String(obj.type ?? '').trim().toLowerCase();
         const role = String(obj.role ?? obj.source ?? obj.type ?? 'unknown').toLowerCase();
         const timestamp = normalizeIsoTimestamp(obj.created_at ?? obj.timestamp);
         const model =
@@ -144,6 +146,50 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
             : typeof obj.latency_ms === 'number' && Number.isFinite(obj.latency_ms) && obj.latency_ms >= 0
               ? Math.round(obj.latency_ms)
               : undefined;
+        const inputTokens =
+          typeof (obj.input_tokens ?? obj.inputTokens) === 'number' &&
+          Number.isFinite(Number(obj.input_tokens ?? obj.inputTokens)) &&
+          Number(obj.input_tokens ?? obj.inputTokens) >= 0
+            ? Math.round(Number(obj.input_tokens ?? obj.inputTokens))
+            : undefined;
+        const outputTokens =
+          typeof (obj.output_tokens ?? obj.outputTokens) === 'number' &&
+          Number.isFinite(Number(obj.output_tokens ?? obj.outputTokens)) &&
+          Number(obj.output_tokens ?? obj.outputTokens) >= 0
+            ? Math.round(Number(obj.output_tokens ?? obj.outputTokens))
+            : undefined;
+        const cacheReadTokens =
+          typeof (obj.cache_read_tokens ?? obj.cacheReadTokens) === 'number' &&
+          Number.isFinite(Number(obj.cache_read_tokens ?? obj.cacheReadTokens)) &&
+          Number(obj.cache_read_tokens ?? obj.cacheReadTokens) >= 0
+            ? Math.round(Number(obj.cache_read_tokens ?? obj.cacheReadTokens))
+            : undefined;
+        const stepIndex =
+          typeof (obj.step_index ?? obj.stepIndex) === 'number' &&
+          Number.isFinite(Number(obj.step_index ?? obj.stepIndex)) &&
+          Number(obj.step_index ?? obj.stepIndex) >= 0
+            ? Math.round(Number(obj.step_index ?? obj.stepIndex))
+            : undefined;
+        const rawToolCalls = Array.isArray(obj.tool_calls)
+          ? obj.tool_calls
+          : Array.isArray(obj.toolCalls)
+            ? obj.toolCalls
+            : [];
+        const toolCalls = rawToolCalls
+          .slice(0, 12)
+          .filter((tc): tc is Record<string, unknown> => Boolean(tc && typeof tc === 'object' && !Array.isArray(tc)))
+          .map((tc) => {
+            const name = typeof tc.name === 'string' && tc.name.trim() ? redactSecrets(tc.name.trim()).slice(0, 96) : '';
+            if (!name) return null;
+            const rawArgs = tc.args === undefined || tc.args === null ? '' : typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args);
+            const argsPreview = rawArgs ? redactSecrets(rawArgs).replace(/\s+/g, ' ').trim().slice(0, 180) : undefined;
+            return {
+              name,
+              ...(argsPreview ? { argsPreview } : {}),
+              status: tc.isError === true || tc.status === 'error' ? 'error' : 'ok'
+            };
+          })
+          .filter((tc): tc is NonNullable<typeof tc> => tc !== null);
 
         // 1. Capture explicit intermediate thinking / inference block (redact BEFORE slicing!)
         const rawThinking =
@@ -190,10 +236,18 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
             : typeof obj.response === 'string'
               ? obj.response.trim()
               : '';
-        const rawContent = extractContentField(obj) || explicitOutput || explicitInput;
+        const rawContent =
+          extractContentField(obj) ||
+          explicitOutput ||
+          explicitInput ||
+          (toolCalls.length > 0
+            ? `Planner executed ${toolCalls.length} tool call(s): ${toolCalls.map((t) => t.name).join(', ')}`
+            : '');
         if (!rawContent) continue;
         const contentText = redactSecrets(rawContent);
-        const paths = extractPathsFromText(contentText);
+        const paths = extractPathsFromText(
+          `${contentText} ${toolCalls.map((t) => t.argsPreview ?? '').join(' ')}`
+        );
 
         // 2. Detect explicit failed attempts
         if (FAILED_HINTS.test(contentText) && contentText.length < 3000) {
@@ -264,12 +318,16 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
 
         // 5. Record conversational turn with correlated prompt input / inference / output
         const isPromptExchange = Boolean(explicitInput && explicitOutput);
-        const isUserTurn = !isPromptExchange && (role.includes('user') || role.includes('human'));
+        const isUserTurn =
+          !isPromptExchange &&
+          (role.includes('user') || role.includes('human') || rawSource === 'user_explicit' || rawType === 'user_input');
         const isAssistantTurn =
           isPromptExchange ||
           role.includes('assistant') ||
           role.includes('model') ||
-          role.includes('agent');
+          role.includes('agent') ||
+          rawSource === 'model' ||
+          rawType === 'planner_response';
 
         const promptInput = isPromptExchange
           ? redactSecrets(explicitInput)
@@ -319,12 +377,18 @@ export function ingestTranscriptFile(store: StreamStore, options: IngestTranscri
           tags: ['transcript', 'chat', ...(isAssistantTurn || isPromptExchange ? ['prompt'] : []), harness],
           payload: {
             role,
+            ...(rawSource ? { source: rawSource } : {}),
             contentExcerpt: contentText.slice(0, 2000),
             ...(promptInput ? { input: promptInput.slice(0, 4000) } : {}),
             ...(promptInference ? { inference: promptInference.slice(0, 4000) } : {}),
             ...(promptOutput ? { output: promptOutput.slice(0, 4000) } : {}),
             ...(model ? { model } : {}),
-            ...(latencyMs !== undefined ? { latencyMs } : {})
+            ...(latencyMs !== undefined ? { latencyMs } : {}),
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+            ...(stepIndex !== undefined ? { stepIndex } : {}),
+            ...(toolCalls.length > 0 ? { toolCalls, toolCallCount: toolCalls.length } : {})
           },
           fallbackBlobs: turnBlobs
         });

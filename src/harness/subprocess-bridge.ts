@@ -1856,6 +1856,8 @@ export async function spawnEnrichedSubprocess(
       ...(childPid ? { pid: childPid } : {}),
       timedOut: timedOut || undefined,
       durationMs,
+      stdoutBytes: Buffer.byteLength(stdout, 'utf8'),
+      stderrBytes: Buffer.byteLength(stderr, 'utf8'),
       stdoutTruncatedBytes: stdoutBuf.omittedBytes || undefined,
       stderrTruncatedBytes: stderrBuf.omittedBytes || undefined,
       errorSignature: errorSignature || undefined,

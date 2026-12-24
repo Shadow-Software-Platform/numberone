@@ -1,0 +1,105 @@
+manifest_version: 2
+name: numberone
+version: "1.0.0"
+description: >-
+  Connects Hermes Agent to Number One (System of Record & Bridge Crew) and
+  Number One Bridge, identifying all sessions, subagents, prompt traces, tool
+  telemetry, and institutional memory events as harness "hermes".
+author: "Shadow Software Platform"
+license: "AGPL-3.0-or-later"
+homepage: "https://shadow-software-platform.github.io/numberone/"
+kind: standalone
+requires_hermes: ">=0.19"
+tags:
+  - numberone
+  - bridge
+  - system-of-record
+  - observability
+  - governance
+optional_env:
+  - N1_BRIDGE_URL
+  - N1_BRIDGE_TOKEN
+  - N1_BRIDGE_PRINCIPAL
+  - N1_ALLOW_PRIVATE_HOSTS
+  - N1_WORKSPACE
+  - N1_HARNESS
+  - N1_HERMES_TENANT
+  - N1_HERMES_GROUP
+  - N1_HERMES_REPO
+  - N1_HERMES_REPO_ID
+  - N1_HERMES_LOCAL_WRITE
+provides_tools:
+  - numberone_brief
+  - numberone_consult
+  - numberone_arbitrate
+  - numberone_record
+  - numberone_crew
+  - numberone_bridge
+provides_hooks:
+  - on_session_open
+  - on_session_start
+  - pre_llm_call
+  - post_llm_call
+  - post_tool_call
+  - subagent_start
+  - subagent_stop
+  - post_compaction
+  - on_session_end
+  - on_session_finalize
+config_schema:
+  bridge_url:
+    type: str
+    description: "Number One Bridge base URL (e.g. https://bridge.example.com or http://127.0.0.1:8080)."
+  bridge_token:
+    type: secret
+    description: "Optional Bridge Bearer API token (otherwise read from N1_BRIDGE_TOKEN or ~/.numberone/credentials.json)."
+  allow_private_hosts:
+    type: bool
+    default: false
+    description: "Allow cleartext/private LAN or loopback Bridge URLs."
+  harness_name:
+    type: str
+    default: "hermes"
+    description: "Harness identifier stamped on Number One & Bridge events."
+  agent_name:
+    type: str
+    default: "Hermes"
+    description: "Display name stamped on Number One actor and agent records."
+  tenant_slug:
+    type: str
+    default: "shadow-software-platform"
+    description: "Default Bridge tenant slug used when no workspace manifest matches."
+  group_slug:
+    type: str
+    default: "agents"
+    description: "Default Bridge category/group slug for standalone Hermes telemetry."
+  repo_slug:
+    type: str
+    default: "hermes-agent"
+    description: "Default Bridge stream/repo slug for standalone Hermes telemetry."
+  repo_id:
+    type: str
+    description: "Optional explicit Bridge repoId overriding automatic workspace/stream resolution."
+  auto_provision:
+    type: bool
+    default: true
+    description: "Automatically provision the default Hermes stream on Bridge if absent."
+  auto_stream:
+    type: bool
+    default: true
+    description: "Automatically stream Hermes session, turn, tool, subagent, and compaction telemetry to Bridge."
+  auto_consult:
+    type: bool
+    default: false
+    description: "Automatically consult Number One institutional memory during pre_llm_call."
+  local_write_mode:
+    type: bool
+    default: false
+    description: "Permit mutating local .numberone/ streams via n1 CLI (disabled by default to keep remote/synced workspaces read-only)."
+  n1_bin:
+    type: str
+    description: "Optional explicit path to the n1 / numberone CLI binary."
+  timeout_seconds:
+    type: float
+    default: 10.0
+    description: "HTTP and local CLI timeout in seconds."

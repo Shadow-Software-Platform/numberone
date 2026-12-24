@@ -89,7 +89,7 @@ function upsertManagedSection(
 export function installHarnessShims(
   workspaceRoot: string,
   workspaceName: string,
-  targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp' | 'claude-hooks'> = [
+  targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp' | 'claude-hooks' | 'hermes'> = [
     'agents',
     'claude',
     'cursor',
@@ -165,6 +165,19 @@ export function installHarnessShims(
   if (targets.includes('claude-hooks')) {
     installClaudeHarnessHooks(resolvedRoot);
     updatedFiles.push('.claude/settings.json');
+  }
+
+  if (targets.includes('hermes')) {
+    const p = path.join(resolvedRoot, '.hermes.md');
+    const hermesSection = [
+      block,
+      '',
+      '### Hermes Agent Plugin Notes',
+      '- Use the native `numberone` Hermes plugin (`toolset: numberone`) so all sessions, tool calls, subagents, and lessons identify as `harness: "hermes"` on Number One Bridge.',
+      '- Install/refresh via `n1 hermes install-plugin --enable`.'
+    ].join('\n');
+    upsertManagedSection(resolvedRoot, p, hermesSection, '# Hermes Agent Workspace Instructions');
+    updatedFiles.push('.hermes.md');
   }
 
   return { updatedFiles };

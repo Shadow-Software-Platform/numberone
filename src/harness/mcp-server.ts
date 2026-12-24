@@ -109,6 +109,7 @@ const MCP_TOOLS = [
     name: 'get_authoritative_brief',
     description:
       'Returns Number One authoritative System of Record (SoR) context brief. Supersedes ephemeral session context.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -120,6 +121,7 @@ const MCP_TOOLS = [
     name: 'consult_number_one',
     description:
       'Consults institutional memory (workspace, global profile, core invariants, and continuously consumed lessons, past failed attempts, unresolved crashes, active directives) before acting and reports matched lessons.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -239,6 +241,7 @@ const MCP_TOOLS = [
     name: 'get_lesson_usage_report',
     description:
       'Returns the structured Lesson Usage & Trigger Report showing which consumed lessons have been triggered/applied, counts by surface/outcome/source, and recent trigger records.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,6 +259,7 @@ const MCP_TOOLS = [
     name: 'list_consumed_lessons',
     description:
       'Refreshes and returns all continuously consumed lessons (workspace stream, global user profile, and built-in core Number One invariants) hydrated with live applied/trigger counts.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -288,6 +292,7 @@ const MCP_TOOLS = [
   {
     name: 'replay_workspace_state',
     description: 'Deterministically replays the event stream from genesis (or time-travels via untilSeq/untilTimestamp).',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -299,6 +304,7 @@ const MCP_TOOLS = [
   {
     name: 'get_documentary',
     description: 'Generates the chronological Documentary of the Workspace spanning sessions, harnesses, crashes, and lessons.',
+    annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: {} }
   },
   {
@@ -343,6 +349,7 @@ const MCP_TOOLS = [
   {
     name: 'verify_integrity',
     description: 'Verifies cryptographic hash chain, fallback blobs, and distributed persistence integrity.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -382,6 +389,7 @@ const MCP_TOOLS = [
     name: 'verify_whitepaper',
     description:
       'Verifies zero single-character drift between living whitepaper blocks, executed JSON proof receipts, Number One SoR state, and the sealed SHA-256 ledger manifest.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -394,12 +402,14 @@ const MCP_TOOLS = [
     name: 'get_bridge_status',
     description:
       'Returns live Number One Bridge status including connected harnesses, propagation sequence position, live feed paths, and latest available Number One release.',
+    annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'poll_bridge_updates',
     description:
       'Retrieves real-time propagated Lessons Learned, Number One release updates, and directives appended after sinceSeq for harnesses catching up or polling alongside MCP subscriptions.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -433,12 +443,14 @@ const MCP_TOOLS = [
     name: 'get_bridge_manifest',
     description:
       'Returns the workspace Tenant, Categories (NumberOne Bridge Groups), Stream registration metadata, and verified Bridge Auto-Provisioning Manifest (.numberone/bridge/manifest.json).',
+    annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'get_enrichment_context',
     description:
       'Compiles a complete Number One enrichment bundle (authoritative brief, promptPreamble, active directives, relevant lessons, dead ends, active sibling agents & task streams, topology, and Bridge endpoints) to enrich any starting chat, subagent, or spawned subprocess.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -507,6 +519,7 @@ const MCP_TOOLS = [
     name: 'list_agents_and_tasks',
     description:
       'Lists tracked agents (with parent-child lineage) and task streams (with enrichment provenance and progress) in this workspace.',
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -1172,7 +1185,10 @@ export class NumberOneMcpServer {
               ? (args.sessionAssumptions as string[])
               : undefined,
             tags: Array.isArray(args.tags) ? (args.tags as string[]) : [],
-            harness: typeof args.harness === 'string' ? args.harness : 'mcp'
+            harness:
+              typeof args.harness === 'string' && args.harness.trim()
+                ? args.harness.trim()
+                : this.clientHarness
           },
           { recordAuditEvent: args.recordAuditEvent !== false }
         );
@@ -1184,6 +1200,10 @@ export class NumberOneMcpServer {
             `Event type "${rawType}" is privileged and cannot be forged directly via MCP. Allowed MCP event types: ${Array.from(MCP_ALLOWED_RECORD_TYPES).join(', ')}.`
           );
         }
+        const effectiveHarness =
+          typeof args.harness === 'string' && args.harness.trim()
+            ? args.harness.trim()
+            : this.clientHarness;
         return this.agent.recordEvent({
           type: rawType as
             | 'chat.turn'
@@ -1192,8 +1212,12 @@ export class NumberOneMcpServer {
             | 'issue.opened'
             | 'issue.updated'
             | 'decision.recorded',
-          actor: { kind: 'ai-agent', id: typeof args.harness === 'string' ? args.harness : 'mcp-client' },
-          harness: typeof args.harness === 'string' ? args.harness : 'mcp',
+          actor: {
+            kind: 'ai-agent',
+            id: effectiveHarness === 'mcp' ? 'mcp-client' : effectiveHarness,
+            name: effectiveHarness === 'mcp' ? undefined : effectiveHarness
+          },
+          harness: effectiveHarness,
           sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
           summary: String(args.summary ?? ''),
           affectedPaths: Array.isArray(args.affectedPaths) ? (args.affectedPaths as string[]) : [],
@@ -1241,8 +1265,12 @@ export class NumberOneMcpServer {
               ? args.severity
               : 'medium',
           verified: false,
-          actor: { kind: 'ai-agent', id: 'mcp-client' },
-          harness: 'mcp'
+          actor: {
+            kind: 'ai-agent',
+            id: this.clientHarness === 'mcp' ? 'mcp-client' : this.clientHarness,
+            ...(this.clientHarness === 'mcp' ? {} : { name: this.clientHarness })
+          },
+          harness: this.clientHarness
         });
 
       case 'report_lesson_used': {
@@ -1356,8 +1384,12 @@ export class NumberOneMcpServer {
           forbiddenPatterns: Array.isArray(args.forbiddenPatterns) ? (args.forbiddenPatterns as string[]) : [],
           requiredPatterns: Array.isArray(args.requiredPatterns) ? (args.requiredPatterns as string[]) : [],
           severity: 'advisory',
-          actor: { kind: 'ai-agent', id: 'mcp-client' },
-          harness: 'mcp'
+          actor: {
+            kind: 'ai-agent',
+            id: this.clientHarness === 'mcp' ? 'mcp-client' : this.clientHarness,
+            ...(this.clientHarness === 'mcp' ? {} : { name: this.clientHarness })
+          },
+          harness: this.clientHarness
         });
 
       case 'replay_workspace_state':
@@ -1383,7 +1415,7 @@ export class NumberOneMcpServer {
               )
             : undefined,
           targetPaths: Array.isArray(args.targetPaths) ? (args.targetPaths as string[]) : [],
-          harness: 'mcp'
+          harness: this.clientHarness
         });
 
       case 'propose_officer_evolution':
@@ -1422,16 +1454,24 @@ export class NumberOneMcpServer {
           configPath: validateMcpWhitepaperConfigPath(args.configPath),
           dryRun: args.dryRun === true,
           recordEvent: args.recordEvent === true,
-          actor: { kind: 'ai-agent', id: 'mcp-client' },
-          harness: 'mcp'
+          actor: {
+            kind: 'ai-agent',
+            id: this.clientHarness === 'mcp' ? 'mcp-client' : this.clientHarness,
+            ...(this.clientHarness === 'mcp' ? {} : { name: this.clientHarness })
+          },
+          harness: this.clientHarness
         });
 
       case 'verify_whitepaper':
         return this.agent.verifyWhitepaper({
           configPath: validateMcpWhitepaperConfigPath(args.configPath),
           recordAuditEvent: args.recordAuditEvent === true,
-          actor: { kind: 'ai-agent', id: 'mcp-client' },
-          harness: 'mcp'
+          actor: {
+            kind: 'ai-agent',
+            id: this.clientHarness === 'mcp' ? 'mcp-client' : this.clientHarness,
+            ...(this.clientHarness === 'mcp' ? {} : { name: this.clientHarness })
+          },
+          harness: this.clientHarness
         });
 
       case 'get_bridge_status':

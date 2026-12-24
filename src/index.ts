@@ -41,6 +41,7 @@ export * from './crew/evolution-engine.js';
 
 // Harness-Agnostic Orchestrator, Shims, MCP Server, Subprocess Enrichment & Interception
 export * from './harness/shims.js';
+export * from './harness/hermes-plugin.js';
 export * from './harness/lesson-propagation.js';
 export * from './harness/subprocess-bridge.js';
 export * from './harness/subprocess-interceptor.js';

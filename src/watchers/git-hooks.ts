@@ -198,6 +198,23 @@ export function recordGitHookEvent(
       .map((s) => s.trim())
       .filter(Boolean);
     const diffStat = runGit(root, ['show', '--stat', '--format=', sha]) ?? '';
+    const numstatRaw = runGit(root, ['show', '--numstat', '--format=', sha]) ?? '';
+    let insertions = 0;
+    let deletions = 0;
+    let filesChanged = changedFiles.length;
+    if (numstatRaw) {
+      let numstatFiles = 0;
+      for (const line of numstatRaw.split(/\r?\n/)) {
+        const parts = line.split('\t');
+        if (parts.length < 3) continue;
+        numstatFiles += 1;
+        const ins = Number.parseInt(parts[0] ?? '', 10);
+        const del = Number.parseInt(parts[1] ?? '', 10);
+        if (Number.isFinite(ins) && ins > 0) insertions += ins;
+        if (Number.isFinite(del) && del > 0) deletions += del;
+      }
+      if (numstatFiles > 0) filesChanged = numstatFiles;
+    }
 
     return store.append({
       type: 'git.commit',
@@ -214,6 +231,9 @@ export function recordGitHookEvent(
         authorName,
         authorEmail,
         changedFiles,
+        filesChanged,
+        insertions,
+        deletions,
         diffStat
       }
     });

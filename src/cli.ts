@@ -42,6 +42,7 @@ import {
   TaskStreamStatus
 } from './core/types.js';
 import { KnowledgeUpdateProposal } from './crew/types.js';
+import { getHermesPluginStatus, installHermesPlugin } from './harness/hermes-plugin.js';
 import { NumberOneMcpServer } from './harness/mcp-server.js';
 import { NumberOneAgent } from './harness/number-one.js';
 import { installHarnessShims } from './harness/shims.js';
@@ -125,7 +126,12 @@ const BOOLEAN_FLAGS = new Set([
   'no-auto-report',
   'no-lesson-consumer',
   'report',
-  'verified-only'
+  'verified-only',
+  'enable',
+  'local-write',
+  'with-hermes',
+  'no-auto-stream',
+  'no-auto-provision'
 ]);
 
 const VALID_EVENT_TYPE_SET = new Set<string>(EVENT_TYPES);
@@ -148,6 +154,15 @@ const VALID_PARTY_MODES = new Set<string>(['roundtable', 'specialist', 'auto-tri
 const VALID_OFFICERS = new Set<string>(['engineering', 'security', 'bridge']);
 const VALID_BRIDGE_TOPICS = new Set<string>(BRIDGE_TOPICS);
 const VALID_RELEASE_CHANNELS = new Set<string>(['latest', 'next', 'beta', 'rc']);
+const VALID_ACTOR_KINDS = new Set<string>([
+  'human',
+  'ai-agent',
+  'watcher',
+  'git-hook',
+  'external-sync',
+  'numberone',
+  'officer'
+]);
 const VALID_AGENT_KINDS = new Set<string>(['harness', 'subagent', 'chat', 'subprocess', 'worker', 'officer']);
 const VALID_TASK_KINDS = new Set<string>(['subprocess', 'subagent', 'chat', 'command', 'workflow']);
 const VALID_LESSON_SOURCES = new Set<string>(LESSON_SOURCE_KINDS);
@@ -565,7 +580,10 @@ REAL-TIME BRIDGE & NUMBER ONE UPDATES:
 
 DISTRIBUTED PERSISTENCE & HARNESS INTEGRATION:
   sync [push|pull|both]  Sync stream natively to Git (refs/numberone/stream) & Scrum items (issue.*) to GitHub/Jira
-  shims                  Install/refresh AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json
+  shims                  Install/refresh AGENTS.md, CLAUDE.md, Cursor, Copilot, and .mcp.json [--with-hooks] [--with-hermes]
+  hermes install-plugin  Install the native Number One plugin for Hermes Agent (~/.hermes/plugins/numberone)
+                         [--hermes-home DIR] [--bridge-url URL] [--tenant S] [--group S] [--repo S] [--enable] [--local-write]
+  hermes status          Check Number One Hermes Agent plugin installation, enablement, and Bridge auth readiness
   shell-hook [bash|zsh]  Print shell hook for capturing terminal crashes automatically
   mcp                    Start JSON-RPC 2.0 MCP Server on stdio (with real-time Bridge push)
 
@@ -2441,9 +2459,17 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
       const type = typeRaw as EventType;
       const payloadRaw = flagStr(flags, 'payload');
       const payload = payloadRaw ? parsePlainJsonObject(payloadRaw, '--payload') : {};
+      const actorKind = assertEnumFlag<
+        'human' | 'ai-agent' | 'watcher' | 'git-hook' | 'external-sync' | 'numberone' | 'officer'
+      >(flagStr(flags, 'actor-kind'), VALID_ACTOR_KINDS, 'actor-kind', 'human');
+      const actorName = flagStr(flags, 'actor-name');
       const ev = agent.recordEvent({
         type,
-        actor: { kind: 'human', id: flagStr(flags, 'actor') ?? process.env.USER ?? 'operator' },
+        actor: {
+          kind: actorKind,
+          id: flagStr(flags, 'actor') ?? process.env.USER ?? 'operator',
+          ...(actorName ? { name: actorName } : {})
+        },
         harness: flagStr(flags, 'harness') ?? 'cli',
         sessionId: flagStr(flags, 'session'),
         summary,
@@ -2805,17 +2831,84 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
 
     case 'shims': {
       const name = agent.store.readConfig()?.workspaceName ?? path.basename(workspace);
-      const targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp' | 'claude-hooks'> = [
+      const targets: Array<'agents' | 'claude' | 'cursor' | 'copilot' | 'mcp' | 'claude-hooks' | 'hermes'> = [
         'agents',
         'claude',
         'cursor',
         'copilot',
         'mcp',
-        ...(flagBool(flags, 'with-hooks') ? (['claude-hooks'] as const) : [])
+        ...(flagBool(flags, 'with-hooks') ? (['claude-hooks'] as const) : []),
+        ...(flagBool(flags, 'with-hermes') ? (['hermes'] as const) : [])
       ];
       const res = installHarnessShims(workspace, name, targets);
       printOutput(res, asJson);
       return 0;
+    }
+
+    case 'hermes': {
+      const sub = positionals[0] ?? 'status';
+      if (sub === 'install-plugin' || sub === 'install') {
+        let res;
+        try {
+          res = installHermesPlugin({
+            hermesHome: flagStr(flags, 'hermes-home'),
+            targetDir: flagStr(flags, 'target-dir'),
+            bridgeUrl: flagStr(flags, 'bridge-url') ?? flagStr(flags, 'url'),
+            harnessName: flagStr(flags, 'harness'),
+            agentName: flagStr(flags, 'agent-name'),
+            tenantSlug: flagStr(flags, 'tenant'),
+            groupSlug: flagStr(flags, 'group') ?? flagStr(flags, 'category'),
+            repoSlug: flagStr(flags, 'repo') ?? flagStr(flags, 'repo-slug'),
+            repoId: flagStr(flags, 'repo-id'),
+            allowPrivateHosts: flagBool(flags, 'allow-private-hosts') ? true : undefined,
+            autoStream: flagBool(flags, 'no-auto-stream') ? false : undefined,
+            autoProvision: flagBool(flags, 'no-auto-provision') ? false : undefined,
+            localWriteMode: flagBool(flags, 'local-write') ? true : undefined,
+            enableInConfig: flagBool(flags, 'enable'),
+            profileDir: flagStr(flags, 'profile-dir')
+          });
+        } catch (err) {
+          throw new CliInputError(err instanceof Error ? err.message : String(err));
+        }
+
+        if (asJson) {
+          printOutput(res, true);
+        } else {
+          console.log(`Installed Number One Hermes plugin v${res.version} -> ${res.targetDir}`);
+          console.log(`  Files written: ${res.installedFiles.length}`);
+          console.log(`  Config: ${res.configPath} (enabled: ${res.enabledInConfig ? 'yes' : 'no'})`);
+          if (res.configuredBridgeUrl) {
+            console.log(`  Bridge URL: ${res.configuredBridgeUrl}`);
+          }
+          console.log(`  Next: ${res.nextCommand}`);
+        }
+        return 0;
+      }
+
+      if (sub === 'status') {
+        const res = getHermesPluginStatus({
+          hermesHome: flagStr(flags, 'hermes-home'),
+          targetDir: flagStr(flags, 'target-dir'),
+          profileDir: flagStr(flags, 'profile-dir')
+        });
+        if (asJson) {
+          printOutput(res, true);
+        } else {
+          console.log(`Number One Hermes Plugin (${res.targetDir})`);
+          console.log(`  Installed: ${res.installed ? `yes (v${res.version ?? 'unknown'})` : 'no'}`);
+          console.log(`  Enabled in ${res.configPath}: ${res.enabledInConfig ? 'yes' : 'no'}`);
+          console.log(
+            `  Bridge Auth: ${res.bridgeAuthReady ? `ready (${res.bridgeUrl}, source=${res.authSource})` : 'not configured'}`
+          );
+          if (res.missingFiles.length > 0) {
+            console.log(`  Missing files: ${res.missingFiles.join(', ')}`);
+          }
+        }
+        return res.installed ? 0 : 1;
+      }
+
+      printError('Usage: n1 hermes <install-plugin|status> [options]', asJson);
+      return 1;
     }
 
     case 'bridge': {

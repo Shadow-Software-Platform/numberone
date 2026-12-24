@@ -6,3 +6,5 @@ coverage/
 .numberone/daemon.pid
 .numberone/daemon.log
 .numberone/projections/
+__pycache__/
+*.pyc

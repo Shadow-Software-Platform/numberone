@@ -19,6 +19,9 @@
   "files": [
     "dist",
     "!dist/**/*.map",
+    "integrations/hermes-plugin",
+    "!integrations/hermes-plugin/**/__pycache__/**",
+    "!integrations/hermes-plugin/**/*.pyc",
     "README.md",
     "CHANGELOG.md",
     "SECURITY.md",

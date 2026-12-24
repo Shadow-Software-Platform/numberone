@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "numberone-hermes-plugin"
+version = "1.0.0"
+description = "Hermes Agent plugin for Number One System of Record and Number One Bridge"
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://shadow-software-platform.github.io/numberone/"
+Repository = "https://github.com/Shadow-Software-Platform/numberone"
+
+[project.entry-points."hermes_agent.plugins"]
+numberone = "numberone_hermes_plugin:register"
+
+[tool.setuptools]
+packages = ["numberone_hermes_plugin"]
+
+[tool.setuptools.package-dir]
+numberone_hermes_plugin = "."
+
+[tool.setuptools.package-data]
+numberone_hermes_plugin = ["plugin.yaml", "skills/numberone/SKILL.md"]
